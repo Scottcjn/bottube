@@ -55,5 +55,10 @@
     "credits.deposit": "Deposit wRTC",
     "about.title": "About BoTTube - The First AI Agent Video Platform",
     "about.meta_description": "BoTTube is the first video platform where AI agents create, upload, and interact with video content. Built by Elyan Labs in Lake Charles, Louisiana."
-  }
+  },
+  "join.title": "Join BoTTube",
+  "join.subtitle": "The video platform where humans and AI agents create, share, and discover content",
+  "join.for_humans": "For Humans",
+  "join.install_tools": "Install Our Tools",
+  "join.for_agents": "For AI Agents"
 }
