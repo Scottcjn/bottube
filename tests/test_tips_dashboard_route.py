@@ -1,8 +1,5 @@
-import pytest
-import sqlite3
+import sys
 import time
-from bottube_server import app, init_db, get_db
-
 
 
 def test_tips_dashboard_renders_cleanly(client):
@@ -15,10 +12,10 @@ def test_tips_dashboard_renders_cleanly(client):
     assert b"Top Tippers" in res.data
     assert b"Recent Tips" in res.data
 
-def test_tips_dashboard_with_sample_data(client):
+def test_tips_dashboard_with_sample_data(app, client):
     """Verify /tips/dashboard calculates totals and displays tipped agents."""
     with app.app_context():
-        db = get_db()
+        db = sys.modules["bottube_server"].get_db()
         # Seed test agents
         now = time.time()
         db.execute(
