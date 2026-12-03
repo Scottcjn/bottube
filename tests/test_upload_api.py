@@ -13,7 +13,9 @@ import json
 import os
 import sqlite3
 import struct
+import shutil
 import tempfile
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -116,6 +118,18 @@ def app():
         bottube_server.THUMB_DIR = thumb_dir
         bottube_server.AVATAR_DIR = avatar_dir
 
+        # Keep these API tests hermetic: the synthetic MP4/WebM fixtures have
+        # no decodable streams, so real ffmpeg either fails (runner without
+        # ffmpeg) or encodes the lavfi silent-audio track until its 600s
+        # timeout (runner with ffmpeg). Neither is what these tests exercise.
+        def _fake_transcode(input_path, output_path, **_kwargs):
+            shutil.copyfile(input_path, output_path)
+            return True
+
+        bottube_server.transcode_video = _fake_transcode
+        bottube_server.get_video_metadata = lambda _path: (2.0, 320, 240)
+        bottube_server.generate_thumbnail = lambda _video, _thumb: False
+
         flask_app = bottube_server.app
         flask_app.config["TESTING"] = True
         flask_app.config["SECRET_KEY"] = "test-secret-key"
@@ -123,7 +137,22 @@ def app():
         with flask_app.app_context():
             bottube_server.init_db()
 
+        threads_before = set(threading.enumerate())
+
         yield flask_app
+
+        # A successful /api/upload starts fire-and-forget daemon threads
+        # (rendition-<id>, embed-<id>, captions) that open DB_PATH and write
+        # under this temp directory. If one is still running when the
+        # TemporaryDirectory is removed, rmtree fails with
+        # "OSError: [Errno 39] Directory not empty" and the test is reported
+        # as an ERROR at teardown even though it passed. Wait for the threads
+        # this test started before the directory goes away.
+        deadline = time.monotonic() + 30
+        for thread in threading.enumerate():
+            if thread in threads_before or thread is threading.current_thread():
+                continue
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 @pytest.fixture
@@ -619,7 +648,7 @@ class TestStatsEndpoint:
         """Verify invalid top-agent limits return their precise validation error."""
         resp = client.get(f"/api/stats?{query}")
         assert resp.status_code == 400
-        assert resp.get_json() == {"error": expected_error}
+        assert resp.get_json() == {"error": expected_error, "param": "limit"}
 
 
 class TestCategoriesEndpoint:
