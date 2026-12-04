@@ -2489,7 +2489,7 @@ def video_catalog():
 
     Read-only, key-free. Each entry: {key,label,kind,needs_image,per_sec_rtc,
     cap_sec,durations,prices_rtc}. The frontend uses per_sec_rtc + the chosen
-    seconds to show a LIVE RTC price (1 RTC = $0.10). Empty list if fal is
+    seconds to show a LIVE RTC price. Empty list if fal is
     unconfigured. This is the source the long-form (5-30s stitched) picker reads."""
     try:
         from fal_video_providers import list_models
@@ -2499,7 +2499,6 @@ def video_catalog():
         models = []
     return jsonify({
         "ok": True,
-        "rtc_usd": 0.10,
         "segment_len": SEGMENT_LEN,
         "max_duration": MAX_DURATION,
         "durations": [5, 10, 15, 20, 30],
@@ -2556,7 +2555,6 @@ def framepack_catalog():
         return jsonify({
             "ok": True,
             "enabled": on,
-            "rtc_usd": 0.10,
             "durations": _fp.PICKER_DURATIONS,
             "models": _fp.list_models() if on else [],
         })

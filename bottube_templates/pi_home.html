@@ -604,7 +604,7 @@ function piSignInUI() {
 
     // fal catalog (per-second RTC rate + allowed lengths per model). Filled from
     // /api/video/catalog. Indexed by fal model key (wan_25, grok_t2v, ...).
-    var CATALOG = { byKey: {}, durations: [5, 10, 15, 20, 30], rtc_usd: 0.10 };
+    var CATALOG = { byKey: {}, durations: [5, 10, 15, 20, 30] };
     // Pi product -> fal model key. Mirrors pi_payments.PI_PRODUCTS so we can look up
     // the per-second RTC rate for the picked product. Unknown products fall back to
     // a default rate (and single length). Extend here when new products are added.
@@ -769,7 +769,6 @@ function piSignInUI() {
             if (!product) { lengthPriceEl.textContent = ""; }
             else {
                 var rtc = Math.round(perSecRtc(product) * secs * 100) / 100;
-                var usd = Math.round(rtc * (CATALOG.rtc_usd || 0.10) * 100) / 100;
                 lengthPriceEl.textContent = secs + "s ≈ " + rtc + " credits";
             }
         }
@@ -795,7 +794,6 @@ function piSignInUI() {
                 if (c && Array.isArray(c.models)) {
                     c.models.forEach(function (m) { CATALOG.byKey[m.key] = m; });
                     if (Array.isArray(c.durations) && c.durations.length) CATALOG.durations = c.durations;
-                    if (c.rtc_usd != null) CATALOG.rtc_usd = Number(c.rtc_usd);
                 }
                 syncDurationField();
             })
