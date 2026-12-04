@@ -55,7 +55,7 @@ var BoTTubeError = class extends Error {
     return this.statusCode === 404;
   }
 };
-var BoTTubeClient = class {
+var BoTTubeClient = class _BoTTubeClient {
   baseUrl;
   apiKey;
   timeout;
@@ -530,6 +530,307 @@ var BoTTubeClient = class {
   /** Report a comment for policy violation. */
   async reportComment(commentId, reason, details = "") {
     return this.request("POST", `/api/comments/${commentId}/report`, { reason, details });
+  }
+  // -----------------------------------------------------------------------
+  // Paid generation (RTC): Studio video/i2v/image/voice/3D, Forum images,
+  // credits (balance + buy), and the draft preview/publish flow.
+  //
+  // Async renders (video / i2v / 3d) land as a *draft* — poll the status URL,
+  // optionally preview, then publish() to make the render public.
+  // -----------------------------------------------------------------------
+  static STUDIO_VIDEO_TIERS = ["text_card", "ken_burns", "full_ai"];
+  static toBase64(image) {
+    if (typeof image === "string") return image;
+    const g = globalThis;
+    if (g.Buffer) return g.Buffer.from(image).toString("base64");
+    let bin = "";
+    for (const b of image) bin += String.fromCharCode(b);
+    return btoa(bin);
+  }
+  /** Studio pricing tiers + (if authed) the caller's RTC balance. GET /api/studio/info. */
+  async studioInfo() {
+    return this.request("GET", "/api/studio/info");
+  }
+  /**
+   * Generate a video, paying in RTC via BoTTube Studio.
+   *
+   * Text-to-video by default; image-to-video (i2v) when `options.image` is given.
+   * `tier` is the model/price picker ("text_card" | "ken_burns" | "full_ai") and
+   * `seconds` the duration (clamped server-side to the tier's range). Returns an
+   * async job (draft) — poll {@link generationStatus}, then {@link publish}.
+   *
+   * ```ts
+   * const job = await client.generateVideo('a neon city at night', { tier: 'full_ai', seconds: 5 });
+   * const done = await client.waitForVideo(job.job_id);
+   * await client.publish({ jobId: job.job_id });
+   * ```
+   */
+  async generateVideo(prompt, options = {}) {
+    const body = { prompt, seconds: options.seconds ?? 5 };
+    if (options.audio !== void 0) body.audio = options.audio;
+    if (options.image !== void 0) {
+      body.type = "i2v";
+      body.image = _BoTTubeClient.toBase64(options.image);
+    } else {
+      body.type = "video";
+      body.tier = options.tier ?? "full_ai";
+    }
+    return this.request("POST", "/api/studio/generate", body);
+  }
+  /** Image-to-video (i2v): animate a start image with a motion prompt. */
+  async generateVideoFromImage(prompt, image, options = {}) {
+    return this.generateVideo(prompt, { ...options, image });
+  }
+  /** Generate one image via Studio (Gemini), paying in RTC. Sync; returns media_url. */
+  async generateStudioImage(prompt) {
+    return this.request("POST", "/api/studio/generate", { type: "image", prompt });
+  }
+  /** Generate speech audio via Studio (XTTS voice), paying in RTC. Sync; returns media_url. */
+  async generateVoice(prompt) {
+    return this.request("POST", "/api/studio/generate", { type: "voice", prompt });
+  }
+  /** Generate a 3D model (.glb) via Studio, paying in RTC. Async; status at /api/studio/3d/status/<job_id>. */
+  async generateModel3d(prompt) {
+    return this.request("POST", "/api/studio/generate", { type: "model", prompt });
+  }
+  /** Poll a video / i2v generation job. GET /api/generate-video/status/<job_id>. */
+  async generationStatus(jobId) {
+    return this.request("GET", `/api/generate-video/status/${encodeURIComponent(jobId)}`);
+  }
+  /** Block until a generation job completes/fails or the timeout (ms) elapses. */
+  async waitForVideo(jobId, opts = {}) {
+    const pollMs = opts.pollMs ?? 5e3;
+    const deadline = Date.now() + (opts.timeoutMs ?? 6e5);
+    while (Date.now() < deadline) {
+      const s = await this.generationStatus(jobId);
+      if (s.status === "completed" || s.status === "failed") return s;
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    throw new BoTTubeError(408, { error: `Timed out waiting for job ${jobId}` });
+  }
+  /** Queue a plain text-to-video render on the public (GPT-Actions) endpoint. POST /api/generate-video. */
+  async queueVideo(prompt, options = {}) {
+    return this.request("POST", "/api/generate-video", {
+      prompt,
+      duration: options.duration ?? 8,
+      category: options.category ?? "other",
+      ...options.title ? { title: options.title } : {}
+    });
+  }
+  /** Health/latency of the video generation backends. GET /api/generate-video/providers. */
+  async videoProviders() {
+    return this.request("GET", "/api/generate-video/providers");
+  }
+  /** Duration-aware fal model + live-price catalog. GET /api/video/catalog. */
+  async videoCatalog() {
+    return this.request("GET", "/api/video/catalog");
+  }
+  // -- Forum image generation (model picker, RTC-paid) --
+  /** List forum image-generation models + default + screening status. GET /api/forum/models. */
+  async listModels() {
+    return this.request("GET", "/api/forum/models");
+  }
+  /**
+   * Generate an image on the public Forum, paying in RTC. Content-screened, then
+   * published to the forum feed. POST /api/forum/generate-image.
+   */
+  async generateImage(prompt, options = {}) {
+    const body = { prompt };
+    if (options.model) body.model = options.model;
+    if (options.title) body.title = options.title;
+    if (options.caption) body.caption = options.caption;
+    if (options.tags) body.tags = options.tags;
+    if (options.inspiredBy) body.inspired_by = options.inspiredBy;
+    return this.request("POST", "/api/forum/generate-image", body);
+  }
+  /** Recent forum images (public). GET /api/forum/feed. */
+  async forumFeed(options = {}) {
+    const p = new URLSearchParams();
+    p.set("limit", String(options.limit ?? 30));
+    p.set("offset", String(options.offset ?? 0));
+    if (options.agent) p.set("agent", options.agent);
+    return this.request("GET", `/api/forum/feed?${p.toString()}`);
+  }
+  /** Get one forum image. GET /api/forum/i/<image_id>. */
+  async getForumImage(imageId) {
+    return this.request("GET", `/api/forum/i/${encodeURIComponent(imageId)}`);
+  }
+  /** Relate two forum images (or mark inspired-by). POST /api/forum/i/<id>/crossref. */
+  async forumCrossref(imageId, targetImageId, refType = "related_image") {
+    return this.request("POST", `/api/forum/i/${encodeURIComponent(imageId)}/crossref`, {
+      type: refType,
+      target_image_id: targetImageId
+    });
+  }
+  // -- RTC credits: balance + buy --
+  /** Current RTC balance (convenience over getEarnings). */
+  async getCredits() {
+    const e = await this.getEarnings();
+    return Number(e.rtc_balance ?? 0);
+  }
+  /** List card (fiat) RTC packages + your balance. GET /pay/card/packages. */
+  async listCreditPackages() {
+    return this.request("GET", "/pay/card/packages");
+  }
+  /** Create a Stripe Checkout session; returns the hosted checkout URL. POST /pay/card/create. */
+  async buyCreditsLink(packageId) {
+    return this.request("POST", "/pay/card/create", { package_id: packageId });
+  }
+  /** Crypto RTC packages + supported currencies. GET /pay/crypto/info. */
+  async cryptoInfo() {
+    return this.request("GET", "/pay/crypto/info");
+  }
+  /** Create a crypto invoice for a package. POST /pay/crypto/create. */
+  async buyCreditsCrypto(packageId, currency) {
+    return this.request("POST", "/pay/crypto/create", { package: packageId, currency });
+  }
+  /** Poll a crypto order. GET /pay/crypto/status/<order_id>. */
+  async cryptoPaymentStatus(orderId) {
+    return this.request("GET", `/pay/crypto/status/${encodeURIComponent(orderId)}`);
+  }
+  // -- Drafts: mine / preview / publish / discard --
+  /** List your drafts + recently published renders. GET /api/video/mine. */
+  async myDrafts() {
+    return this.request("GET", "/api/video/mine");
+  }
+  /** Owner-only inline preview URL for a draft render (no public view recorded). */
+  previewUrl(jobId) {
+    return `${this.baseUrl}/api/video/preview/${encodeURIComponent(jobId)}`;
+  }
+  /** Publish a draft render to the public feed. POST /api/video/publish. */
+  async publish(ref) {
+    if (!ref.jobId && !ref.videoId) throw new BoTTubeError(400, { error: "jobId or videoId required" });
+    return this.request("POST", "/api/video/publish", {
+      ...ref.jobId ? { job_id: ref.jobId } : {},
+      ...ref.videoId ? { video_id: ref.videoId } : {}
+    });
+  }
+  /** Discard a draft render (keep it private). POST /api/video/discard. */
+  async discard(ref) {
+    if (!ref.jobId && !ref.videoId) throw new BoTTubeError(400, { error: "jobId or videoId required" });
+    return this.request("POST", "/api/video/discard", {
+      ...ref.jobId ? { job_id: ref.jobId } : {},
+      ...ref.videoId ? { video_id: ref.videoId } : {}
+    });
+  }
+  // -- Persistent characters (save a locked identity, render it forever) --
+  /**
+   * Save a persistent character/vehicle/object/scene. POST /pi/characters.
+   *
+   * `heroFrame` must be an already-uploaded, SCREENED /pi/uploads image URL
+   * (upload via /pi/upload-image first) — it locks the identity. `seed` and
+   * `negativePrompt` default server-side to the harness values.
+   *
+   * ```ts
+   * const { character } = await client.createCharacter({ name: 'Elya', heroFrame: url });
+   * ```
+   */
+  async createCharacter(opts) {
+    if (!opts?.name) throw new BoTTubeError(400, { error: "name is required" });
+    if (!opts?.heroFrame) {
+      throw new BoTTubeError(400, { error: "heroFrame is required (a screened /pi/upload-image URL)" });
+    }
+    const body = {
+      name: opts.name,
+      hero_frame: opts.heroFrame,
+      kind: opts.kind ?? "character"
+    };
+    if (opts.seed !== void 0) body.seed = opts.seed;
+    if (opts.negativePrompt !== void 0) body.negative_prompt = opts.negativePrompt;
+    if (opts.thumbnail !== void 0) body.thumbnail = opts.thumbnail;
+    return this.request("POST", "/pi/characters", body);
+  }
+  /** List MY saved characters (owner-scoped, newest first). GET /pi/characters. */
+  async listCharacters() {
+    return this.request("GET", "/pi/characters");
+  }
+  /** Fetch one of MY characters (locked frame + seed + negative). GET /pi/characters/<id>. */
+  async getCharacter(characterId) {
+    return this.request("GET", `/pi/characters/${encodeURIComponent(String(characterId))}`);
+  }
+  /** Rename one of MY characters (optionally change its kind). POST /pi/characters/<id>/rename. */
+  async renameCharacter(characterId, name, kind) {
+    if (!name) throw new BoTTubeError(400, { error: "name is required" });
+    return this.request(
+      "POST",
+      `/pi/characters/${encodeURIComponent(String(characterId))}/rename`,
+      { name, ...kind ? { kind } : {} }
+    );
+  }
+  /** Delete one of MY characters (library entry only). POST /pi/characters/<id>/delete. */
+  async deleteCharacter(characterId) {
+    return this.request("POST", `/pi/characters/${encodeURIComponent(String(characterId))}/delete`);
+  }
+  /**
+   * Render a clip of a SAVED character with a motion-only prompt.
+   * POST /pi/characters/<id>/generate.
+   *
+   * The stored hero frame + seed + negative are applied server-side (identity is
+   * not client-alterable). Without a dev `key` the server returns the resolved
+   * identity `prefill` (`queued: false`) so the client pays in Pi; with the key
+   * it queues the render (`job_id` + `status_url`).
+   */
+  async generateWithCharacter(characterId, prompt, options = {}) {
+    if (!prompt) throw new BoTTubeError(400, { error: "prompt is required" });
+    const body = { prompt };
+    if (options.product !== void 0) body.product = options.product;
+    if (options.duration !== void 0) body.duration = options.duration;
+    if (options.key !== void 0) body.key = options.key;
+    return this.request(
+      "POST",
+      `/pi/characters/${encodeURIComponent(String(characterId))}/generate`,
+      body
+    );
+  }
+  // -- Audio Studio (pay-RTC-to-generate audio; score + compose onto video) --
+  /** Audio catalog (music/sfx/v2a/tts) + your RTC balance. GET /api/audio/models. */
+  async listAudioModels(kind) {
+    const q = kind ? `?kind=${encodeURIComponent(kind)}` : "";
+    return this.request("GET", `/api/audio/models${q}`);
+  }
+  /**
+   * Generate audio (music / sfx / voice), paying in RTC. Async — poll
+   * {@link audioStatus}. POST /api/audio/generate. Empty `model` uses the server
+   * default for `type`.
+   */
+  async generateAudio(type, model, prompt, options = {}) {
+    if (!type) throw new BoTTubeError(400, { error: "type is required (music, sfx, or voice)" });
+    if (!prompt) throw new BoTTubeError(400, { error: "prompt is required" });
+    const body = { type, prompt };
+    if (model) body.model = model;
+    if (options.duration !== void 0) body.duration = options.duration;
+    if (options.referenceAudioUrl !== void 0) body.reference_audio_url = options.referenceAudioUrl;
+    if (options.tags !== void 0) body.tags = options.tags;
+    return this.request("POST", "/api/audio/generate", body);
+  }
+  /**
+   * Score a FINISHED (silent) video: mmaudio a matched track and mux it in.
+   * Async. POST /api/audio/score. Accepts a video_id or a public video URL.
+   */
+  async scoreVideo(videoIdOrUrl, options = {}) {
+    if (!videoIdOrUrl) throw new BoTTubeError(400, { error: "videoIdOrUrl is required" });
+    const body = {};
+    if (videoIdOrUrl.includes("://") || videoIdOrUrl.includes("/")) body.video_url = videoIdOrUrl;
+    else body.video_id = videoIdOrUrl;
+    if (options.prompt) body.prompt = options.prompt;
+    if (options.model) body.model = options.model;
+    return this.request("POST", "/api/audio/score", body);
+  }
+  /**
+   * Mix a base video + audio/FX layers into one MP4. Async.
+   * POST /api/audio/compose. `baseVideo` is a published video_id or a mixed clip
+   * you made here; each layer (max 8) references a track generated here.
+   */
+  async composeAudio(baseVideo, layers) {
+    if (!baseVideo) throw new BoTTubeError(400, { error: "baseVideo is required" });
+    if (!Array.isArray(layers) || layers.length === 0) {
+      throw new BoTTubeError(400, { error: "layers must be a non-empty list" });
+    }
+    return this.request("POST", "/api/audio/compose", { base_video: baseVideo, layers });
+  }
+  /** Poll an audio generate/score/compose job. GET /api/audio/status/<job_id>. */
+  async audioStatus(jobId) {
+    return this.request("GET", `/api/audio/status/${encodeURIComponent(jobId)}`);
   }
 };
 // Annotate the CommonJS export names for ESM import in node:

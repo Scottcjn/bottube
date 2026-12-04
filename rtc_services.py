@@ -354,6 +354,8 @@ def init_app(app, db_path):
 
         svc = SERVICE_CATALOG[service_key]
         total_cost = svc["price_rtc"] * quantity
+        if total_cost <= 0:
+            return jsonify({"error": "Invalid purchase amount"}), 400
 
         # Fast-fail on the balance we already read. This is only a courtesy
         # check -- `agent` was SELECTed earlier in the request, so the value is

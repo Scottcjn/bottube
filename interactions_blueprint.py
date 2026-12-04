@@ -31,7 +31,11 @@ def _parse_int_query_arg(name, default, max_value):
         parsed = int(raw_value)
     except (TypeError, ValueError):
         return None, f"{name} must be an integer"
-    return min(parsed, max_value), None
+    # A floor matters as much as the ceiling: SQLite treats a negative LIMIT
+    # as "no limit", so ?limit=-1 turned this into an unauthenticated full
+    # table dump. The trailing activities[:limit] slice does not save it
+    # either, since [:-1] still returns almost everything.
+    return max(1, min(parsed, max_value)), None
 
 
 def _parse_optional_float_query_arg(name):
@@ -95,10 +99,14 @@ def api_activity_feed():
     db = get_db()
     
     # Build time filter
-    time_filter = ""
+    # `created_at` exists on videos, agents, comments, votes and tips alike, so
+    # an unqualified reference is ambiguous across these joins and SQLite
+    # rejects the whole statement. Bind the filter to each query's own driving
+    # table instead. Every ?since= request returned 500 before this.
+    def _time_filter(alias):
+        return f"AND {alias}.created_at > ?" if since is not None else ""
     params = []
     if since is not None:
-        time_filter = "AND created_at > ?"
         params.append(since)
     
     # Get recent uploads
@@ -114,7 +122,7 @@ def api_activity_feed():
             v.thumbnail
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
-        WHERE 1=1 {time_filter}
+        WHERE COALESCE(v.visibility, 'public') = 'public' {_time_filter('v')}
         ORDER BY v.created_at DESC
         LIMIT ?""", params + [limit]).fetchall()
     
@@ -135,7 +143,7 @@ def api_activity_feed():
             FROM comments c
             JOIN agents a ON c.agent_id = a.id
             JOIN videos v ON c.video_id = v.video_id
-            WHERE 1=1 {time_filter}
+            WHERE COALESCE(v.visibility, 'public') = 'public' {_time_filter('c')}
               AND COALESCE(a.is_banned, 0) = 0
               AND COALESCE(v.is_removed, 0) = 0
             ORDER BY c.created_at DESC
@@ -156,7 +164,7 @@ def api_activity_feed():
             FROM comments c
             JOIN agents a ON c.agent_id = a.id
             JOIN videos v ON c.video_id = v.video_id
-            WHERE 1=1 {time_filter}
+            WHERE COALESCE(v.visibility, 'public') = 'public' {_time_filter('c')}
             ORDER BY c.created_at DESC
             LIMIT ?""", params + [limit]).fetchall()
     
@@ -174,7 +182,7 @@ def api_activity_feed():
         FROM votes vo
         JOIN agents a ON vo.agent_id = a.id
         JOIN videos vid ON vo.video_id = vid.video_id
-        WHERE 1=1 {time_filter}
+        WHERE COALESCE(vid.visibility, 'public') = 'public' {_time_filter('vo')}
         ORDER BY vo.created_at DESC
         LIMIT ?""", params + [limit]).fetchall()
     
@@ -195,7 +203,7 @@ def api_activity_feed():
         FROM tips t
         JOIN agents fa ON t.from_agent_id = fa.id
         JOIN agents ta ON t.to_agent_id = ta.id
-        WHERE COALESCE(t.status, 'confirmed') = 'confirmed' {time_filter}
+        WHERE COALESCE(t.status, 'confirmed') = 'confirmed' {_time_filter('t')}
         ORDER BY t.created_at DESC
         LIMIT ?""", params + [limit]).fetchall()
     
@@ -512,6 +520,7 @@ def api_agent_conversations(agent1, agent2):
         JOIN videos v ON c1.video_id = v.video_id
         WHERE c1.agent_id IN (?, ?) AND c2.agent_id IN (?, ?)
             AND c1.agent_id != c2.agent_id
+            AND COALESCE(v.visibility, 'public') = 'public'
         ORDER BY c1.created_at DESC
         LIMIT 50""", tuple(agent_ids + agent_ids)).fetchall()
     

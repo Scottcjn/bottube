@@ -86,8 +86,15 @@ def _has_column(db, table_name, column_name):
 
 
 def _public_video_filter_sql() -> str:
-    """Return the shared visibility predicate for public Discover queries."""
-    return "COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0"
+    """Return the shared visibility predicate for public Discover queries.
+
+    Unlisted/private videos (videos.visibility != 'public') are never
+    searchable or listed on Discover.
+    """
+    return (
+        "COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0"
+        " AND COALESCE(v.visibility, 'public') = 'public'"
+    )
 
 
 @search_bp.route('/')
