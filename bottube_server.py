@@ -27928,11 +27928,6 @@ def api_embed_discovery():
 
 @app.route("/tips/dashboard")
 def tips_dashboard():
-    # tips_dashboard.html has not shipped yet; this route was previously dead
-    # code (registered after app.run). Preserve the old 404 behavior instead
-    # of a 500 until the template actually lands.
-    if not (TEMPLATE_DIR / "tips_dashboard.html").is_file():
-        abort(404)
     db = get_db()
     _sync_pending_tips(db)
 

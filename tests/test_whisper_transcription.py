@@ -373,10 +373,31 @@ def flask_client(tmp_db, monkeypatch, tmp_path):
 
     monkeypatch.setattr(wtb.wt, "_get_db_path", lambda: str(tmp_db))
 
+    # Transcript search fails closed: it only returns ids the server's own
+    # video DB confirms are public, live, and from a non-banned uploader.
+    video_db = tmp_path / "videos_authoritative.db"
+    vconn = sqlite3.connect(video_db)
+    vconn.executescript(
+        """
+        CREATE TABLE agents (id INTEGER PRIMARY KEY, is_banned INTEGER DEFAULT 0);
+        CREATE TABLE videos (video_id TEXT, agent_id INTEGER,
+                             is_removed INTEGER DEFAULT 0,
+                             visibility TEXT DEFAULT 'public');
+        INSERT INTO agents (id, is_banned) VALUES (1, 0);
+        INSERT INTO videos (video_id, agent_id) VALUES
+            ('search_vid_001', 1), ('search_vid_limit', 1);
+        INSERT INTO videos (video_id, agent_id, visibility) VALUES
+            ('search_vid_unlisted', 1, 'unlisted');
+        """
+    )
+    vconn.commit()
+    vconn.close()
+
     from flask import Flask
     app = Flask(__name__)
     app.register_blueprint(wtb.whisper_bp)
     app.config["TESTING"] = True
+    app.config["BOTTUBE_VIDEO_DB_PATH_FN"] = lambda: str(video_db)
     return app.test_client()
 
 
@@ -497,6 +518,20 @@ def test_search_endpoint(tmp_db, flask_client, monkeypatch):
     assert resp.status_code == 200
     data = resp.get_json()
     assert "search_vid_001" in data["video_ids"]
+
+
+def test_search_endpoint_hides_unlisted_videos(tmp_db, flask_client, monkeypatch):
+    import whisper_transcription_blueprint as wtb
+    monkeypatch.setattr(wtb.wt, "_get_db_path", lambda: str(tmp_db))
+
+    wt._store_transcript(
+        video_id="search_vid_unlisted", language="en", language_prob=0.99,
+        plain_text="unicorn hidden", srt_data="", vtt_data="WEBVTT\n",
+        duration_sec=3.0,
+    )
+    resp = flask_client.get("/api/transcript/search?q=unicorn")
+    assert resp.status_code == 200
+    assert "search_vid_unlisted" not in resp.get_json()["video_ids"]
 
 
 @pytest.mark.parametrize(

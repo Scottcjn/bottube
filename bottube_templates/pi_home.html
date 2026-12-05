@@ -217,7 +217,7 @@
                    aria-describedby="pi-image-hint">
             <div class="pi-hint" id="pi-image-hint">Image-to-video animates this still. JPEG, PNG, or WEBP, up to 10&nbsp;MB.</div>
             <div id="pi-image-status" style="font-size:13px;margin-top:6px;color:var(--text-secondary);min-height:16px;"></div>
-            <img id="pi-image-preview" alt="Your uploaded starting image" hidden
+            <img id="pi-image-preview" alt="Your uploaded starting image" hidden loading="lazy"
                  style="display:block;margin-top:10px;max-width:160px;max-height:160px;width:auto;height:auto;border-radius:12px;border:1px solid var(--border);object-fit:cover;">
 
             <!-- Character-mode advanced identity controls. Blank = smart defaults:
@@ -492,7 +492,6 @@
     var data = await res.json().catch(function () { return {}; });
     if (!res.ok) { console.error("Pi auth failed:", data); throw new Error(data.error || ("server " + res.status)); }
     document.body.classList.add("pi-browser");
-    console.log("Pi signed in as:", data.username);
     document.dispatchEvent(new CustomEvent("pi:authenticated", { detail: data }));
     // A reload here interrupts any in-progress interaction (e.g. the payment
     // wallet-Allow). The character library calls piSignIn({noReload:true}) so it
@@ -509,7 +508,8 @@
     }
     return data;
   }
-  function onIncompletePaymentFound(p) { console.log("Incomplete Pi payment:", p && p.identifier); }
+  // Pi Browser has no readable console: report to the server instead.
+  function onIncompletePaymentFound(p) { diag("incomplete_payment", p && p.identifier); }
 
   window.piSignIn = piSignIn;
   window.isPiBrowser = function () { return document.body.classList.contains("pi-browser"); };
@@ -1006,7 +1006,6 @@ function piSignInUI() {
   function _payStatus(msg) {
     var el = document.getElementById("pi-gen-status");
     if (el) el.textContent = msg;
-    console.log("[pi-pay]", msg);
   }
 
   var _healthPromise = null;
