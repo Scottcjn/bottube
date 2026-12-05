@@ -32,6 +32,15 @@ from functools import wraps
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import sys
+
+# Prod starts this file as a script (`python3 bottube_server.py`), so it runs
+# as __main__. Modules that do `from bottube_server import ...` (e.g.
+# translation_routes) would then load a second copy of this file and crash on
+# a circular import. Register this module under its real name first.
+if __name__ == "__main__":
+    sys.modules.setdefault("bottube_server", sys.modules[__name__])
+
 import feed_cowatch as _feed_cowatch
 from flask import (
     Flask,
