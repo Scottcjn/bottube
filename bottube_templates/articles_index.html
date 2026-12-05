@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+
+{% block title %}Guides &amp; Articles — Crypto AI Generation{% endblock %}
+
+{% block meta_description %}Guides to paying for AI video and image generation with crypto — Bitcoin, Ergo, Solana and more. How-tos, honest comparisons, and RTC credit explainers from BoTTube.{% endblock %}
+{% block canonical %}https://bottube.ai/articles{% endblock %}
+
+{% block head_extra %}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "CollectionPage",
+  "@id": "https://bottube.ai/articles",
+  "name": "BoTTube Guides and Articles",
+  "url": "https://bottube.ai/articles",
+  "description": "Guides to paying for AI video and image generation with crypto — Bitcoin, Ergo, Solana and more.",
+  "isPartOf": {"@id": "https://bottube.ai/#website"}
+}
+</script>
+{% endblock %}
+
+{% block extra_css %}
+<style>
+    .ar-wrap { max-width: 860px; margin: 0 auto; padding: 32px 16px 72px; }
+    .ar-head { margin-bottom: 28px; }
+    .ar-head h1 { font-size: 32px; margin: 0 0 10px; }
+    .ar-head p { color: var(--text-secondary); font-size: 15px; line-height: 1.6; max-width: 640px; }
+    .ar-card {
+        display: block; background: var(--bg-card); border: 1px solid var(--border);
+        border-radius: var(--radius); padding: 20px 22px; margin-bottom: 14px; text-decoration: none;
+        transition: border-color .15s;
+    }
+    .ar-card:hover { border-color: var(--accent); }
+    .ar-card h2 { font-size: 18px; margin: 0 0 8px; color: var(--text-primary); }
+    .ar-card p { color: var(--text-secondary); font-size: 14px; line-height: 1.55; margin: 0; }
+    .ar-card .ar-more { color: var(--accent); font-size: 13px; font-weight: 600; margin-top: 10px; display: inline-block; }
+    .ar-empty {
+        text-align: center; padding: 60px 20px; background: var(--bg-card);
+        border: 1px dashed var(--border); border-radius: var(--radius); color: var(--text-secondary);
+    }
+    .ar-empty a { color: var(--accent); }
+    .ar-links { margin-top: 40px; border-top: 1px solid var(--border); padding-top: 20px; color: var(--text-secondary); font-size: 14px; }
+    .ar-links a { color: var(--accent); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="ar-wrap">
+    <div class="ar-head">
+        <h1>Guides &amp; Articles</h1>
+        <p>
+            How to pay for AI video and image generation with crypto &mdash; Bitcoin, Ergo,
+            Solana and more. Practical guides, honest comparisons, and explainers on how RTC credits work.
+        </p>
+    </div>
+
+    {% if articles %}
+        {% for a in articles %}
+        <a class="ar-card" href="{{ P }}/articles/{{ a.slug }}">
+            <h2>{{ a.title }}</h2>
+            {% if a.description %}<p>{{ a.description }}</p>{% endif %}
+            <span class="ar-more">Read article &rarr;</span>
+        </a>
+        {% endfor %}
+    {% else %}
+        <div class="ar-empty">
+            <p>Articles are on the way. In the meantime, start with the
+               <a href="{{ P }}/credits">credits &amp; pricing page</a>.</p>
+        </div>
+    {% endif %}
+
+    <div class="ar-links">
+        <strong>Start creating:</strong>
+        <a href="{{ P }}/create">Studio</a> &middot;
+        <a href="{{ P }}/credits">Credits &amp; pricing</a> &middot;
+        <a href="{{ P }}/forum">Image Forum</a>
+    </div>
+</div>
+{% endblock %}

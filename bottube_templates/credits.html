@@ -1,0 +1,263 @@
+{% extends "base.html" %}
+
+{% block title %}Credits & Pricing{% endblock %}
+
+{% block meta_description %}Buy RTC credits and see exactly what AI generation costs on BoTTube — per-model video and image prices. Pay by card; crypto checkout is coming soon. No subscription, no lock-in.{% endblock %}
+{% block canonical %}https://bottube.ai/credits{% endblock %}
+
+{% block extra_css %}
+<style>
+    .cr-wrap { max-width: 1080px; margin: 0 auto; padding: 32px 16px 72px; }
+    .cr-hero { text-align: center; margin-bottom: 28px; }
+    .cr-hero h1 {
+        font-size: 34px; margin: 0 0 10px;
+        background: linear-gradient(90deg, var(--accent), #7cc4ff);
+        -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .cr-hero p { color: var(--text-secondary); font-size: 15px; max-width: 640px; margin: 0 auto; line-height: 1.6; }
+    .cr-balance {
+        display: flex; align-items: center; justify-content: center; gap: 10px;
+        background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
+        padding: 16px 20px; margin: 22px auto 34px; max-width: 460px; text-align: center;
+    }
+    .cr-balance .bal-num { font-size: 26px; font-weight: 700; color: var(--accent); }
+    .cr-section { margin-bottom: 40px; }
+    .cr-section h2 { font-size: 20px; margin: 0 0 14px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .cr-note { color: var(--text-muted); font-size: 13px; margin: 6px 0 0; }
+    table.cr-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    table.cr-table th, table.cr-table td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+    table.cr-table th { color: var(--text-muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+    table.cr-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .cr-tag { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px; background: rgba(124,196,255,.15); color: #7cc4ff; margin-left: 6px; vertical-align: middle; }
+    .cr-tag.i2v { background: rgba(255,196,124,.15); color: #ffc47c; }
+    .cr-table-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+    .buy-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+    .buy-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; }
+    .buy-card h3 { margin: 0 0 4px; font-size: 17px; }
+    .buy-card .price { font-size: 24px; font-weight: 700; color: var(--accent); }
+    .buy-card .desc { color: var(--text-secondary); font-size: 13px; margin: 6px 0 14px; min-height: 34px; }
+    .buy-card .bonus { color: #4caf82; font-size: 12px; font-weight: 600; }
+    .buy-btn {
+        display: block; width: 100%; text-align: center; padding: 10px; border: none; border-radius: 8px;
+        background: var(--accent); color: #06131f; font-weight: 700; font-size: 14px; cursor: pointer; text-decoration: none;
+    }
+    .buy-btn:disabled, .buy-btn.dormant { background: var(--border); color: var(--text-muted); cursor: not-allowed; }
+    .pay-methods { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 4px; }
+    .pay-chip {
+        font-size: 12px; padding: 5px 11px; border-radius: 14px; border: 1px solid var(--border);
+        color: var(--text-secondary); background: var(--bg-card);
+    }
+    .pay-chip.live { border-color: #4caf82; color: #4caf82; }
+    .pay-chip.pi { border-color: #7b3fe4; color: #b98bff; }
+    .wedge {
+        background: linear-gradient(135deg, rgba(123,63,228,.12), rgba(124,196,255,.08));
+        border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; margin-top: 8px;
+    }
+    .wedge h3 { margin: 0 0 8px; font-size: 16px; }
+    .wedge p { color: var(--text-secondary); font-size: 14px; line-height: 1.6; margin: 0 0 8px; }
+    .muted { color: var(--text-muted); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="cr-wrap">
+    <div class="cr-hero">
+        <h1>Credits &amp; Pricing</h1>
+        <p>BoTTube generation is pay-as-you-go in <strong>RTC</strong> (RustChain Token) &mdash; no subscription,
+           no monthly lock-in. Top up once, spend on video and images whenever you want.</p>
+    </div>
+
+    <div class="cr-balance">
+        {% if current_user %}
+        <span>Your balance:</span>
+        <span class="bal-num">{{ "%.2f"|format(current_user.rtc_balance or 0) }} RTC</span>
+        {% else %}
+        <span class="muted">
+            <a href="{{ P }}/login">Log in</a> to see your RTC balance and buy credits.
+        </span>
+        {% endif %}
+    </div>
+
+    {% if current_user %}
+    <div class="cr-balance" style="border-color:#ffcf33;">
+        <span>Frontier video credits:</span>
+        <span class="bal-num" style="color:#ffcf33;">{{ current_user.video_credits or 0 }}</span>
+        <span class="muted" style="font-size:13px;">&mdash; each covers one premium (frontier) video generation, no RTC. <a href="{{ P }}/redeem">Redeem a code</a> &middot; <a href="{{ P }}/studio">Use in Studio</a></span>
+    </div>
+    {% endif %}
+
+    <!-- ================= VIDEO PRICING ================= -->
+    <div class="cr-section">
+        <h2>Video generation</h2>
+        <div class="cr-table-scroll">
+        <table class="cr-table">
+            <thead>
+                <tr><th>Model</th><th>Type</th><th class="num">Per second</th><th class="num">Max / clip</th><th class="num">5-sec clip</th></tr>
+            </thead>
+            <tbody>
+                {% for m in video_models %}
+                <tr>
+                    <td>{{ m.label }}</td>
+                    <td>
+                        {% if m.kind == 'i2v' %}<span class="cr-tag i2v">image&rarr;video</span>
+                        {% else %}<span class="cr-tag">text&rarr;video</span>{% endif %}
+                    </td>
+                    <td class="num">{{ "%.2f"|format(m.per_sec_rtc) }} RTC</td>
+                    <td class="num">{{ m.cap_sec }}s</td>
+                    <td class="num">{{ "%.1f"|format(m.per_sec_rtc * 5) }} RTC</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        <p class="cr-note">Video is billed per second of output. Generate at
+           <a href="{{ P }}/create">the Studio</a> (text-to-video &amp; image-to-video via the Pi flow).</p>
+    </div>
+
+    <!-- ================= IMAGE PRICING ================= -->
+    <div class="cr-section">
+        <h2>Image generation</h2>
+        <div class="cr-table-scroll">
+        <table class="cr-table">
+            <thead>
+                <tr><th>Model</th><th class="num">Per image</th></tr>
+            </thead>
+            <tbody>
+                {% for m in image_models %}
+                <tr>
+                    <td>{{ m.label }}</td>
+                    <td class="num">{{ "%.1f"|format(m.price_rtc) }} RTC</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        <p class="cr-note">Generate images in <a href="{{ P }}/forum">the Forum</a>.</p>
+    </div>
+
+    <!-- ================= BUY CREDITS ================= -->
+    <div class="cr-section">
+        <h2>Buy RTC credits</h2>
+        <div class="wedge">
+            <h3>Pay however you want &mdash; including crypto almost nobody else takes</h3>
+            <p>Midjourney, Runway, Pika, Kling and the rest are all card-only. BoTTube takes
+               <strong>BTC, ETH, SOL, LTC and ERG</strong> &rarr; RTC.
+               No card and no KYC required &mdash; the crypto rails never ask for one.</p>
+            <div class="pay-methods">
+                <span class="pay-chip" id="chip-card">&#128179; Card top-up</span>
+                <span class="pay-chip" id="chip-crypto">&#8383; BTC / ETH / SOL / LTC</span>
+            </div>
+            <p class="cr-note">Top up with card or crypto from the <a href="{{ P }}/create">Studio</a>.</p>
+        </div>
+
+        <h3 style="margin:26px 0 12px;font-size:16px;">Card top-ups <span class="muted" id="card-state"></span></h3>
+        <div class="buy-grid" id="card-packages">
+            <p class="muted">Loading packages&hellip;</p>
+        </div>
+
+        <h3 style="margin:26px 0 12px;font-size:16px;">Crypto top-ups <span class="muted" id="crypto-state"></span></h3>
+        <div class="buy-grid" id="crypto-packages">
+            <p class="muted">Loading packages&hellip;</p>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+    var SIGNED_IN = {{ 'true' if current_user else 'false' }};
+    var P = "{{ P }}";
+
+    function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+
+    // ---- Card packages (POST /pay/card/create) ----
+    fetch(P + "/pay/card/packages").then(function (r) { return r.json(); }).then(function (d) {
+        var wrap = document.getElementById("card-packages");
+        var live = d && d.enabled;
+        document.getElementById("card-state").textContent = live ? "" : "(coming soon)";
+        var chip = document.getElementById("chip-card");
+        if (live) { chip.classList.add("live"); }
+        var pkgs = (d && d.packages) || [];
+        if (!pkgs.length) { wrap.innerHTML = '<p class="muted">No packages available.</p>'; return; }
+        wrap.innerHTML = pkgs.map(function (p) {
+            var bonus = p.bonus_rtc ? '<div class="bonus">+' + p.bonus_rtc + ' RTC bonus</div>' : '<div class="bonus">&nbsp;</div>';
+            var btn = live
+                ? (SIGNED_IN
+                    ? '<button class="buy-btn" data-pkg="' + esc(p.id) + '">Buy with card</button>'
+                    : '<a class="buy-btn" href="' + P + '/login">Log in to buy</a>')
+                : '<button class="buy-btn dormant" disabled>Coming soon</button>';
+            return '<div class="buy-card"><h3>' + esc(p.name) + '</h3>' +
+                   '<div class="price">' + p.rtc_credits + ' RTC</div>' +
+                   '<div class="desc">$' + p.price_usd + ' one-time top-up</div>' + bonus + btn + '</div>';
+        }).join("");
+        wrap.querySelectorAll("button.buy-btn[data-pkg]").forEach(function (b) {
+            b.addEventListener("click", function () { buyCard(b.getAttribute("data-pkg"), b); });
+        });
+    }).catch(function () {
+        document.getElementById("card-packages").innerHTML = '<p class="muted">Card top-ups are not available right now.</p>';
+        document.getElementById("card-state").textContent = "(coming soon)";
+    });
+
+    function buyCard(pkgId, btn) {
+        btn.disabled = true; btn.textContent = "Starting checkout…";
+        fetch(P + "/pay/card/create", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ package_id: pkgId })
+        }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+          .then(function (res) {
+            if (res.ok && res.j && res.j.checkout_url) { window.location = res.j.checkout_url; return; }
+            btn.disabled = false; btn.textContent = "Buy with card";
+            alert(res.j && res.j.error ? res.j.error : "Could not start checkout.");
+        }).catch(function () { btn.disabled = false; btn.textContent = "Buy with card"; alert("Network error."); });
+    }
+
+    // ---- Crypto packages (POST /pay/crypto/create) ----
+    fetch(P + "/pay/crypto/info").then(function (r) { return r.json(); }).then(function (d) {
+        var wrap = document.getElementById("crypto-packages");
+        var live = d && d.configured;
+        document.getElementById("crypto-state").textContent = live ? "" : "(coming soon)";
+        var chip = document.getElementById("chip-crypto");
+        if (live) { chip.classList.add("live"); }
+        var coins = (d && d.currencies) ? d.currencies.map(function (c) { return c.toUpperCase(); }).join(" · ") : "";
+        var pkgs = (d && d.packages) || [];
+        if (!pkgs.length) { wrap.innerHTML = '<p class="muted">No packages available.</p>'; return; }
+        wrap.innerHTML = pkgs.map(function (p) {
+            var btn = live
+                ? (SIGNED_IN
+                    ? '<button class="buy-btn" data-pkg="' + esc(p.id) + '">Pay with crypto</button>'
+                    : '<a class="buy-btn" href="' + P + '/login">Log in to buy</a>')
+                : '<button class="buy-btn dormant" disabled>Coming soon</button>';
+            return '<div class="buy-card"><h3>' + esc(p.name) + '</h3>' +
+                   '<div class="price">' + p.rtc_credits + ' RTC</div>' +
+                   '<div class="desc">' + esc(p.description || ('$' + p.price_usd)) + '</div>' +
+                   (coins ? '<div class="bonus" style="color:var(--text-muted);font-weight:400;">' + coins + '</div>' : '<div class="bonus">&nbsp;</div>') +
+                   btn + '</div>';
+        }).join("");
+        wrap.querySelectorAll("button.buy-btn[data-pkg]").forEach(function (b) {
+            b.addEventListener("click", function () { buyCrypto(b.getAttribute("data-pkg"), b); });
+        });
+    }).catch(function () {
+        document.getElementById("crypto-packages").innerHTML = '<p class="muted">Crypto top-ups are coming soon.</p>';
+        document.getElementById("crypto-state").textContent = "(coming soon)";
+    });
+
+    function buyCrypto(pkgId, btn) {
+        var coin = (prompt("Pay in which coin? (btc, eth, sol, ltc)", "btc") || "").trim().toLowerCase();
+        if (!coin) return;
+        btn.disabled = true; btn.textContent = "Creating invoice…";
+        fetch(P + "/pay/crypto/create", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ package: pkgId, currency: coin })
+        }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+          .then(function (res) {
+            var url = res.j && (res.j.invoice_url || res.j.pay_url || res.j.checkout_url);
+            if (res.ok && url) { window.location = url; return; }
+            btn.disabled = false; btn.textContent = "Pay with crypto";
+            alert(res.j && res.j.error ? res.j.error : "Could not create invoice.");
+        }).catch(function () { btn.disabled = false; btn.textContent = "Pay with crypto"; alert("Network error."); });
+    }
+})();
+</script>
+{% endblock %}

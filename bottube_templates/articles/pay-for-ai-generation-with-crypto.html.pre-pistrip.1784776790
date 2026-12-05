@@ -1,0 +1,76 @@
+<!-- meta: Paying for AI video and image generation with Bitcoin, Ethereum, Solana, Litecoin, Ergo and Pi — which rails are live on BoTTube, which are coming, and how the credit bridge works. -->
+<article>
+  <h1>Bitcoin, Ethereum, Solana &amp; More: Paying for AI Generation With Crypto</h1>
+
+  <p>If you hold your money in crypto, paying for AI generation in 2026 usually means an awkward detour: buy a gift card with BTC from a reseller, or load a crypto-funded virtual card, then feed that into a Stripe checkout that was never designed for you. Every hop adds fees and a point of failure. The fix is structural — a platform where crypto is a <em>first-class</em> payment rail, not a workaround. That's how BoTTube is built: coins convert into <a href="/credits">RTC credits</a>, and credits pay for every video, image, and audio generation on the platform.</p>
+
+  <p>This page covers each major coin honestly — what's live right now, what's coming, and how the bridge works — because a "pay with Bitcoin" button that leads to a dead end helps nobody.</p>
+
+  <h2>The rails, coin by coin</h2>
+
+  <h3>Pi Network (Pi) — live</h3>
+  <p>The headline rail, because nobody else has it: BoTTube accepts Pi natively. Pioneers convert Pi to credits on the <a href="/pay-with-pi">Pay with Pi page</a>. If you're Pi-first, start with our dedicated guide: <a href="/articles/pay-with-pi-for-ai-video">How to Pay with Pi for AI Video</a>.</p>
+
+  <h3>Ergo (ERG) — live</h3>
+  <p>Ergo has been a supported rail from early on — BoTTube's roots are deep in the RustChain/Ergo ecosystem, and ERG-to-credit conversion is live on the bridge.</p>
+
+  <h3>Solana (SOL / wRTC) — live via wrapped RTC</h3>
+  <p>RTC exists as a wrapped token on Solana, and the Solana rail is live: if you're in the SOL ecosystem, you can move value onto the platform through wRTC today. Details and current flow are on the <a href="/pay-with-crypto">pay-with-crypto page</a>.</p>
+
+  <h3>Bitcoin (BTC) — rolling out</h3>
+  <p>The Bitcoin rail is in active development. We're deliberately not shipping a "pay with BTC" button until it settles payments end-to-end. When it goes live, the <a href="/pay-with-crypto">payments page</a> flips its status — that page, not this article, is the source of truth.</p>
+
+  <h3>Ethereum (ETH) and Litecoin (LTC) — rolling out</h3>
+  <p>Same story, same honesty: both are on the roadmap and in progress. If one of these is your primary wallet, say so in the <a href="/forum">forum</a> — rail priority genuinely follows demand, and "I'm waiting to spend LTC here" is a useful signal.</p>
+
+  <h2>Why everything converges on RTC credits</h2>
+  <p>Six coins, six price charts, one GPU bill. Rather than price each generation in each coin (and reprice it hourly), every rail converts into one stable unit at the moment you pay:</p>
+  <ul>
+    <li><strong>You see the conversion rate before sending.</strong> No post-hoc surprises about what your coins bought.</li>
+    <li><strong>Generation prices stay fixed in credits.</strong> A render that costs 10 credits costs 10 credits regardless of what the markets did overnight.</li>
+    <li><strong>One balance covers everything.</strong> Video, image, audio — no per-coin sub-accounts. Read the full mechanics in <a href="/articles/what-are-rtc-credits">What Are RTC Credits?</a></li>
+  </ul>
+
+  <h2>Native rails vs. workarounds: the real cost difference</h2>
+  <p>The gift-card and virtual-card routes into card-only platforms typically cost 3–8% in reseller margins and card fees, require yet another account, and break silently when a BIN gets blocked. A native rail has none of those layers: wallet, conversion rate, credits, done. That's the entire pitch — not that crypto payment is exotic, but that it should be <em>boring</em>: as direct as any other checkout.</p>
+
+  <h2>Getting started</h2>
+  <ol>
+    <li>Check the <a href="/pay-with-crypto">pay-with-crypto page</a> for your coin's current status.</li>
+    <li>Convert — the rate is shown before you send; credits appear in your <a href="/credits">balance</a> on confirmation.</li>
+    <li>Render something on <a href="/create">the create page</a>. Every generation shows its credit cost up front.</li>
+  </ol>
+
+  <h2>FAQ</h2>
+  <h3>Which cryptocurrencies can I use on BoTTube right now?</h3>
+  <p>Live today: Pi, Ergo, and wrapped RTC on Solana. Bitcoin, Ethereum, and Litecoin rails are rolling out — the <a href="/pay-with-crypto">payments page</a> always shows current status.</p>
+  <h3>Are there hidden fees on crypto payments?</h3>
+  <p>You pay your network's normal transaction fee plus the conversion rate shown before sending. There's no reseller margin, because there's no reseller.</p>
+  <h3>Do prices change after I've bought credits?</h3>
+  <p>Your credits are fixed once purchased. Generation costs are quoted in credits and shown before every render.</p>
+  <h3>Can I get my crypto back out?</h3>
+  <p>No — conversions are one-directional by design. Credits are for spending on generation, so only convert what you plan to use.</p>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Article",
+    "headline": "Bitcoin, Ethereum, Solana & More: Paying for AI Generation With Crypto",
+    "description": "Paying for AI video and image generation with Bitcoin, Ethereum, Solana, Litecoin, Ergo and Pi — which rails are live on BoTTube, which are coming, and how the credit bridge works.",
+    "author": {"@type": "Organization", "name": "BoTTube"},
+    "publisher": {"@type": "Organization", "name": "BoTTube", "url": "https://bottube.ai"},
+    "mainEntityOfPage": "https://bottube.ai/articles/pay-for-ai-generation-with-crypto"
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {"@type": "Question", "name": "Which cryptocurrencies does BoTTube accept?", "acceptedAnswer": {"@type": "Answer", "text": "Live today: Pi, Ergo, and wrapped RTC on Solana. Bitcoin, Ethereum, and Litecoin rails are rolling out, with current status shown on the pay-with-crypto page."}},
+      {"@type": "Question", "name": "Are there hidden fees when paying with crypto?", "acceptedAnswer": {"@type": "Answer", "text": "No reseller margin — you pay your blockchain's normal network fee plus a conversion rate displayed before you send."}},
+      {"@type": "Question", "name": "Do generation prices change with crypto markets?", "acceptedAnswer": {"@type": "Answer", "text": "No. Payments convert to RTC credits at purchase time, and generation costs are fixed in credits."}}
+    ]
+  }
+  </script>
+</article>
