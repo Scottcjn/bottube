@@ -15,6 +15,7 @@ Run:
 """
 from __future__ import annotations
 
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -57,6 +58,7 @@ def _mean_volume_db(path: Path):
     return None
 
 
+@unittest.skipUnless(shutil.which(FFMPEG), "ffmpeg not installed (CI runners lack it)")
 class CompositorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

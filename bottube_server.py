@@ -18242,6 +18242,12 @@ try:
 except Exception as _audio_e:
     print(f"[WARN] Audio Studio blueprint not loaded: {_audio_e}")
 
+# Startup reconcilers (render + audio recovery) re-poll providers and refund or
+# finalize orphaned paid jobs. Tests set BOTTUBE_DISABLE_STARTUP_RECOVERY=1 so the
+# threads do not race per-test temporary databases.
+_STARTUP_RECOVERY_ENABLED = os.environ.get(
+    "BOTTUBE_DISABLE_STARTUP_RECOVERY", "").strip().lower() not in {"1", "true", "yes"}
+
 # --- render durability: recover paid renders orphaned by a restart
 # Persist-intent + reconcile: on startup, re-poll any provider job whose poll
 # thread died to a restart and finalize it into a draft (money already spent).
@@ -18249,9 +18255,10 @@ try:
     from render_durability import init_render_jobs_table, recover_orphaned_renders
     init_render_jobs_table()
     import threading as _rd_threading
-    _rd_threading.Thread(target=recover_orphaned_renders, daemon=True,
-                         name='render-recovery').start()
-    print('[durable] render_jobs ready; startup recovery thread launched')
+    if _STARTUP_RECOVERY_ENABLED:
+        _rd_threading.Thread(target=recover_orphaned_renders, daemon=True,
+                             name='render-recovery').start()
+        print('[durable] render_jobs ready; startup recovery thread launched')
 except Exception as _rd_e:
     print(f'[WARN] render durability init failed: {_rd_e}')
 
@@ -18279,9 +18286,10 @@ try:
     from audio_blueprint import init_audio_jobs_table, recover_orphaned_audio_jobs
     init_audio_jobs_table()
     import threading as _ad_threading
-    _ad_threading.Thread(target=recover_orphaned_audio_jobs, daemon=True,
-                         name='audio-recovery').start()
-    print('[audio-durable] audio_jobs ready; startup refund reconciler launched')
+    if _STARTUP_RECOVERY_ENABLED:
+        _ad_threading.Thread(target=recover_orphaned_audio_jobs, daemon=True,
+                             name='audio-recovery').start()
+        print('[audio-durable] audio_jobs ready; startup refund reconciler launched')
 except Exception as _ad_e:
     print(f'[WARN] audio durability init failed: {_ad_e}')
 

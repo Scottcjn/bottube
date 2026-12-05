@@ -108,7 +108,8 @@ def _sha256_file(path: str) -> str:
 
 
 def _md5_file(path: str) -> str:
-    h = hashlib.md5()
+    # Content fingerprint for known-hash list matching, not a security primitive.
+    h = hashlib.md5(usedforsecurity=False)
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
