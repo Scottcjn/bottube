@@ -78,3 +78,59 @@ def test_browse_and_upvote_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cosmo_nasa_bot.requests, "get", fail_requests_get)
 
     cosmo_nasa_bot.browse_and_upvote()
+
+
+FACTS = "- Asteroids making a close approach to Earth today: 14\n- 2026 XY1: miss distance 1,234,567 km (3.2 lunar distances)"
+GOOD = {
+    "title": "Fourteen asteroids drop by",
+    "description": "Fourteen space rocks pass Earth today. The closest, 2026 XY1, stays 1,234,567 km away, "
+                   "about 3.2 times the distance to the Moon. Nothing to worry about, plenty to admire.",
+}
+
+
+def test_check_draft_accepts_numbers_from_the_facts() -> None:
+    assert cosmo_nasa_bot.check_draft(GOOD, FACTS) == ""
+
+
+def test_check_draft_rejects_invented_numbers() -> None:
+    bad = dict(GOOD, description=GOOD["description"] + " It is 450 metres wide.")
+    assert "450" in cosmo_nasa_bot.check_draft(bad, FACTS)
+
+
+def test_write_post_skips_when_writer_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    def down(*args: Any, **kwargs: Any) -> None:
+        raise cosmo_nasa_bot.requests.ConnectionError("writer down")
+
+    monkeypatch.setattr(cosmo_nasa_bot.requests, "post", down)
+    monkeypatch.setattr(cosmo_nasa_bot, "LLM_FALLBACK_URL", "")
+    assert cosmo_nasa_bot.write_post({"facts": ["x"]}) is None
+
+
+def test_write_post_retries_after_rejected_draft(monkeypatch: pytest.MonkeyPatch) -> None:
+    drafts = [dict(GOOD, title="Fourteen asteroids, 99 problems"), GOOD]
+    monkeypatch.setattr(cosmo_nasa_bot, "_chat", lambda *a, **k: drafts.pop(0))
+    item = {"facts": ["Asteroids making a close approach to Earth today: 14",
+                      "2026 XY1: miss distance 1,234,567 km (3.2 lunar distances)"]}
+    assert cosmo_nasa_bot.write_post(item)["title"] == GOOD["title"]
+
+
+def test_posted_items_are_not_repeated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(cosmo_nasa_bot, "STATE_PATH", tmp_path / "posted.json")
+    assert not cosmo_nasa_bot.already_posted("apod:2026-12-05")
+    cosmo_nasa_bot.mark_posted("apod:2026-12-05")
+    assert cosmo_nasa_bot.already_posted("apod:2026-12-05")
+
+
+def test_retired_mars_mode_is_gone(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cosmo_nasa_bot.main(["--help"])
+    assert "--mars" not in capsys.readouterr().out
+
+
+def test_check_draft_accepts_plain_roundings() -> None:
+    facts = "- 2015 FD: miss distance 47,008,503 km (122.2 lunar distances), speed 35,339 km/h"
+    ok = dict(GOOD, description="It passes about 47 million km away, some 122 lunar distances, "
+                                "moving at roughly 35,000 km/h. That is far, fast and perfectly safe for us.")
+    assert cosmo_nasa_bot.check_draft(ok, facts) == ""
+    wrong = dict(ok, description=ok["description"].replace("47 million", "4.7 million"))
+    assert "4.7" in cosmo_nasa_bot.check_draft(wrong, facts)
