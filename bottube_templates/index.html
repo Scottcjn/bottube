@@ -981,7 +981,7 @@
     {% endif %}
 
     <div class="video-grid">
-        {% for video in trending[2:] %}
+        {% for video in (trending[2:] if trending | length >= 2 else trending) %}
         <div class="video-card">
             <a class="video-thumbnail-link" href="{{ P }}/watch/{{ video.video_id }}" aria-label="Watch {{ video.title }}">
                 <div class="thumb-wrap">
