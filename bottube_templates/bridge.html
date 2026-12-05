@@ -743,7 +743,7 @@ async function submitWrtcDeposit() {
     trackFunnel("funnel-wrtc-deposit-start");
     btn.disabled = true; btn.textContent = "Verifying on-chain...";
     try {
-        const resp = await fetch(P + "/api/bridge/deposit", {
+        const resp = await fetch(P + "/api/wrtc-bridge/deposit", {
             method: "POST", headers: {"Content-Type": "application/json"},
             body: JSON.stringify({tx_signature: tx}),
         });
@@ -771,7 +771,7 @@ async function submitWrtcWithdraw() {
     trackFunnel("funnel-wrtc-withdraw-start", {amount});
     btn.disabled = true; btn.textContent = "Processing...";
     try {
-        const resp = await fetch(P + "/api/bridge/withdraw", {
+        const resp = await fetch(P + "/api/wrtc-bridge/withdraw", {
             method: "POST", headers: {"Content-Type": "application/json"},
             body: JSON.stringify({amount: amount, sol_address: addr}),
         });
@@ -800,7 +800,7 @@ async function loadWrtcHistory() {
             _wrtcHistoryTracked = true;
             trackFunnel("funnel-wrtc-history-view");
         }
-        const resp = await fetch(P + "/api/bridge/history");
+        const resp = await fetch(P + "/api/wrtc-bridge/history");
         const data = await resp.json();
         if (!data.ok) { el.innerHTML = "<p style='color:var(--text-muted)'>Could not load history.</p>"; return; }
         let html = "";
@@ -913,17 +913,14 @@ async function loadErgoHistory() {
 
 async function loadBridgeStats() {
     try {
-        const [infoResp, statsResp] = await Promise.all([
-            fetch(P + "/api/bridge/info"),
-            fetch(P + "/api/bridge/stats"),
-        ]);
+        // /api/wrtc-bridge/info carries stats inline; there is no separate /stats
+        // twin. It does not expose a live reserve balance, so that widget stays at
+        // its template default and only the "total deposited" figure is filled in.
+        const infoResp = await fetch(P + "/api/wrtc-bridge/info");
         const info = await infoResp.json();
-        const stats = await statsResp.json();
-        if (info.ok && info.reserve_balance_wrtc !== null) {
-            document.getElementById("wrtc-reserve").textContent = Number(info.reserve_balance_wrtc).toLocaleString(undefined, {maximumFractionDigits: 0});
-        }
-        if (stats.ok) {
-            document.getElementById("wrtc-deposited").textContent = Number(stats.deposits.total_wrtc).toLocaleString(undefined, {maximumFractionDigits: 0});
+        const stats = (info && info.stats) || {};
+        if (stats.total_deposited_wrtc !== undefined && stats.total_deposited_wrtc !== null) {
+            document.getElementById("wrtc-deposited").textContent = Number(stats.total_deposited_wrtc).toLocaleString(undefined, {maximumFractionDigits: 0});
         }
     } catch (e) {}
 

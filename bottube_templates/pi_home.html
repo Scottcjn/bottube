@@ -1,125 +1,553 @@
 {% extends "base.html" %}
-{% block title %}BoTTube for Pi{% endblock %}
+{% block title %}PiTube for Pi{% endblock %}
 
 {% block extra_css %}
 <style>
-    .pi-wrap { max-width: 820px; margin: 0 auto; padding: 8px 0 40px; }
-    .pi-hero { text-align: center; padding: 28px 16px 8px; }
+    .pi-wrap { max-width: 640px; margin: 0 auto; padding: 8px 14px 48px; }
+    .pi-hero { text-align: center; padding: 26px 8px 6px; }
     .pi-hero .pi-badge { display:inline-block; background:#7d4dff; color:#fff; font-weight:700;
         font-size:12px; letter-spacing:.5px; padding:4px 12px; border-radius:999px; margin-bottom:14px; }
-    .pi-hero h1 { font-size: 30px; margin-bottom: 8px; }
-    .pi-hero p { color: var(--text-secondary); font-size: 16px; max-width: 560px; margin: 0 auto; }
-    .pi-signin { text-align:center; margin: 22px 0 8px; }
-    .pi-signin button { font-size:17px; font-weight:700; padding:14px 34px; border:none; cursor:pointer;
-        border-radius:999px; background:#7d4dff; color:#fff; }
-    .pi-signin button:hover { background:#6a3ff0; }
-    .pi-signin .pi-status { display:block; margin-top:10px; color:var(--text-secondary); font-size:13px; }
-    .pi-section { margin-top: 30px; }
+    .pi-hero h1 { font-size: 28px; margin-bottom: 8px; }
+    .pi-hero p { color: var(--text-secondary); font-size: 15px; max-width: 520px; margin: 0 auto; }
+
+    .pi-signin { text-align:center; margin: 20px 0 4px; }
+    .pi-signin button { font-size:15px; font-weight:700; padding:11px 26px; border:none; cursor:pointer;
+        border-radius:999px; background:transparent; color:var(--text-primary); border:1px solid var(--border); }
+    .pi-signin button:hover { border-color:#7d4dff; color:#7d4dff; }
+    .pi-signin .pi-status { display:block; margin-top:9px; color:var(--text-secondary); font-size:13px; }
+
+    .pi-section { margin-top: 26px; }
     .pi-section h2 { font-size: 19px; margin-bottom: 6px; text-align:center; }
-    .pi-section .sub { color: var(--text-secondary); font-size: 14px; text-align:center; margin-bottom: 18px; }
-    .tiers { display:grid; gap:14px; }
-    .tier { position:relative; background: var(--bg-secondary); border:1px solid var(--border);
-        border-left-width:5px; border-radius: var(--radius); padding: 18px 20px; }
-    .tier.cheap  { border-left-color:#2ba640; }
-    .tier.pop    { border-left-color:#3ea6ff; }
-    .tier.prem   { border-left-color:#ff4444; }
-    .tier h3 { font-size:18px; margin-bottom:4px; }
-    .tier p  { color: var(--text-secondary); font-size:14px; margin-bottom:10px; }
-    .tier .price { font-size:26px; font-weight:800; color:#ffcf33; }
-    .tier .tbadge { position:absolute; top:16px; right:16px; font-size:11px; font-weight:700;
-        padding:3px 10px; border-radius:999px; color:#fff; }
-    .tier.cheap .tbadge { background:#2ba640; }
-    .tier.pop   .tbadge { background:#3ea6ff; }
-    .tier.prem  .tbadge { background:#ff4444; }
-    .tier .buy { margin-top:12px; display:inline-block; padding:9px 22px; border-radius:999px;
-        background:#7d4dff; color:#fff; font-weight:700; border:none; cursor:pointer; font-size:14px; }
-    .tier .buy:hover { background:#6a3ff0; }
-    .pi-foot { text-align:center; color:var(--text-muted); font-size:13px; margin-top:26px; }
-    .pi-foot a { color: var(--accent); }
-    /* When not actually inside Pi Browser, show a gentle note instead of dead buttons. */
-    .pi-note { display:none; text-align:center; color:var(--text-muted); font-size:13px; margin-top:8px; }
+    .pi-section .sub { color: var(--text-secondary); font-size: 14px; text-align:center; margin-bottom: 20px; }
+
+    .pi-field { margin: 16px 0; }
+    .pi-field label { display:block; font-weight:700; margin-bottom:7px; font-size:15px; }
+    .pi-field textarea, .pi-field select { box-sizing:border-box; width:100%;
+        padding:13px; border:1px solid var(--border); border-radius:12px;
+        background:var(--bg-secondary); color:var(--text-primary); font:inherit; font-size:16px; }
+    .pi-field textarea { min-height:104px; resize:vertical; }
+    .pi-field select { appearance:none; -webkit-appearance:none; cursor:pointer;
+        background-image:linear-gradient(45deg,transparent 50%,var(--text-secondary) 50%),
+            linear-gradient(135deg,var(--text-secondary) 50%,transparent 50%);
+        background-position:calc(100% - 20px) 22px, calc(100% - 14px) 22px;
+        background-size:6px 6px, 6px 6px; background-repeat:no-repeat; padding-right:40px; }
+
+    .pi-generate { display:block; width:100%; margin-top:8px; padding:16px 20px; border:none;
+        border-radius:14px; background:#7d4dff; color:#fff; font-weight:800; font-size:17px;
+        cursor:pointer; transition:background .15s ease; }
+    .pi-generate:hover:not(:disabled) { background:#6a3ff0; }
+    .pi-generate:disabled { opacity:.45; cursor:not-allowed; background:#555; }
+    .pi-hint { text-align:center; color:var(--text-muted); font-size:12px; margin-top:8px; }
+
+    .pi-gen-status { text-align:center; margin-top:14px; font-size:14px; color:var(--text-secondary);
+        min-height:18px; word-break:break-word; }
+
+    .pi-progress { display:flex; align-items:center; justify-content:center; gap:6px; margin-top:14px; }
+    .pi-progress .step { flex:0 1 auto; text-align:center; font-size:12px; font-weight:700;
+        padding:7px 12px; border-radius:999px; border:1px solid var(--border);
+        color:var(--text-muted); background:var(--bg-secondary); }
+    .pi-progress .step.active { border-color:#7d4dff; color:#fff; background:#7d4dff; }
+    .pi-progress .step.complete { border-color:#2ba640; color:#2ba640; }
+    .pi-progress .arrow { color:var(--text-muted); font-size:12px; }
+
+    .pi-retry { margin-top:14px; padding:13px 15px; border-radius:12px; font-size:13px;
+        border:1px solid #ff4444; background:rgba(255,68,68,.08); color:var(--text-primary); }
+    .pi-result { display:block; text-align:center; margin-top:16px; padding:14px; border-radius:12px;
+        background:#2ba640; color:#fff; font-weight:800; text-decoration:none; }
+    /* hidden attribute must always win over the display rules above/below */
+    [hidden] { display: none !important; }
+
+    .pi-note { display:none; text-align:center; color:var(--text-muted); font-size:13px; margin-top:16px; }
     body:not(.pi-browser) .pi-note { display:block; }
-    body:not(.pi-browser) .tier .buy { opacity:.5; }
+    body:not(.pi-browser) .pi-generate { opacity:.45; }
+
+    .pi-foot { text-align:center; color:var(--text-muted); font-size:13px; margin-top:30px; }
+    .pi-foot a { color: var(--accent); }
+
+    /* "Your pending videos" — one card per finished-but-unpublished draft. */
+    .pi-pending-refresh { font-size:12px; background:transparent; border:1px solid var(--border);
+        color:var(--text-secondary); border-radius:8px; padding:4px 10px; cursor:pointer; margin-left:8px; }
+    .pi-pending-refresh:hover { border-color:#7d4dff; color:#7d4dff; }
+    .pi-draft-card { border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:14px;
+        background:var(--bg-secondary); }
+    .pi-draft-card video { width:100%; border-radius:12px; background:#000; }
+    .pi-draft-meta { margin-top:10px; }
+    .pi-draft-title { font-weight:700; font-size:15px; word-break:break-word; }
+    .pi-draft-time { color:var(--text-muted); font-size:12px; margin-top:2px; }
+    .pi-draft-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:12px; }
+    .pi-draft-actions button, .pi-draft-actions a { flex:1 1 120px; padding:13px; border-radius:12px;
+        font-weight:700; font-size:14px; cursor:pointer; text-align:center; box-sizing:border-box; }
+    .pi-draft-publish { border:none; background:#2ba640; color:#fff; }
+    .pi-draft-download { border:1px solid var(--border); background:transparent; color:var(--text-primary); text-decoration:none; }
+    .pi-draft-discard { border:1px solid var(--border); background:transparent; color:var(--text-primary); }
+    .pi-draft-cardstatus { text-align:center; font-size:13px; color:var(--text-secondary); margin-top:10px; min-height:16px; }
 </style>
 {% endblock %}
 
 {% block content %}
-<!-- TESTNET-only Pi app → init the Pi SDK in sandbox/testnet mode (matches server
-     PI_SANDBOX=1). Set before the deferred pi_auth.js / pi_pay.js execute. -->
+<!-- This app and its server API key are Testnet-only. Pi payments created with
+     sandbox:false belong to the production app environment and are invisible to
+     the Testnet API key (/v2/payments/:id returns 404), so keep both SDK flows on
+     sandbox:true until the app and backend are deliberately migrated together. -->
 <script>window.PI_SANDBOX = true;</script>
+
 <div class="pi-wrap">
     <div class="pi-hero">
         <span class="pi-badge">π  PI NETWORK</span>
-        <h1>BoTTube for Pioneers</h1>
-        <p>Sign in with Pi and pay in Pi to generate video on our LTX-2 pipeline.
-           The agent-native video platform — now Pi-friendly.</p>
+        <h1>PiTube for Pioneers</h1>
+        <p>Type a prompt, pick a model, pay in Pi — we render your video and post it to your channel.
+           Paying also signs you up, so you can start right away.</p>
     </div>
 
     <div class="pi-signin">
-        <button id="pi-signin-btn" onclick="piSignInUI()">Sign in with Pi</button>
-        <span class="pi-status" id="pi-status">Open this page in the Pi Browser to sign in.</span>
+        <button id="pi-signin-btn" onclick="piSignInUI()">Sign in with Pi (optional)</button>
+        <span class="pi-status" id="pi-status">Signing in is optional — paying in Pi creates your account automatically.</span>
     </div>
 
-    <!-- Developer setup: complete the Pi Developer Portal checklist's "process a
-         user-to-app payment" step. Visible only with ?setup=1 so it isn't shown to
-         normal visitors. Pushes a small test payment through /pi/approve + /pi/complete. -->
-    <div id="pi-setup" style="display:block; text-align:center; margin:14px 0; padding:14px;
-         border:1px dashed #7d4dff; border-radius:10px;">
-        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:8px;">
-            Developer setup — complete the Pi checklist's test payment:</div>
-        <button onclick="piBuy && piBuy('test_payment')"
-            style="padding:11px 26px;border:none;border-radius:999px;background:#7d4dff;color:#fff;font-weight:700;cursor:pointer;">
-            Make test payment (0.1 Pi)</button>
-        <span class="pi-status" id="pi-setup-status" style="display:block;margin-top:8px;color:var(--text-secondary);font-size:12px;"></span>
+    <!-- ================= YOUR VIDEOS (drafts + published library) ============
+         Finished renders sit as private DRAFTS until the owner publishes or
+         discards them. If a user starts a SECOND render before deciding on the
+         first, the earlier draft would otherwise be orphaned (saved, just not
+         shown). This lists EVERY pending draft (GET /api/video/mine, draft=true)
+         so each can be previewed + acted on, PLUS the user's PUBLISHED renders,
+         which play INLINE here via their preview_url — on the Pi host there is
+         no watch page (/watch redirects to /pi) and no the main site link, so this
+         list IS the library. Hidden until >=1 item exists; revealed on page load
+         and after each render completes. Auth + refresh reuse the page's shared
+         api() helper (Pi-session, noReload 401 retry).
+         ===================================================================== -->
+    <div class="pi-section" id="pi-pending" hidden>
+        <h2>🎬 Your videos</h2>
+        <div class="sub">Drafts wait on your decision; published videos play right here in your library.
+            <button id="pi-pending-refresh" class="pi-pending-refresh" type="button">Refresh</button>
+        </div>
+        <div class="pi-gen-status" id="pi-pending-status"></div>
+        <div id="pi-pending-list"></div>
     </div>
-    <script>
-      if (/[?&]setup=1/.test(location.search)) {
-        var el = document.getElementById("pi-setup"); if (el) el.style.display = "block";
-      }
-    </script>
 
     <div class="pi-section">
         <h2>Pay in Pi · get the video made</h2>
-        <div class="sub">Type your prompt, pick a tier, pay in Pi — we render it and post it to your channel.</div>
-        <div class="tiers">
-            {% for t in pi_tiers %}
-            <div class="tier {{ 'cheap' if loop.index0==0 else ('pop' if loop.index0==1 else 'prem') }}">
-                <span class="tbadge">{{ t.badge }}</span>
-                <h3>{{ t.name }}</h3>
-                <p>{{ t.desc }}</p>
-                <div class="price">~{{ t.pi }} Pi</div>
-                <button class="buy" data-product="{{ t.key }}"
-                    onclick="piBuy && piBuy(this.getAttribute('data-product'))">Generate · pay {{ t.pi }} Pi</button>
+        <div class="sub">Three steps: describe it, pick a model, tap Generate.</div>
+
+        <!-- Consistent Character mode (v1 "Locked Frame -> Animate"). Lock ONE
+             image; every clip animates that EXACT frame (image-to-video), so the
+             face never drifts between clips. Identity lives in the locked pixels;
+             the prompt drives only motion. Turning it on forces an image-to-video
+             model and reveals the locked-frame upload + advanced identity controls. -->
+        <div class="pi-field" id="pi-character-box"
+             style="border:1px solid #3a2f66;border-radius:14px;padding:14px 16px;background:rgba(125,77,255,.08);">
+            <label for="pi-character-toggle"
+                   style="display:flex;align-items:center;gap:10px;cursor:pointer;font-weight:800;margin:0;">
+                <input type="checkbox" id="pi-character-toggle" style="width:18px;height:18px;flex:0 0 auto;">
+                🎭 Consistent Character
+            </label>
+            <div class="pi-hint" id="pi-character-hint" style="margin-top:8px;">
+                Keep the SAME character across every clip. Lock one image of them, then just
+                describe the motion — their face won't change, morph, or grow phantom jewelry.
             </div>
-            {% endfor %}
+
+            <!-- Persistent library: save the locked subject ONCE and reuse it forever.
+                 Revealed only in Consistent Character mode. Picking a saved subject
+                 fills the locked frame + seed + negative automatically. -->
+            <div id="pi-library" hidden style="margin-top:14px;border-top:1px solid #3a2f66;padding-top:12px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                    <strong style="font-size:14px;">My Characters &amp; Vehicles</strong>
+                    <button id="pi-lib-refresh" type="button"
+                        style="font-size:12px;background:transparent;border:1px solid var(--border);color:var(--text-secondary);border-radius:8px;padding:4px 10px;cursor:pointer;">Refresh</button>
+                </div>
+                <div id="pi-lib-status" style="font-size:12px;color:var(--text-muted);margin-top:6px;min-height:15px;"></div>
+                <div id="pi-lib-grid" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;"></div>
+
+                <!-- Save the currently-locked frame as a named, reusable subject. -->
+                <div id="pi-lib-save" hidden style="margin-top:12px;padding:10px;border:1px dashed #3a2f66;border-radius:10px;">
+                    <div style="font-size:13px;font-weight:700;margin-bottom:6px;">Save this locked frame</div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <input id="pi-lib-name" type="text" maxlength="60" placeholder="Name (e.g. Patch)"
+                               style="flex:2 1 140px;padding:9px;border-radius:9px;border:1px solid var(--border);background:transparent;color:var(--text-primary);box-sizing:border-box;">
+                        <select id="pi-lib-kind" aria-label="Subject type"
+                               style="flex:1 1 110px;padding:9px;border-radius:9px;border:1px solid var(--border);background:var(--bg-secondary);color:var(--text-primary);box-sizing:border-box;">
+                            <option value="character">Character</option>
+                            <option value="vehicle">Vehicle</option>
+                            <option value="object">Object</option>
+                            <option value="scene">Scene</option>
+                        </select>
+                    </div>
+                    <button id="pi-lib-save-btn" type="button"
+                        style="display:block;width:100%;margin-top:8px;padding:10px;border:none;border-radius:10px;background:#7d4dff;color:#fff;font-weight:700;font-size:14px;cursor:pointer;">Save to my library</button>
+                    <div class="pi-hint" style="margin-top:6px;">Upload &amp; lock a frame above first — then save it to reuse across sessions.</div>
+                </div>
+            </div>
         </div>
-        <div class="pi-note">Payments run inside the Pi Browser. On the open web, BoTTube uses RTC instead —
-            <a href="/">go to standard BoTTube</a>.</div>
+
+        <div class="pi-field">
+            <label for="pi-video-prompt">1 · Describe your video</label>
+            <textarea id="pi-video-prompt" maxlength="500"
+                placeholder="Example: A cinematic flight through a glowing Louisiana cypress swamp at dusk"></textarea>
+            <div class="pi-hint" id="pi-motion-hint" hidden
+                 style="margin-top:6px;color:#b79bff;">
+                Character mode: describe only the <strong>motion &amp; camera</strong> — e.g.
+                “she turns and raises her hand, slow zoom in.” Don't describe her face or outfit;
+                the locked image is who she is.
+            </div>
+        </div>
+
+        <div class="pi-field">
+            <label for="pi-model">2 · Pick a model</label>
+            <select id="pi-model" aria-label="Video model and price">
+                <option value="">Loading models…</option>
+            </select>
+        </div>
+
+        <!-- Video length: revealed only for text-to-video models (image-to-video is a
+             single ~5s shot). Longer clips are stitched from several renders; the RTC
+             value scales per second (internal RTC reference). -->
+        <div class="pi-field" id="pi-duration-field" hidden>
+            <label for="pi-duration">3 · Video length — <span id="pi-duration-readout" style="color:#b79bff;font-weight:800;">5s</span></label>
+            <input id="pi-duration" type="range" min="3" max="5" step="1" value="5"
+                   aria-label="Video length in seconds"
+                   style="width:100%;accent-color:#7d4dff;cursor:pointer;">
+            <div class="pi-hint" id="pi-length-price" style="margin-top:8px;font-weight:700;color:var(--text-secondary);"></div>
+            <div class="pi-hint" id="pi-length-note" style="margin-top:4px;"></div>
+        </div>
+
+        <!-- Image-to-video: revealed only when a "needs_image" model is picked. -->
+        <div class="pi-field" id="pi-image-field" hidden>
+            <label for="pi-image">Upload a starting image</label>
+            <input id="pi-image" type="file" accept="image/jpeg,image/png,image/webp"
+                   aria-describedby="pi-image-hint">
+            <div class="pi-hint" id="pi-image-hint">Image-to-video animates this still. JPEG, PNG, or WEBP, up to 10&nbsp;MB.</div>
+            <div id="pi-image-status" style="font-size:13px;margin-top:6px;color:var(--text-secondary);min-height:16px;"></div>
+            <img id="pi-image-preview" alt="Your uploaded starting image" hidden
+                 style="display:block;margin-top:10px;max-width:160px;max-height:160px;width:auto;height:auto;border-radius:12px;border:1px solid var(--border);object-fit:cover;">
+
+            <!-- Character-mode advanced identity controls. Blank = smart defaults:
+                 the seed auto-pins to the locked image (same frame -> same seed, so
+                 re-generations stay on-model), and the negative prompt uses the
+                 anti-drift default. Revealed only in Consistent Character mode. -->
+            <details id="pi-character-advanced" hidden style="margin-top:12px;">
+                <summary style="cursor:pointer;font-size:13px;color:var(--text-secondary);">Advanced · seed &amp; negative prompt</summary>
+                <div style="margin-top:10px;">
+                    <label for="pi-seed" style="font-size:13px;display:block;margin-bottom:4px;">Seed <span style="color:var(--text-secondary);">(blank = auto-pinned to your locked image)</span></label>
+                    <input id="pi-seed" type="number" min="0" inputmode="numeric" placeholder="auto"
+                           style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:transparent;color:var(--text-primary);box-sizing:border-box;">
+                </div>
+                <div style="margin-top:10px;">
+                    <label for="pi-negative" style="font-size:13px;display:block;margin-bottom:4px;">Negative prompt <span style="color:var(--text-secondary);">(blank = anti-drift default)</span></label>
+                    <textarea id="pi-negative" maxlength="500" rows="2"
+                              placeholder="different person, face morph, extra earrings, identity shift…"
+                              style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:transparent;color:var(--text-primary);box-sizing:border-box;"></textarea>
+                </div>
+            </details>
+        </div>
+
+        <button id="pi-generate" class="pi-generate" type="button" disabled>Generate</button>
+        <div class="pi-hint">You pay only when you tap Generate. The price is shown on the button.</div>
+
+        <!-- TEMP diagnostic: 0.1 Test-Pi button to isolate whether any payment approves. Remove after testing. -->
+        <button id="pi-test-payment" type="button"
+            style="display:block;width:100%;margin-top:10px;padding:11px;border:1px dashed #7d4dff;border-radius:12px;background:transparent;color:#b79bff;font-size:13px;font-weight:700;cursor:pointer;"
+            onclick="window.piBuy && window.piBuy('test_payment')">
+            🧪 Test payment (0.1 Test Pi) · diagnostic
+        </button>
+
+        <!-- DEV flow test: generate WITHOUT paying (only visible with ?tg=<key>). Remove before public launch. -->
+        <button id="pi-devgen" type="button" hidden
+            style="display:block;width:100%;margin-top:10px;padding:12px;border:1px dashed #2ba640;border-radius:12px;background:transparent;color:#7fe0a0;font-size:13px;font-weight:800;cursor:pointer;">
+            🎬 DEV: generate this model — no payment
+        </button>
+
+        <div class="pi-gen-status" id="pi-gen-status"></div>
+
+        <div class="pi-progress" id="pi-progress" hidden>
+            <span class="step" id="pi-step-queued">Queued</span>
+            <span class="arrow">→</span>
+            <span class="step" id="pi-step-rendering">Rendering</span>
+            <span class="arrow">→</span>
+            <span class="step" id="pi-step-done">Done</span>
+        </div>
+
+        <div class="pi-retry" id="pi-retry-note" hidden>
+            Your render failed, so we added a <strong>free retry credit</strong> to this payment —
+            you will <strong>not</strong> be charged again. Reply in the Pi app or contact PiTube
+            support to redeem it and re-render your video at no cost.
+        </div>
+
+        <a id="pi-video-result" class="pi-result" hidden target="_top" rel="noopener">Open your finished video ▸</a>
+
+        <div id="pi-preview" hidden style="margin-top:18px;">
+            <div style="text-align:center;color:var(--text-secondary);font-size:14px;margin-bottom:10px;">
+                Preview your video, then choose. It is <strong>not</strong> on your channel yet.
+            </div>
+            <video id="pi-preview-video" controls playsinline preload="metadata" style="width:100%;border-radius:12px;background:#000;"></video>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;">
+                <button id="pi-publish-btn" type="button" style="flex:1 1 150px;padding:14px;border:none;border-radius:12px;background:#2ba640;color:#fff;font-weight:800;font-size:15px;cursor:pointer;">Publish to my channel</button>
+                <button id="pi-download-btn" type="button" style="flex:1 1 120px;padding:14px;border:1px solid var(--border);border-radius:12px;background:transparent;color:var(--text-primary);font-weight:700;font-size:15px;cursor:pointer;">Download (keep private)</button>
+                <button id="pi-discard-btn" type="button" style="flex:1 1 120px;padding:14px;border:1px solid var(--border);border-radius:12px;background:transparent;color:var(--text-primary);font-weight:700;font-size:15px;cursor:pointer;">Keep private / discard</button>
+            </div>
+            <!-- Download is non-destructive: same-origin <a download> saves the draft
+                 file to the device; the draft stays private + still publishable. -->
+            <a id="pi-download-link" hidden></a>
+            <div id="pi-publish-status" style="text-align:center;font-size:13px;color:var(--text-secondary);margin-top:10px;min-height:16px;"></div>
+        </div>
+
+        <div class="pi-note">Payments run inside the Pi Browser. Open this page in the Pi Browser to
+            generate and pay with Pi.</div>
+    </div>
+
+    <!-- ================= AUDIO: pay Pi to generate music / SFX / voice =========
+         Reuses the same Pi payment plumbing as video (piBuy -> /pi/approve ->
+         /pi/complete). Audio products (audio_*) come from /pi/health. On complete
+         the server queues an audio job and returns status_url=/api/audio/status/... -->
+    <div class="pi-section" id="pi-audio-section" hidden>
+        <h2>🔊 Or make audio</h2>
+        <div class="sub">Generate a music track, a sound effect, or a spoken voiceover — pay in Pi, download the result.</div>
+
+        <div class="pi-field">
+            <label for="pi-audio-prompt">1 · Describe the sound</label>
+            <textarea id="pi-audio-prompt" maxlength="500"
+                placeholder="Example: warm lo-fi hip-hop, rainy night, mellow piano"></textarea>
+        </div>
+
+        <div class="pi-field">
+            <label for="pi-audio-model">2 · Pick a type &amp; model</label>
+            <select id="pi-audio-model" aria-label="Audio model and price">
+                <option value="">Loading audio models…</option>
+            </select>
+        </div>
+
+        <div class="pi-field" id="pi-audio-duration-field">
+            <label for="pi-audio-duration">3 · Length — <span id="pi-audio-duration-readout" style="color:#b79bff;font-weight:800;">15s</span></label>
+            <input id="pi-audio-duration" type="range" min="3" max="47" step="1" value="15"
+                   aria-label="Audio length in seconds"
+                   style="width:100%;accent-color:#7d4dff;cursor:pointer;">
+        </div>
+
+        <button id="pi-audio-generate" class="pi-generate" type="button" disabled>Generate</button>
+        <div class="pi-hint">You pay only when you tap Generate. The price is shown on the button.</div>
+
+        <div class="pi-gen-status" id="pi-audio-status"></div>
+        <div id="pi-audio-result" hidden style="margin-top:16px;">
+            <audio id="pi-audio-player" controls style="width:100%;"></audio>
+            <video id="pi-audio-video" controls playsinline hidden style="width:100%;border-radius:12px;background:#000;"></video>
+            <div style="text-align:center;margin-top:8px;">
+                <a id="pi-audio-download" href="#" download style="color:#b79bff;font-weight:700;">Download →</a>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= ASK ELYA (PiTube host chat) =======================
+         Reachable entry to the shared /api/sophia assistant. On the Pi host the
+         server hands Elya the PiTube-only persona (Pi + credits, no other rails,
+         never names any other platform), so this widget just POSTs the message. Anonymous,
+         conversation-only for Pioneers (no generation is triggered from here). It
+         calls /api/sophia same-origin and does NOT touch piSignIn/_piPayInFlight,
+         the character library, pending videos, or the duration slider. -->
+    <div class="pi-section" id="pi-elya">
+        <h2>💬 Ask Elya</h2>
+        <div class="sub">Your PiTube host — ask about making videos, credits, or getting started.</div>
+        <div id="pi-elya-log" class="pi-elya-log" aria-live="polite"></div>
+        <div class="pi-elya-row">
+            <input id="pi-elya-input" class="pi-elya-input" type="text" maxlength="2000"
+                   placeholder="Ask Elya anything about PiTube…" autocomplete="off">
+            <button id="pi-elya-send" class="pi-elya-send" type="button">Send</button>
+        </div>
     </div>
 
     <div class="pi-foot">
-        Pi is sellable for USDC and is an on-ramp to <strong>RTC</strong>.
-        Prefer RTC? <a href="/">Standard BoTTube</a> · <a href="/for-ai">For AI agents</a>
+        Pay with Pi to generate — you only pay when you tap Generate, and the price is shown on the button.
     </div>
 </div>
 
+<style>
+    /* Ask Elya — Pi-branded chat (purple #7d4dff to match the page). */
+    #pi-elya .pi-elya-log { border:1px solid var(--border); border-radius:12px; background:var(--bg-secondary);
+        padding:12px; max-height:300px; overflow-y:auto; font-size:14px; }
+    #pi-elya .pi-elya-log:empty { display:none; }
+    #pi-elya .msg { margin:6px 0; line-height:1.4; word-break:break-word; }
+    #pi-elya .msg.you { text-align:right; }
+    #pi-elya .msg .b { display:inline-block; padding:8px 12px; border-radius:14px; max-width:88%; white-space:pre-wrap; }
+    #pi-elya .msg.you .b { background:#7d4dff; color:#fff; }
+    #pi-elya .msg.elya .b { background:var(--bg-primary,#151515); border:1px solid var(--border); color:var(--text-primary); }
+    #pi-elya .pi-elya-row { display:flex; gap:8px; margin-top:12px; }
+    #pi-elya .pi-elya-input { flex:1; box-sizing:border-box; padding:13px; border:1px solid var(--border);
+        border-radius:12px; background:var(--bg-secondary); color:var(--text-primary); font:inherit; font-size:16px; }
+    #pi-elya .pi-elya-send { padding:0 22px; border:none; border-radius:12px; background:#7d4dff; color:#fff;
+        font-weight:800; font-size:15px; cursor:pointer; }
+    #pi-elya .pi-elya-send:hover:not(:disabled) { background:#6a3ff0; }
+    #pi-elya .pi-elya-send:disabled { opacity:.5; cursor:not-allowed; }
+</style>
 <script>
-// Reflect Pi sign-in state on this page (pi_auth.js fires the auth + sets body.pi-browser).
-document.addEventListener("pi:authenticated", function (e) {
-    var s = document.getElementById("pi-status");
-    if (s) s.textContent = "Signed in as " + ((e.detail && e.detail.username) || "Pioneer");
-    var b = document.getElementById("pi-signin-btn");
-    if (b) b.style.display = "none";
-});
+(function () {
+  // Self-contained Elya chat. Does not share state with the Pi pay/library/pending
+  // scripts; it only POSTs to /api/sophia (same-origin => Pi host => PiTube persona).
+  if (window.__piElyaChat) return;
+  window.__piElyaChat = true;
+  var log = document.getElementById("pi-elya-log");
+  var input = document.getElementById("pi-elya-input");
+  var sendBtn = document.getElementById("pi-elya-send");
+  if (!log || !input || !sendBtn) return;
+  var history = [];
+  function bubble(who, text) {
+    var row = document.createElement("div");
+    row.className = "msg " + (who === "you" ? "you" : "elya");
+    var b = document.createElement("div");
+    b.className = "b";
+    b.textContent = text;
+    row.appendChild(b);
+    log.appendChild(row);
+    log.scrollTop = log.scrollHeight;
+  }
+  function setBusy(on) {
+    sendBtn.disabled = on; input.disabled = on;
+    sendBtn.textContent = on ? "…" : "Send";
+  }
+  async function send() {
+    var msg = (input.value || "").trim();
+    if (!msg) return;
+    bubble("you", msg);
+    input.value = "";
+    setBusy(true);
+    try {
+      var r = await fetch("/api/sophia", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: msg, history: history.slice(-8) })
+      });
+      var d = await r.json().catch(function () { return {}; });
+      if (r.status === 429) {
+        bubble("elya", (d && d.error) || "One moment — sending a little fast.");
+      } else if (!r.ok || !d.reply) {
+        bubble("elya", (d && d.error) || "Sorry, I'm having trouble right now — please try again in a moment.");
+      } else {
+        bubble("elya", d.reply);
+        history.push({ role: "user", content: msg });
+        history.push({ role: "assistant", content: d.reply });
+        if (history.length > 16) history = history.slice(-16);
+      }
+    } catch (e) {
+      bubble("elya", "Sorry, I couldn't reach the server — please try again.");
+    } finally {
+      setBusy(false);
+      input.focus();
+    }
+  }
+  sendBtn.addEventListener("click", send);
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+})();
+</script>
 
-// Sign-in button with VISIBLE feedback on every path (the old onclick silently did
-// nothing when the Pi bridge wasn't reachable / piSignIn rejected).
+<!-- =====================================================================
+     INLINED Pi sign-in (was /static/pi_auth.js). The Pi App proxy
+     (*.pinet.com) returns its own HTML shell for /static/*.js, so external
+     external app scripts DO NOT load in the Pi Browser. Inlining runs reliably.
+     The Pi SDK itself stays external (base.html loads sdk.minepi.com) — that
+     CDN is not proxied. CSP allows 'unsafe-inline' script-src.
+     ===================================================================== -->
+<script>
+(function () {
+  if (window.__piInlineAuth) return;   // guard against accidental double-include
+  window.__piInlineAuth = true;
+
+  // Preserve the server's "already logged in -> skip auto sign-in" intent, then
+  // suppress the EXTERNAL /static/pi_auth.js copy (base.html) so it can't double
+  // run on the direct Pi host. This inline copy is authoritative.
+  var _serverSkipAutoSignin = (window.PI_AUTO_SIGNIN === false);
+  window.PI_AUTO_SIGNIN = false;
+
+  var st = document.createElement("style");
+  st.textContent = ".pi-only{display:none !important} body.pi-browser .pi-only{display:revert !important}";
+  (document.head || document.documentElement).appendChild(st);
+
+  function diag(stage, extra) {
+    try {
+      new Image().src = "/pi/diag?stage=" + encodeURIComponent(stage) +
+        "&pi=" + (typeof Pi) +
+        (extra != null ? "&x=" + encodeURIComponent(String(extra)).slice(0, 140) : "") +
+        "&t=" + Date.now();
+    } catch (e) {}
+  }
+
+  var _init;
+  var _SANDBOX = /[?&]pi_sandbox=1/.test(location.search) || window.PI_SANDBOX === true;
+  function piInit() { if (!_init) { _init = Promise.resolve(Pi.init({ version: "2.0", sandbox: _SANDBOX })); } return _init; }
+
+  async function piSignIn(opts) {
+    opts = opts || {};
+    if (typeof Pi === "undefined") { diag("no_pi"); console.warn("Pi SDK not loaded"); return; }
+    diag("init", _SANDBOX ? "sandbox" : "production");
+    await piInit();
+    diag("auth_start");
+    var auth = await Promise.race([
+      Pi.authenticate(["username"], onIncompletePaymentFound),
+      new Promise(function (_, rej) { setTimeout(function () { rej(new Error("bridge_timeout")); }, 12000); })
+    ]);
+    diag("auth_ok");
+    var res = await fetch("/pi/auth", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ access_token: auth.accessToken })
+    });
+    diag("server", res.status);
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) { console.error("Pi auth failed:", data); throw new Error(data.error || ("server " + res.status)); }
+    document.body.classList.add("pi-browser");
+    console.log("Pi signed in as:", data.username);
+    document.dispatchEvent(new CustomEvent("pi:authenticated", { detail: data }));
+    // A reload here interrupts any in-progress interaction (e.g. the payment
+    // wallet-Allow). The character library calls piSignIn({noReload:true}) so it
+    // can establish the server session WITHOUT reloading. Auto sign-in on first
+    // load still reloads once so the server can render the logged-in page.
+    if (!opts.noReload) {
+      try {
+        if (!sessionStorage.getItem("pi_session_synced")) {
+          sessionStorage.setItem("pi_session_synced", "1");
+          window.location.reload();
+          return data;
+        }
+      } catch (e) { /* sessionStorage unavailable -> skip reload */ }
+    }
+    return data;
+  }
+  function onIncompletePaymentFound(p) { console.log("Incomplete Pi payment:", p && p.identifier); }
+
+  window.piSignIn = piSignIn;
+  window.isPiBrowser = function () { return document.body.classList.contains("pi-browser"); };
+
+  function confirmPiBrowser() {
+    return piInit().then(function () {
+      if (!Pi || typeof Pi.nativeFeaturesList !== "function") return Promise.reject(new Error("no_nfl"));
+      return Promise.race([
+        Pi.nativeFeaturesList(),
+        new Promise(function (_, rej) { setTimeout(function () { rej(new Error("nfl_timeout")); }, 4000); })
+      ]);
+    });
+  }
+
+  window.addEventListener("load", function () {
+    diag("load");
+    if (_serverSkipAutoSignin) { diag("skip_logged_in"); return; }
+    if (typeof Pi === "undefined") { diag("no_pi_at_load"); return; }
+    confirmPiBrowser().then(function () {
+      document.body.classList.add("pi-browser");
+      diag("pi_confirmed");
+      piSignIn().catch(function (e) { diag("auth_err", e && e.message); console.error("Pi auto sign-in:", e); });
+    }).catch(function (e) {
+      diag("not_pi", e && e.message);
+    });
+  });
+})();
+</script>
+
+<!-- Page UI wiring: sign-in feedback, model dropdown, Generate state, progress. -->
+<script>
+// Sign-in button with VISIBLE feedback on every path.
 function piSignInUI() {
     var s = document.getElementById("pi-status");
     var b = document.getElementById("pi-signin-btn");
     function say(msg) { if (s) s.textContent = msg; }
     if (typeof Pi === "undefined") {
-        say("Pi SDK didn't load — open this page inside the Pi Browser app.");
+        say("Pi SDK didn't load — open this page inside the Pi Browser app. You can also just tap Generate; paying signs you in.");
         return;
     }
     if (typeof window.piSignIn !== "function") {
@@ -128,17 +556,16 @@ function piSignInUI() {
     }
     if (b) b.disabled = true;
     say("Connecting to Pi…");
-    // Cap the wait so a stuck native bridge doesn't look frozen (real bridge is fast).
     var timed = new Promise(function (_, rej) { setTimeout(function () { rej(new Error("timeout")); }, 20000); });
     Promise.race([window.piSignIn(), timed]).then(function () {
-        // success path also handled by the pi:authenticated event above; re-enable the
-        // button on the no-reload path so it can't get stuck disabled.
         if (b) b.disabled = false;
     }).catch(function (err) {
         if (b) b.disabled = false;
         var m = (err && err.message) || String(err);
-        if (m === "timeout") {
-            say("Pi didn't respond. Make sure you opened BoTTube from the Pi Browser and the app is approved in the Developer Portal, then retry.");
+        if (m === "timeout" || m === "bridge_timeout") {
+            say("Pi's app bridge did not connect. Launch PiTube with Open App in the Pi Developer Portal (a pasted address-bar URL cannot connect). You can still tap Generate — paying signs you in.");
+        } else if (/authentication failed/i.test(m)) {
+            say("Pi rejected Testnet authorization. Confirm this account has tester access and launch PiTube from its Developer Portal entry.");
         } else if (/not loaded|undefined/i.test(m)) {
             say("Open this page inside the Pi Browser to sign in.");
         } else {
@@ -146,7 +573,1262 @@ function piSignInUI() {
         }
     });
 }
+
+(function () {
+    var select = document.getElementById("pi-model");
+    var btn = document.getElementById("pi-generate");
+    var promptEl = document.getElementById("pi-video-prompt");
+    var statusEl = document.getElementById("pi-status");
+    var signBtn = document.getElementById("pi-signin-btn");
+    var imageField = document.getElementById("pi-image-field");
+    var imageInput = document.getElementById("pi-image");
+    var imageStatus = document.getElementById("pi-image-status");
+    var imagePreview = document.getElementById("pi-image-preview");
+    // Consistent Character mode controls.
+    var charToggle = document.getElementById("pi-character-toggle");
+    var motionHint = document.getElementById("pi-motion-hint");
+    var charAdvanced = document.getElementById("pi-character-advanced");
+    var seedEl = document.getElementById("pi-seed");
+    var negEl = document.getElementById("pi-negative");
+    var _previewUrl = "";  // object URL for the local thumbnail (revoked on clear)
+
+    // Public URL of the uploaded source still (set after /pi/upload-image). The
+    // payment/testgen closures read it via window.piImageUrl().
+    var uploadedImageUrl = "";
+    var MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+    // --- Duration / length picker (text-to-video only) ---------------------
+    var durationField = document.getElementById("pi-duration-field");
+    var durationSel = document.getElementById("pi-duration");
+    var lengthPriceEl = document.getElementById("pi-length-price");
+
+    // fal catalog (per-second RTC rate + allowed lengths per model). Filled from
+    // /api/video/catalog. Indexed by fal model key (wan_25, grok_t2v, ...).
+    var CATALOG = { byKey: {}, durations: [5, 10, 15, 20, 30] };
+    // Pi product -> fal model key. Mirrors pi_payments.PI_PRODUCTS so we can look up
+    // the per-second RTC rate for the picked product. Unknown products fall back to
+    // a default rate (and single length). Extend here when new products are added.
+    var PRODUCT_MODEL = {
+        video_wan25: "wan_25", video_hailuo: "hailuo_std", video_kling: "kling_master",
+        video_seedance: "seedance_pro", video_wan_i2v: "happyhorse_i2v",
+        video_grok: "grok_t2v", video_grok_i2v: "grok_i2v", video_pixverse: "pixverse_v5",
+        video_hailuo_pro: "hailuo_pro"
+    };
+
+    function modelKeyFor(product) {
+        var opt = selectedOpt();
+        // Prefer an explicit model key from /pi/health if the backend supplies one.
+        var fromOpt = opt && opt.getAttribute("data-model");
+        return fromOpt || PRODUCT_MODEL[product] || "";
+    }
+    function catalogEntry(product) {
+        var k = modelKeyFor(product);
+        return (k && CATALOG.byKey[k]) || null;
+    }
+    function perSecRtc(product) {
+        var e = catalogEntry(product);
+        return e && e.per_sec_rtc != null ? Number(e.per_sec_rtc) : 1.0;
+    }
+    function modelDurations(product) {
+        var e = catalogEntry(product);
+        if (e && Array.isArray(e.durations) && e.durations.length) return e.durations;
+        // Fall back: t2v gets the standard ladder, i2v is a single 5s shot.
+        return selectedNeedsImage() ? [5] : CATALOG.durations;
+    }
+    function selectedDurationSecs() {
+        var v = durationSel && durationSel.value ? parseInt(durationSel.value, 10) : 5;
+        return (v && v > 0) ? v : 5;
+    }
+    window.piSelectedDuration = selectedDurationSecs;
+
+    function inPiBrowser() {
+        return document.body.classList.contains("pi-browser") || typeof window.Pi !== "undefined";
+    }
+    function selectedProduct() { return (select && select.value) ? select.value : ""; }
+    function selectedOpt() {
+        return (select && select.selectedIndex >= 0) ? select.options[select.selectedIndex] : null;
+    }
+    function selectedPi() {
+        var opt = selectedOpt();
+        return opt ? opt.getAttribute("data-pi") : null;
+    }
+    function selectedNeedsImage() {
+        var opt = selectedOpt();
+        return !!(opt && opt.getAttribute("data-needs-image") === "1");
+    }
+    function hasPrompt() { return !!(promptEl && promptEl.value.trim().length); }
+    // Expose the uploaded image URL + i2v flag to the payment/devgen closures.
+    window.piImageUrl = function () { return uploadedImageUrl; };
+    window.piSelectedNeedsImage = selectedNeedsImage;
+
+    // --- Consistent Character mode ---------------------------------------------
+    function isCharacterMode() { return !!(charToggle && charToggle.checked); }
+    // Exposed to the payment/devgen closures so they can attach the identity
+    // channel (character flag + optional seed/negative override) to the request.
+    window.piCharacterMode = isCharacterMode;
+    window.piCharSeed = function () {
+        var v = seedEl ? seedEl.value.trim() : "";
+        return v !== "" ? v : null;
+    };
+    window.piCharNegative = function () {
+        var v = negEl ? negEl.value.trim() : "";
+        return v !== "" ? v : null;
+    };
+    // Persistent library hook: apply a SAVED character to the locked-frame controls
+    // so the normal Generate / pay flow reuses its exact frame + seed + negative
+    // (no re-upload). Turns character mode on, forces an i2v model, and previews the
+    // stored frame. Called by the "My Characters" panel below.
+    window.piApplySavedCharacter = function (ch) {
+        if (!ch || !ch.hero_frame) return "";
+        if (charToggle) charToggle.checked = true;
+        applyCharacterUi();                         // reveal fields + force i2v model
+        uploadedImageUrl = ch.hero_frame;
+        if (imageInput) imageInput.value = "";      // we use the saved frame, not a file
+        if (imagePreview) {
+            if (_previewUrl) { try { URL.revokeObjectURL(_previewUrl); } catch (e) {} _previewUrl = ""; }
+            imagePreview.src = ch.hero_frame;
+            imagePreview.hidden = false;
+        }
+        if (seedEl) seedEl.value = (ch.seed != null ? ch.seed : "");
+        if (negEl) negEl.value = ch.negative_prompt || "";
+        imgSay("Using saved " + (ch.kind || "character") + ": " + (ch.name || "") + " ✓");
+        updateGenerateState();
+        return uploadedImageUrl;
+    };
+    // Expose the current locked-frame identity so the library's Save button can
+    // persist exactly what the user has staged.
+    window.piCurrentCharacterDraft = function () {
+        return {
+            hero_frame: uploadedImageUrl || "",
+            seed: (window.piCharSeed && window.piCharSeed()) || null,
+            negative_prompt: (window.piCharNegative && window.piCharNegative()) || null,
+        };
+    };
+    function firstI2vProduct() {
+        if (!select) return "";
+        for (var i = 0; i < select.options.length; i++) {
+            if (select.options[i].getAttribute("data-needs-image") === "1") return select.options[i].value;
+        }
+        return "";
+    }
+    // Reflect character mode into the UI: reveal the motion hint + advanced fields,
+    // and force an image-to-video model (character mode is built on the i2v path —
+    // it needs a locked frame to animate).
+    function applyCharacterUi() {
+        var on = isCharacterMode();
+        if (motionHint) motionHint.hidden = !on;
+        if (charAdvanced) charAdvanced.hidden = !on;
+        if (on && !selectedNeedsImage()) {
+            var p = firstI2vProduct();
+            if (p && select) select.value = p;
+        }
+        syncImageField();
+        syncDurationField();
+        updateGenerateState();
+    }
+    if (charToggle) charToggle.addEventListener("change", applyCharacterUi);
+
+    var durationReadout = document.getElementById("pi-duration-readout");
+    var lengthNoteEl = document.getElementById("pi-length-note");
+    var MIN_DURATION = 3;   // matches pi_payments.DURATION_MIN
+
+    // Reconfigure the length SLIDER for the current model, then refresh the price.
+    // The bar spans MIN_DURATION..maxLen; dragging it live-updates the RTC cost
+    // (cost = the model's per-second price x seconds). A single-length model
+    // (image-to-video / character mode = one fixed shot) hides the bar.
+    function modelMaxLen(product) {
+        var lengths = product ? modelDurations(product) : [5];
+        return lengths.length ? lengths[lengths.length - 1] : 5;
+    }
+    function modelCapSec(product) {
+        var e = catalogEntry(product);
+        return (e && e.cap_sec) ? Number(e.cap_sec) : 5;
+    }
+    function syncDurationField() {
+        if (!durationSel || !durationField) return;
+        var product = selectedProduct();
+        var maxLen = modelMaxLen(product);
+        var prev = selectedDurationSecs();
+        var lo = Math.min(MIN_DURATION, maxLen);
+        durationSel.min = String(lo);
+        durationSel.max = String(maxLen);
+        durationSel.step = "1";
+        // Keep the prior choice if still in range, else default to the shortest.
+        var val = (prev >= lo && prev <= maxLen) ? prev : lo;
+        durationSel.value = String(val);
+        // A single-length model (image-to-video / character) needs no bar.
+        durationField.hidden = maxLen <= lo;
+        updateLengthPrice();
+    }
+    // Live RTC value = per-second RTC x chosen seconds (internal RTC reference).
+    function updateLengthPrice() {
+        var product = selectedProduct();
+        var secs = selectedDurationSecs();
+        if (durationReadout) durationReadout.textContent = secs + "s";
+        if (lengthPriceEl) {
+            if (!product) { lengthPriceEl.textContent = ""; }
+            else {
+                var rtc = Math.round(perSecRtc(product) * secs * 100) / 100;
+                lengthPriceEl.textContent = secs + "s ≈ " + rtc + " credits";
+            }
+        }
+        // Beyond a single model's clip cap, longer t2v clips are stitched from
+        // several ~5s renders (an existing durable path). Show why the price rises.
+        if (lengthNoteEl) {
+            var cap = product ? modelCapSec(product) : 5;
+            lengthNoteEl.textContent = (product && secs > cap)
+                ? ("Longer than one " + cap + "s clip — stitched from "
+                   + Math.ceil(secs / 5) + " segments.")
+                : "";
+        }
+        // H1 fix: the pay button shows the duration-priced Pi amount, so it must
+        // track the slider live (hoisted function declaration — safe to call).
+        updateButtonLabel();
+    }
+
+    // Pull the fal catalog (per-second RTC + lengths per model) once.
+    (function loadCatalog() {
+        fetch("/api/video/catalog", { cache: "no-store" })
+            .then(function (r) { return r.json(); })
+            .then(function (c) {
+                if (c && Array.isArray(c.models)) {
+                    c.models.forEach(function (m) { CATALOG.byKey[m.key] = m; });
+                    if (Array.isArray(c.durations) && c.durations.length) CATALOG.durations = c.durations;
+                }
+                syncDurationField();
+            })
+            .catch(function () { /* catalog optional — picker falls back to 5s */ });
+    })();
+
+    function imgSay(msg, isError) {
+        if (imageStatus) { imageStatus.textContent = msg || ""; imageStatus.style.color = isError ? "#ff8a8a" : "var(--text-secondary)"; }
+    }
+
+    // Show/clear the thumbnail of the still the user is about to animate.
+    function showPreview(file) {
+        if (!imagePreview) return;
+        if (_previewUrl) { try { URL.revokeObjectURL(_previewUrl); } catch (e) {} _previewUrl = ""; }
+        if (file) {
+            _previewUrl = URL.createObjectURL(file);
+            imagePreview.src = _previewUrl;
+            imagePreview.hidden = false;
+        } else {
+            imagePreview.removeAttribute("src");
+            imagePreview.hidden = true;
+        }
+    }
+    // Public hook so the discard button can also clear the thumbnail.
+    window.piClearImagePreview = function () { showPreview(null); };
+
+    // Show/hide the image control as the model choice changes; clear a stale upload
+    // (and its thumbnail) whenever the model changes so nothing leaks across models.
+    function syncImageField() {
+        var needs = selectedNeedsImage();
+        if (imageField) imageField.hidden = !needs;
+        if (!needs) { uploadedImageUrl = ""; imgSay(""); showPreview(null); if (imageInput) imageInput.value = ""; }
+    }
+
+    // Upload the chosen still immediately so its public URL exists before payment
+    // (fal/alibaba fetch image_url server-side). Gate Generate until it succeeds.
+    function onImageChosen() {
+        uploadedImageUrl = "";
+        updateGenerateState();
+        var file = imageInput && imageInput.files && imageInput.files[0];
+        if (!file) { imgSay(""); showPreview(null); return; }
+        if (file.size > MAX_IMAGE_BYTES) { imgSay("Image is over 10 MB — pick a smaller one.", true); showPreview(null); return; }
+        if (!/^image\/(jpe?g|png|webp)$/i.test(file.type || "")) {
+            imgSay("Use a JPEG, PNG, or WEBP image.", true); showPreview(null); return;
+        }
+        // Show the chosen still immediately so they see what they're animating.
+        showPreview(file);
+        imgSay("Uploading image…");
+        var fd = new FormData();
+        fd.append("image", file);
+        fetch("/pi/upload-image", { method: "POST", credentials: "same-origin", body: fd })
+            .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+            .then(function (res) {
+                if (!res.ok || !res.d.image_url) { throw new Error(res.d.error || "upload failed"); }
+                uploadedImageUrl = res.d.image_url;
+                imgSay("Image ready ✓");
+                updateGenerateState();
+            })
+            .catch(function (e) { uploadedImageUrl = ""; imgSay("Upload failed: " + e.message, true); updateGenerateState(); });
+    }
+
+    function updateButtonLabel() {
+        if (!btn) return;
+        // H1 fix: show the duration-priced amount from the SERVER's prices_pi map
+        // for the currently selected length (same lookup piBuy charges). Falls
+        // back to the option's scalar data-pi until the pay script has loaded.
+        var pi = null;
+        var product = selectedProduct();
+        if (product && window.piProductPrice) {
+            pi = window.piProductPrice(product, selectedDurationSecs());
+        }
+        if (pi == null) pi = selectedPi();
+        btn.textContent = (pi != null && pi !== "") ? ("Generate · pay " + pi + " Pi") : "Generate";
+    }
+    function updateGenerateState() {
+        if (!btn) return;
+        // Ease of use: sign-in is NOT required up front (paying auto-creates the
+        // account). Gate on: in the Pi Browser, a non-empty prompt, a chosen model,
+        // and — for image-to-video models — a successfully uploaded source image.
+        var imageOk = !selectedNeedsImage() || !!uploadedImageUrl;
+        var ok = inPiBrowser() && hasPrompt() && !!selectedProduct() && imageOk;
+        btn.disabled = !ok;
+        updateButtonLabel();
+    }
+
+    function humanize(key) {
+        return key.replace(/^video_/, "").replace(/_/g, " ")
+            .replace(/\b\w/g, function (c) { return c.toUpperCase(); });
+    }
+    // Fallback if /pi/health does not (yet) emit video_models: derive options from
+    // the enabled video_* products in the flat products map.
+    function buildFallbackModels(cfg) {
+        var out = [];
+        var products = cfg.products || {};
+        var enabled = cfg.enabledProducts;
+        Object.keys(products).forEach(function (key) {
+            if (key.indexOf("video_") !== 0) return;
+            if (enabled && enabled.has && !enabled.has(key)) return;
+            out.push({ product: key, pi: products[key], label: humanize(key) });
+        });
+        return out;
+    }
+
+    // Build the dropdown from /pi/health (pi_pay dispatches "pi:health" with PI_CFG).
+    document.addEventListener("pi:health", function (e) {
+        var cfg = e.detail || {};
+        var models = (cfg.videoModels && cfg.videoModels.length) ? cfg.videoModels : buildFallbackModels(cfg);
+        if (!select) return;
+        // piBuy refreshes /pi/health right before paying (H3 fix), which re-fires
+        // this event — keep the user's current model selected across the rebuild
+        // (otherwise the dropdown snaps to the first model and syncImageField
+        // clears a staged i2v upload mid-purchase).
+        var prevChoice = select.value;
+        select.innerHTML = "";
+        if (!models.length) {
+            var o = document.createElement("option");
+            o.value = ""; o.textContent = "No models available yet";
+            select.appendChild(o);
+            select.disabled = true;
+        } else {
+            select.disabled = false;
+            models.forEach(function (m) {
+                var opt = document.createElement("option");
+                opt.value = m.product;
+                opt.setAttribute("data-pi", m.pi);
+                var needsImg = !!(m.needs_image || m.kind === "i2v");
+                opt.setAttribute("data-needs-image", needsImg ? "1" : "0");
+                // Forward-compat: if /pi/health advertises the fal model key, keep it
+                // so the length picker maps to the right per-second RTC rate.
+                if (m.model) opt.setAttribute("data-model", m.model);
+                opt.textContent = (m.label || m.product) + " — " + m.pi + " Pi" + (needsImg ? " · needs image" : "");
+                select.appendChild(opt);
+            });
+            if (prevChoice && models.some(function (m) { return m && m.product === prevChoice; })) {
+                select.value = prevChoice;
+            }
+        }
+        syncImageField();
+        syncDurationField();
+        updateGenerateState();
+    });
+
+    if (select) select.addEventListener("change", function () {
+        // Character mode requires an i2v model; if the user manually picks a
+        // text-to-video model, drop out of character mode so the UI stays honest.
+        if (isCharacterMode() && !selectedNeedsImage() && charToggle) charToggle.checked = false;
+        if (motionHint) motionHint.hidden = !isCharacterMode();
+        if (charAdvanced) charAdvanced.hidden = !isCharacterMode();
+        syncImageField(); syncDurationField(); updateGenerateState();
+    });
+    if (durationSel) {
+        durationSel.addEventListener("input", updateLengthPrice);   // live drag
+        durationSel.addEventListener("change", updateLengthPrice);
+    }
+    if (imageInput) imageInput.addEventListener("change", onImageChosen);
+    if (promptEl) promptEl.addEventListener("input", updateGenerateState);
+    if (btn) btn.addEventListener("click", function () {
+        var product = selectedProduct();
+        if (!product) return;
+        // Brief guard so a double-tap before the Pi modal opens can't fire twice.
+        btn.disabled = true;
+        setTimeout(updateGenerateState, 4000);
+        if (window.piBuy) window.piBuy(product);
+        else { var gs = document.getElementById("pi-gen-status");
+               if (gs) gs.textContent = "Open this page in the Pi Browser to pay in Pi."; }
+    });
+
+    document.addEventListener("pi:authenticated", function (ev) {
+        if (statusEl) statusEl.textContent = "Signed in as " + ((ev.detail && ev.detail.username) || "Pioneer") + " — you're all set.";
+        if (signBtn) signBtn.style.display = "none";
+        updateGenerateState();
+    });
+
+    // Progress chips: queued -> rendering -> done (+ failed shows the retry note).
+    window.setPiProgress = function (stage) {
+        var wrap = document.getElementById("pi-progress");
+        if (wrap) wrap.hidden = false;
+        var steps = ["queued", "rendering", "done"];
+        var idx = steps.indexOf(stage);
+        steps.forEach(function (s, i) {
+            var chip = document.getElementById("pi-step-" + s);
+            if (!chip) return;
+            chip.classList.remove("active", "complete");
+            if (stage === "failed") return;
+            if (idx >= 0 && i < idx) chip.classList.add("complete");
+            else if (i === idx) chip.classList.add("active");
+        });
+        var retry = document.getElementById("pi-retry-note");
+        if (retry) retry.hidden = (stage !== "failed");
+    };
+
+    // Re-check enable state as the Pi bridge / body.pi-browser class settles.
+    var ticks = 0;
+    var iv = setInterval(function () { updateGenerateState(); if (++ticks > 12) clearInterval(iv); }, 400);
+    updateGenerateState();
+})();
 </script>
-<!-- Pi payment frontend (defines piBuy -> /pi/approve + /pi/complete). Dormant until PI_API_KEY set. -->
-<script src="/static/pi_pay.js?v=4" defer></script>
+
+<!-- =====================================================================
+     INLINED Pi payment flow (was /static/pi_pay.js). Same proxy issue as
+     pi_auth above — external /static/*.js does not load in the Pi Browser,
+     so piBuy/createPayment must be inline. Kept identical to the
+     source-of-truth copy at the server-side pi_pay source.
+     ===================================================================== -->
+<script>
+(function () {
+  var PI_CFG = { products: {}, enabledProducts: new Set(), videoModels: [] };
+  var _PAY_SANDBOX = /[?&]pi_sandbox=1/.test(location.search) || window.PI_SANDBOX === true;
+
+  function _payStatus(msg) {
+    var el = document.getElementById("pi-gen-status");
+    if (el) el.textContent = msg;
+    console.log("[pi-pay]", msg);
+  }
+
+  var _healthPromise = null;
+  function fetchPiHealth() {
+    if (!_healthPromise) {
+      _healthPromise = (async function () {
+        try {
+          var cfg = await (await fetch("/pi/health", { cache: "no-store" })).json();
+          PI_CFG.products = cfg.products || {};
+          PI_CFG.enabledProducts = new Set(cfg.enabled_products || []);
+          PI_CFG.videoModels = Array.isArray(cfg.video_models) ? cfg.video_models : [];
+        } catch (e) {
+          console.warn("[pi-pay] /pi/health fetch failed:", e);
+        }
+        document.dispatchEvent(new CustomEvent("pi:health", { detail: PI_CFG }));
+        return PI_CFG;
+      })();
+    }
+    return _healthPromise;
+  }
+
+  var _payInit = null;
+  function piInit() {
+    if (!_payInit) {
+      _payInit = (async function () {
+        await fetchPiHealth();
+        await Pi.init({ version: "2.0", sandbox: _PAY_SANDBOX });
+      })();
+    }
+    return _payInit;
+  }
+
+  // SERVER-computed price lookup (H1 fix): for video models the price for a chosen
+  // length comes from /pi/health's prices_pi map — a LOOK-UP, never client-side
+  // multiplication — so the shown/charged amount is byte-identical to what the
+  // server verifies. `seconds` omitted (or not in the map) falls back to the
+  // scalar `pi` (the model's default single-clip price); audio uses the flat map.
+  function piProductPrice(product, seconds) {
+    var m = (PI_CFG.videoModels || []).find(function (x) { return x && x.product === product; });
+    if (m) {
+      if (seconds != null && m.prices_pi && m.prices_pi[String(seconds)] != null) {
+        return m.prices_pi[String(seconds)];
+      }
+      if (m.pi != null) return m.pi;
+    }
+    var p = PI_CFG.products[product];
+    return p == null ? null : p;
+  }
+  // Exposed so the model picker's button label shows the SAME duration-priced
+  // amount the payment will charge (updates live as the length slider moves).
+  window.piProductPrice = piProductPrice;
+
+  function piProductEnabled(product) {
+    if ((PI_CFG.videoModels || []).some(function (x) { return x && x.product === product; })) return true;
+    return PI_CFG.enabledProducts.has(product);
+  }
+
+  function piProductNeedsImage(product) {
+    var m = (PI_CFG.videoModels || []).find(function (x) { return x && x.product === product; });
+    if (m) return !!(m.needs_image || m.kind === "i2v");
+    // Fall back to the dropdown's own flag if health didn't carry it.
+    return !!(window.piSelectedNeedsImage && window.piSelectedNeedsImage());
+  }
+
+  async function piBuy(product) {
+    try {
+      if (typeof Pi === "undefined") { _payStatus("Open this page in the Pi Browser to pay in Pi."); return; }
+      if (!product) { _payStatus("Pick a model first."); return; }
+      await piInit();
+      // H3 fix: ALWAYS re-pull /pi/health right before paying so the amount is
+      // computed from a fresh server rate — a tab left open past the rate-cache
+      // window would otherwise send a stale amount the server rejects.
+      _healthPromise = null;
+      await fetchPiHealth();
+      var isAudio = product.indexOf("audio_") === 0;
+      // H1 fix: capture the selected length ONCE — the same value drives the
+      // prices_pi lookup, the charged amount, and metadata.duration, so display,
+      // charge, and server verification can never disagree.
+      var selSecs = (!isAudio && product.indexOf("video_") === 0 && window.piSelectedDuration)
+        ? window.piSelectedDuration() : null;
+      var amount = piProductPrice(product, selSecs);
+      if (amount == null) { _payStatus("Unknown product: " + product); return; }
+      if (!piProductEnabled(product)) {
+        _payStatus("That model is not enabled yet, so PiTube will not take a payment.");
+        return;
+      }
+
+      var prompt = "";
+      var imageUrl = "";
+      if (isAudio) {
+        // Audio products source their prompt from the audio section's own field.
+        prompt = (window.piAudioPrompt && window.piAudioPrompt()) || "";
+        if (!prompt) { _payStatus("Type what the audio should be first."); return; }
+        if (prompt.length > 500) { _payStatus("Keep the prompt to 500 characters or fewer."); return; }
+      } else if (product.indexOf("video_") === 0) {
+        var input = document.getElementById("pi-video-prompt");
+        prompt = input ? input.value.trim() : "";
+        if (!prompt) { _payStatus("Type the video you want PiTube to create first."); return; }
+        if (prompt.length > 500) { _payStatus("Keep the prompt to 500 characters or fewer."); return; }
+        // Image-to-video: require the already-uploaded source still's public URL.
+        if (piProductNeedsImage(product)) {
+          imageUrl = (window.piImageUrl && window.piImageUrl()) || "";
+          if (!imageUrl) { _payStatus("Upload a starting image for this image-to-video model first."); return; }
+        }
+      }
+
+      _payStatus("Authorizing with Pi…");
+      // Mark a payment in flight so the character library's 401-retry won't start a
+      // competing Pi.authenticate() (the Pi SDK can't authenticate + pay at once).
+      window._piPayInFlight = true;
+      await Pi.authenticate(["username", "payments"], onIncompletePaymentFound);
+
+      _payStatus("Opening Pi payment for " + amount + " Pi…");
+      var meta = { product: product, prompt: prompt };
+      if (imageUrl) meta.image_url = imageUrl;
+      // Chosen length (seconds). The server honors it for per-second pricing +
+      // long-form stitching; harmless if the backend still renders a fixed length.
+      if (isAudio) {
+        if (window.piAudioDuration) { var _ad = window.piAudioDuration(); if (_ad) meta.duration = _ad; }
+      } else if (selSecs != null) {
+        // H1 fix: the EXACT seconds used for the prices_pi lookup above — never
+        // re-read the slider here, so amount and metadata can't drift apart.
+        meta.duration = selSecs;
+      }
+      // Consistent Character mode: identity channel (locked frame = image_url above).
+      // The server fills the pinned seed + anti-drift negative when omitted.
+      if (window.piCharacterMode && window.piCharacterMode()) {
+        meta.character = true;
+        var _cs = window.piCharSeed && window.piCharSeed();
+        if (_cs != null && _cs !== "") meta.seed = _cs;
+        var _cn = window.piCharNegative && window.piCharNegative();
+        if (_cn) meta.negative_prompt = _cn;
+      }
+      Pi.createPayment(
+        { amount: amount, memo: "PiTube " + product, metadata: meta },
+        {
+          onReadyForServerApproval: function (paymentId) {
+            _payStatus("Approving payment…");
+            return post("/pi/approve", { payment_id: paymentId })
+              .catch(function (e) { _payStatus("Approve failed: " + e.message); throw e; });
+          },
+          onReadyForServerCompletion: function (paymentId, txid) {
+            window._piPayInFlight = false;
+            _payStatus("Finalizing payment…");
+            return post("/pi/complete", { payment_id: paymentId, txid: txid })
+              .then(function (result) {
+                if (result.job_id && isAudio && window.pollPiAudio) {
+                  _payStatus("Payment complete — generating your audio…");
+                  window.pollPiAudio(result.status_url);
+                } else if (result.job_id) {
+                  _payStatus("Payment complete — your video is queued for rendering…");
+                  if (window.setPiProgress) window.setPiProgress("queued");
+                  pollPiGeneration(result.status_url, 0);
+                } else {
+                  _payStatus("Payment complete.");
+                }
+              })
+              .catch(function (e) { _payStatus("Complete failed: " + e.message); throw e; });
+          },
+          onCancel: function () { window._piPayInFlight = false; _payStatus("Payment cancelled."); },
+          onError: function (err) { window._piPayInFlight = false; _payStatus("Pi payment error: " + (err && err.message ? err.message : err)); },
+        }
+      );
+    } catch (e) {
+      window._piPayInFlight = false;
+      var message = e && e.message ? e.message : String(e);
+      if (/authentication failed/i.test(message)) {
+        _payStatus("Pi rejected payment permission. In the Developer Portal, confirm this Pi account is a test user and the app's review/re-approval status allows payments.");
+      } else {
+        _payStatus("Couldn't start payment: " + message + " (launch from the Pi Developer Portal)");
+      }
+    }
+  }
+
+  function onIncompletePaymentFound(payment) {
+    if (payment && payment.identifier && payment.transaction) {
+      _payStatus("Resuming a pending payment…");
+      return post("/pi/complete", {
+        payment_id: payment.identifier,
+        txid: payment.transaction.txid,
+      }).then(function (result) {
+        if (result.job_id) {
+          _payStatus("Pending payment finalized — rendering in progress…");
+          if (window.setPiProgress) window.setPiProgress("queued");
+          pollPiGeneration(result.status_url, 0);
+        } else {
+          _payStatus("Pending payment finalized.");
+        }
+      }).catch(function (e) { _payStatus("Resume failed: " + e.message); });
+    }
+  }
+
+  async function pollPiGeneration(statusUrl, attempt) {
+    if (!statusUrl) return;
+    try {
+      var response = await fetch(statusUrl, { credentials: "same-origin", cache: "no-store" });
+      var job = await response.json();
+      if (!response.ok) throw new Error(job.error || ("server " + response.status));
+      if (job.status === "completed") {
+        if (window.setPiProgress) window.setPiProgress("done");
+        var link = document.getElementById("pi-video-result");
+        var jobId = ((statusUrl || "").split("?")[0].split("/").pop()) || "";
+        var wrap = document.getElementById("pi-preview");
+        var vid = document.getElementById("pi-preview-video");
+        var pubBtn = document.getElementById("pi-publish-btn");
+        var disBtn = document.getElementById("pi-discard-btn");
+        var dlBtn = document.getElementById("pi-download-btn");
+        var dlLink = document.getElementById("pi-download-link");
+        var pstat = document.getElementById("pi-publish-status");
+        if (wrap && vid && jobId) {
+          _payStatus("Your video is ready \u2014 preview it, then download, publish, or keep it private.");
+          if (link) link.hidden = true;
+          vid.src = "/api/video/preview/" + jobId;
+          wrap.hidden = false;
+          // This just-finished render owns the single-preview panel above; tell the
+          // pending list to exclude it (no duplicate) and to surface any OLDER
+          // orphaned drafts the user hasn't acted on yet.
+          window._piLivePreviewJob = jobId;
+          if (window.piRefreshPending) window.piRefreshPending();
+          // Download (keep private): same-origin <a download> saves the draft file.
+          // Non-destructive \u2014 the draft stays private and still publishable.
+          if (dlBtn && dlLink) dlBtn.onclick = function () {
+            dlLink.href = "/api/video/preview/" + jobId;
+            dlLink.setAttribute("download", "pitube-" + jobId + ".mp4");
+            dlLink.click();
+            if (pstat) pstat.textContent = "Downloading\u2026 your video stays private and publishable.";
+          };
+          if (pubBtn) pubBtn.onclick = function () {
+            pubBtn.disabled = true; if (disBtn) disBtn.disabled = true;
+            if (pstat) pstat.textContent = "Publishing\u2026";
+            post("/api/video/publish", { job_id: jobId })
+              .then(function (r) {
+                // No watch link on Pi \u2014 /watch is locked here and the main site
+                // must not be surfaced. The video now plays in the library below.
+                if (pstat) pstat.textContent = "Published \u2014 in your library below.";
+                pubBtn.textContent = "Published \u2713";
+                if (link) link.hidden = true;
+                window._piLivePreviewJob = ""; if (window.piRefreshPending) window.piRefreshPending();
+              })
+              .catch(function (e) { if (pstat) pstat.textContent = "Publish failed: " + e.message; pubBtn.disabled = false; if (disBtn) disBtn.disabled = false; });
+          };
+          if (disBtn) disBtn.onclick = function () {
+            disBtn.disabled = true; if (pubBtn) pubBtn.disabled = true;
+            if (pstat) pstat.textContent = "Discarding\u2026";
+            post("/api/video/discard", { job_id: jobId })
+              .then(function () { if (wrap) wrap.hidden = true; try { vid.pause(); } catch (e) {} vid.removeAttribute("src"); if (window.piClearImagePreview) window.piClearImagePreview(); window._piLivePreviewJob = ""; if (window.piRefreshPending) window.piRefreshPending(); _payStatus("Kept private \u2014 not posted to your channel."); })
+              .catch(function (e) { if (pstat) pstat.textContent = "Discard failed: " + e.message; disBtn.disabled = false; if (pubBtn) pubBtn.disabled = false; });
+          };
+        } else {
+          // Preview panel missing \u2014 the finished draft still surfaces in the
+          // library list below (no the main site / watch_url link on Pi).
+          _payStatus("Video ready! Find it in your videos below.");
+          if (window.piRefreshPending) window.piRefreshPending();
+        }
+        return;
+      }
+      if (job.status === "failed") {
+        if (window.setPiProgress) window.setPiProgress("failed");
+        _payStatus("Render failed — a free retry credit was added to your payment (you won't be charged again). See below.");
+        return;
+      }
+      if (job.status === "queued") {
+        if (window.setPiProgress) window.setPiProgress("queued");
+        _payStatus("Queued — your render will start shortly…");
+      } else {
+        if (window.setPiProgress) window.setPiProgress("rendering");
+        _payStatus("Rendering your video… (this can take a few minutes)");
+      }
+    } catch (e) {
+      _payStatus("Checking render status…");
+    }
+    if (attempt < 90) setTimeout(function () { pollPiGeneration(statusUrl, attempt + 1); }, 10000);
+    else _payStatus("Still rendering. Your video will appear on your PiTube channel when ready.");
+  }
+
+  async function post(path, body) {
+    var r = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify(body),
+    });
+    var data = await r.json().catch(function () { return {}; });
+    if (!r.ok) {
+      console.error("Pi server error " + r.status + " on " + path + ":", data);
+      throw new Error(data.error || ("server " + r.status));
+    }
+    return data;
+  }
+
+  window.piBuy = piBuy;
+  window.fetchPiHealth = fetchPiHealth;
+
+  // DEV flow test: ?tg=<key> reveals a button that generates via /pi/testgen (no Pi payment).
+  (function () {
+    var m = location.search.match(/[?&]tg=([^&]+)/);
+    if (!m) return;
+    var tg = decodeURIComponent(m[1]);
+    var btn = document.getElementById("pi-devgen");
+    if (!btn) return;
+    btn.hidden = false;
+    btn.addEventListener("click", function () {
+      var sel = document.getElementById("pi-model");
+      var product = sel ? sel.value : "";
+      var pin = document.getElementById("pi-video-prompt");
+      var prompt = pin ? pin.value.trim() : "";
+      if (!product) { _payStatus("Pick a model first."); return; }
+      if (!prompt) { _payStatus("Type a prompt first."); return; }
+      var body = { key: tg, product: product, prompt: prompt };
+      if (window.piSelectedDuration) body.duration = window.piSelectedDuration();
+      if (piProductNeedsImage(product)) {
+        var iu = (window.piImageUrl && window.piImageUrl()) || "";
+        if (!iu) { _payStatus("Upload a starting image for this image-to-video model first."); return; }
+        body.image_url = iu;
+      }
+      if (window.piCharacterMode && window.piCharacterMode()) {
+        body.character = true;
+        var _cs = window.piCharSeed && window.piCharSeed();
+        if (_cs != null && _cs !== "") body.seed = _cs;
+        var _cn = window.piCharNegative && window.piCharNegative();
+        if (_cn) body.negative_prompt = _cn;
+      }
+      btn.disabled = true;
+      _payStatus("DEV: queuing render (no payment)…");
+      if (window.setPiProgress) window.setPiProgress("queued");
+      post("/pi/testgen", body)
+        .then(function (r) {
+          _payStatus("DEV: render queued — rendering…");
+          if (r.status_url) pollPiGeneration(r.status_url, 0);
+          btn.disabled = false;
+        })
+        .catch(function (e) { _payStatus("DEV test failed: " + e.message); btn.disabled = false; });
+    });
+  })();
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", fetchPiHealth);
+  } else {
+    fetchPiHealth();
+  }
+})();
+</script>
+
+<!-- =====================================================================
+     Persistent Character / Vehicle library. Save the locked subject ONCE and
+     reuse it for consistent videos forever. Picking a saved subject fills the
+     locked frame + pinned seed + anti-drift negative automatically (via
+     window.piApplySavedCharacter), so the normal Generate / pay flow renders
+     the SAME identity across sessions with no re-upload. Endpoints:
+       GET/POST /pi/characters , POST /pi/characters/<id>/{rename,delete}
+     Owner-scoped by the Pi session (or an API key). Inline for the same Pi
+     Browser proxy reason as the scripts above.
+     ===================================================================== -->
+<script>
+(function () {
+  var lib = document.getElementById("pi-library");
+  if (!lib) return;
+  var charToggle = document.getElementById("pi-character-toggle");
+  var grid = document.getElementById("pi-lib-grid");
+  var statusEl = document.getElementById("pi-lib-status");
+  var refreshBtn = document.getElementById("pi-lib-refresh");
+  var savePanel = document.getElementById("pi-lib-save");
+  var nameEl = document.getElementById("pi-lib-name");
+  var kindEl = document.getElementById("pi-lib-kind");
+  var saveBtn = document.getElementById("pi-lib-save-btn");
+  var _loaded = false;
+
+  function say(msg, isErr) {
+    if (statusEl) { statusEl.textContent = msg || ""; statusEl.style.color = isErr ? "#ff8a8a" : "var(--text-muted)"; }
+  }
+  async function api(path, method, body, _retried) {
+    var opt = { method: method || "GET", credentials: "same-origin",
+                headers: { "Content-Type": "application/json" } };
+    if (body) opt.body = JSON.stringify(body);
+    var r = await fetch(path, opt);
+    var d = await r.json().catch(function () { return {}; });
+    // The library authenticates via the server session (g.user), which is only
+    // established by POSTing the Pi access-token to /pi/auth. A user who is signed
+    // into Pi client-side but hasn't triggered /pi/auth yet has no session -> 401.
+    // On the first 401, establish the session with piSignIn() and retry once, so a
+    // Pi-signed-in user isn't shown a false "sign in with Pi" error. If piSignIn is
+    // unavailable or fails (genuinely not signed in), fall through to the 401.
+    if (r.status === 401 && !_retried && typeof window.piSignIn === "function") {
+      // Never hijack an in-flight payment: Pi.authenticate() and Pi.createPayment()
+      // cannot run concurrently, so if a payment is mid-flight, don't start a
+      // competing authenticate — just surface the 401.
+      if (window._piPayInFlight) throw new Error(d.error || "server 401");
+      try {
+        // noReload: establish the server session WITHOUT reloading the page,
+        // which would otherwise interrupt whatever the user is doing.
+        await window.piSignIn({ noReload: true });   // POSTs access_token to /pi/auth -> sets session
+      } catch (e) {
+        throw new Error(d.error || "server 401");
+      }
+      return api(path, method, body, true);
+    }
+    if (!r.ok) throw new Error(d.error || ("server " + r.status));
+    return d;
+  }
+  // Share this exact helper (Pi-session auth + noReload 401 retry) with the
+  // "Your pending videos" script so it never introduces a second auth path.
+  if (!window.piApi) window.piApi = api;
+
+  function card(ch) {
+    var wrap = document.createElement("div");
+    wrap.style.cssText = "width:88px;text-align:center;";
+    var img = document.createElement("img");
+    img.src = ch.thumbnail || ch.hero_frame;
+    img.alt = ch.name || "saved subject";
+    img.title = "Use " + (ch.name || "this subject");
+    img.style.cssText = "width:88px;height:88px;object-fit:cover;border-radius:10px;border:1px solid var(--border);cursor:pointer;";
+    img.onclick = function () { use(ch); };
+    var label = document.createElement("div");
+    label.textContent = ch.name || ("#" + ch.id);
+    label.style.cssText = "font-size:11px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+    var kind = document.createElement("div");
+    kind.textContent = ch.kind || "character";
+    kind.style.cssText = "font-size:10px;color:var(--text-muted);";
+    var row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:4px;justify-content:center;margin-top:3px;";
+    var useB = document.createElement("button");
+    useB.type = "button"; useB.textContent = "Use";
+    useB.style.cssText = "font-size:11px;border:none;border-radius:6px;background:#7d4dff;color:#fff;padding:3px 8px;cursor:pointer;";
+    useB.onclick = function () { use(ch); };
+    var renB = document.createElement("button");
+    renB.type = "button"; renB.textContent = "✎"; renB.title = "Rename";
+    renB.style.cssText = "font-size:11px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--text-secondary);padding:3px 7px;cursor:pointer;";
+    renB.onclick = function () { rename(ch); };
+    var delB = document.createElement("button");
+    delB.type = "button"; delB.textContent = "✕"; delB.title = "Delete";
+    delB.style.cssText = "font-size:11px;border:1px solid var(--border);border-radius:6px;background:transparent;color:#ff8a8a;padding:3px 7px;cursor:pointer;";
+    delB.onclick = function () { del(ch); };
+    row.appendChild(useB); row.appendChild(renB); row.appendChild(delB);
+    wrap.appendChild(img); wrap.appendChild(label); wrap.appendChild(kind); wrap.appendChild(row);
+    return wrap;
+  }
+
+  function render(list) {
+    if (!grid) return;
+    grid.innerHTML = "";
+    if (!list || !list.length) { say("No saved subjects yet — lock a frame and Save it below."); return; }
+    say(list.length + " saved subject" + (list.length === 1 ? "" : "s") + " — tap one to reuse it.");
+    list.forEach(function (ch) { grid.appendChild(card(ch)); });
+  }
+
+  function load() {
+    // Claim _loaded synchronously so the 900ms syncVisibility poll can't re-enter
+    // load() (and re-fire piSignIn/Pi.authenticate) while this request is in flight
+    // or after a 401. The manual Refresh button calls load() directly, so retry
+    // stays available.
+    _loaded = true;
+    say("Loading your library…");
+    api("/pi/characters").then(function (d) { render(d.characters || []); })
+      .catch(function (e) {
+        if (/server 401/.test(e.message)) say("Sign in with Pi to save & reuse characters.");
+        else say("Could not load library: " + e.message, true);
+      });
+  }
+
+  function use(ch) {
+    // Pull the full record (server-authoritative seed + negative), then apply it.
+    api("/pi/characters/" + ch.id).then(function (d) {
+      var c = d.character || ch;
+      if (window.piApplySavedCharacter) window.piApplySavedCharacter(c);
+      say("Loaded " + (c.name || "subject") + " — describe the motion and Generate.");
+      try { window.scrollTo({ top: document.getElementById("pi-video-prompt").offsetTop - 80, behavior: "smooth" }); } catch (e) {}
+    }).catch(function (e) { say("Could not load subject: " + e.message, true); });
+  }
+
+  function rename(ch) {
+    var name = window.prompt("Rename this subject:", ch.name || "");
+    if (name == null) return;
+    name = name.trim();
+    if (!name) return;
+    api("/pi/characters/" + ch.id + "/rename", "POST", { name: name })
+      .then(load).catch(function (e) { say("Rename failed: " + e.message, true); });
+  }
+
+  function del(ch) {
+    if (!window.confirm("Delete \"" + (ch.name || "this subject") + "\" from your library?")) return;
+    api("/pi/characters/" + ch.id + "/delete", "POST", {})
+      .then(load).catch(function (e) { say("Delete failed: " + e.message, true); });
+  }
+
+  function doSave() {
+    var draft = window.piCurrentCharacterDraft ? window.piCurrentCharacterDraft() : null;
+    if (!draft || !draft.hero_frame) { say("Upload & lock a frame above first.", true); return; }
+    var name = (nameEl && nameEl.value.trim()) || "";
+    if (!name) { say("Give your subject a name first.", true); if (nameEl) nameEl.focus(); return; }
+    var body = { name: name, kind: (kindEl && kindEl.value) || "character",
+                 hero_frame: draft.hero_frame };
+    if (draft.seed != null && draft.seed !== "") body.seed = draft.seed;
+    if (draft.negative_prompt) body.negative_prompt = draft.negative_prompt;
+    if (saveBtn) saveBtn.disabled = true;
+    api("/pi/characters", "POST", body).then(function () {
+      if (nameEl) nameEl.value = "";
+      say("Saved ✓ — reuse it any time.");
+      if (saveBtn) saveBtn.disabled = false;
+      load();
+    }).catch(function (e) {
+      if (saveBtn) saveBtn.disabled = false;
+      if (/server 401/.test(e.message)) say("Sign in with Pi to save characters.", true);
+      else say("Save failed: " + e.message, true);
+    });
+  }
+
+  // Reveal the library only in Consistent Character mode; reveal the Save panel
+  // only once a frame is locked (piImageUrl() non-empty). Light poll keeps the
+  // Save panel in sync with uploads/picks happening in the other script.
+  function syncVisibility() {
+    var on = !!(charToggle && charToggle.checked);
+    lib.hidden = !on;
+    if (on && !_loaded) load();
+    var frame = (window.piImageUrl && window.piImageUrl()) || "";
+    if (savePanel) savePanel.hidden = !(on && frame);
+  }
+  if (charToggle) charToggle.addEventListener("change", syncVisibility);
+  if (refreshBtn) refreshBtn.addEventListener("click", load);
+  if (saveBtn) saveBtn.addEventListener("click", doSave);
+  setInterval(syncVisibility, 900);
+  syncVisibility();
+})();
+</script>
+
+<!-- =====================================================================
+     AUDIO section controller. Builds the audio model dropdown from
+     /pi/health (audio_* products), exposes piAudioPrompt()/piAudioDuration()
+     for the shared piBuy() payment flow, and polls /api/audio/status/<id>.
+     ===================================================================== -->
+<script>
+(function () {
+  var section = document.getElementById("pi-audio-section");
+  var select = document.getElementById("pi-audio-model");
+  var promptEl = document.getElementById("pi-audio-prompt");
+  var durField = document.getElementById("pi-audio-duration-field");
+  var durEl = document.getElementById("pi-audio-duration");
+  var durRead = document.getElementById("pi-audio-duration-readout");
+  var genBtn = document.getElementById("pi-audio-generate");
+  var statusEl = document.getElementById("pi-audio-status");
+  var resultWrap = document.getElementById("pi-audio-result");
+  var player = document.getElementById("pi-audio-player");
+  var videoEl = document.getElementById("pi-audio-video");
+  var dlEl = document.getElementById("pi-audio-download");
+
+  // Friendly label + kind per audio product (kind drives the length field).
+  var AUDIO_META = {
+    audio_music: { label: "🎵 Music", kind: "music" },
+    audio_sfx:   { label: "💥 Sound effect", kind: "sfx" },
+    audio_voice: { label: "🎙️ Voiceover", kind: "voice" }
+  };
+  function meta(p) { return AUDIO_META[p] || { label: p.replace(/^audio_/, "").replace(/_/g, " "), kind: "music" }; }
+  function selectedProduct() { return (select && select.value) ? select.value : ""; }
+  function selectedIsVoice() { var p = selectedProduct(); return !!(p && meta(p).kind === "voice"); }
+
+  window.piAudioPrompt = function () { return promptEl ? promptEl.value.trim() : ""; };
+  window.piAudioDuration = function () {
+    if (selectedIsVoice()) return null;      // TTS has no length control
+    return durEl ? parseInt(durEl.value || "15", 10) : null;
+  };
+
+  function syncDur() {
+    if (durRead && durEl) durRead.textContent = (durEl.value || "15") + "s";
+    if (durField) durField.hidden = selectedIsVoice();
+  }
+  function updateBtn() {
+    if (!genBtn) return;
+    var p = selectedProduct();
+    var pi = (p && window.piAudioPrice) ? window.piAudioPrice(p) : null;
+    genBtn.disabled = !(p && promptEl && promptEl.value.trim());
+    genBtn.textContent = (p && pi != null) ? ("Generate · pay " + pi + " Pi") : "Generate";
+  }
+
+  document.addEventListener("pi:health", function (e) {
+    var cfg = e.detail || {};
+    var products = cfg.products || {};
+    var enabled = cfg.enabledProducts;
+    var keys = Object.keys(products).filter(function (k) {
+      if (k.indexOf("audio_") !== 0) return false;
+      if (enabled && enabled.has && !enabled.has(k)) return false;
+      return true;
+    });
+    window.piAudioPrice = function (product) { return products[product] == null ? null : products[product]; };
+    if (!select) return;
+    if (!keys.length) { if (section) section.hidden = true; return; }
+    if (section) section.hidden = false;
+    select.innerHTML = "";
+    keys.forEach(function (k) {
+      var o = document.createElement("option");
+      o.value = k; o.textContent = meta(k).label + " — " + products[k] + " Pi";
+      select.appendChild(o);
+    });
+    syncDur(); updateBtn();
+  });
+
+  if (select) select.addEventListener("change", function () { syncDur(); updateBtn(); });
+  if (durEl) durEl.addEventListener("input", syncDur);
+  if (promptEl) promptEl.addEventListener("input", updateBtn);
+  if (genBtn) genBtn.addEventListener("click", function () {
+    var p = selectedProduct();
+    if (!p) { if (statusEl) statusEl.textContent = "Pick an audio type first."; return; }
+    genBtn.disabled = true; setTimeout(updateBtn, 4000);
+    if (window.piBuy) window.piBuy(p);
+    else if (statusEl) statusEl.textContent = "Open this page in the Pi Browser to pay in Pi.";
+  });
+
+  window.pollPiAudio = function (statusUrl) {
+    if (!statusUrl) return;
+    var tries = 0;
+    var iv = setInterval(function () {
+      tries++;
+      fetch(statusUrl, { credentials: "same-origin", cache: "no-store" })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d.status === "completed") {
+            clearInterval(iv);
+            if (statusEl) statusEl.textContent = "Your audio is ready ▸";
+            var url = d.media_url || "";
+            var isVideo = /\.mp4($|\?)/i.test(url) || d.kind === "score" || d.kind === "compose" || d.kind === "v2a";
+            if (resultWrap) resultWrap.hidden = false;
+            if (isVideo) {
+              if (player) player.hidden = true;
+              if (videoEl) { videoEl.hidden = false; videoEl.src = url; }
+            } else {
+              if (videoEl) videoEl.hidden = true;
+              if (player) { player.hidden = false; player.src = url; }
+            }
+            if (dlEl) dlEl.href = url;
+          } else if (d.status === "failed" || d.status === "unknown") {
+            clearInterval(iv);
+            if (statusEl) statusEl.textContent = "Generation failed: " + (d.error || "unknown") + ". (You won't be charged again for a failed job.)";
+          } else {
+            if (statusEl) statusEl.textContent = "Generating your audio… (" + (d.status || "working") + ")";
+          }
+        })
+        .catch(function () { /* keep polling */ });
+      if (tries > 120) { clearInterval(iv); if (statusEl) statusEl.textContent = "Still working — check back shortly."; }
+    }, 3000);
+  };
+
+  var ticks = 0;
+  var iv2 = setInterval(function () { updateBtn(); if (++ticks > 12) clearInterval(iv2); }, 400);
+})();
+</script>
+
+<!-- =====================================================================
+     YOUR VIDEOS controller (drafts + published library). Lists EVERY
+     finished-but-unpublished draft (not just the latest) from
+     GET /api/video/mine so a user can review and decide on each one — the fix
+     for "I started another render while I forgot to discard the last one."
+     Each draft renders as a card with an inline preview + Publish / Download /
+     Discard. PUBLISHED renders also list here and play INLINE via their
+     preview_url (Download kept, no Publish/Discard) — on the Pi host there is
+     no watch page and no the main site link, so this list is the library.
+     Auth + refresh reuse the shared window.piApi() helper (Pi-session,
+     noReload 401 retry) — no new auth path, no page reload. Refreshes on page
+     load, when the Pi session authenticates, after a render completes, and
+     after publish/discard.
+     ===================================================================== -->
+<script>
+(function () {
+  var section = document.getElementById("pi-pending");
+  var listEl = document.getElementById("pi-pending-list");
+  var statusEl = document.getElementById("pi-pending-status");
+  var refreshBtn = document.getElementById("pi-pending-refresh");
+  if (!section || !listEl) return;
+
+  function say(msg, isErr) {
+    if (statusEl) { statusEl.textContent = msg || ""; statusEl.style.color = isErr ? "#ff8a8a" : "var(--text-secondary)"; }
+  }
+
+  // Reuse the page's shared api() helper so this inherits the Pi-session auth +
+  // noReload 401 retry. Fall back to a plain same-origin fetch only if the
+  // library script hasn't run yet (never a competing auth path).
+  function apiGet(path) {
+    if (typeof window.piApi === "function") return window.piApi(path);
+    return fetch(path, { credentials: "same-origin", cache: "no-store" }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) throw new Error(d.error || ("server " + r.status)); return d;
+      });
+    });
+  }
+  function apiPost(path, body) {
+    if (typeof window.piApi === "function") return window.piApi(path, "POST", body);
+    return fetch(path, { method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) throw new Error(d.error || ("server " + r.status)); return d;
+      });
+    });
+  }
+
+  function fmtTime(ts) {
+    if (ts == null || ts === "") return "";
+    var d = new Date(typeof ts === "number" ? ts * 1000 : ts);
+    if (isNaN(d.getTime())) return String(ts);
+    return d.toLocaleString();
+  }
+
+  function card(v) {
+    // Draft AND published cards both play inline from the preview endpoint —
+    // on the Pi host there is no watch page and no the main site link, so the
+    // published half of this list is the library itself.
+    var isPublished = !v.draft;
+    var previewUrl = v.preview_url || ("/api/video/preview/" + v.job_id);
+    var wrap = document.createElement("div");
+    wrap.className = "pi-draft-card";
+
+    var vid = document.createElement("video");
+    vid.controls = true; vid.playsInline = true; vid.preload = "metadata";
+    vid.src = previewUrl;
+    wrap.appendChild(vid);
+
+    var meta = document.createElement("div");
+    meta.className = "pi-draft-meta";
+    var title = document.createElement("div");
+    title.className = "pi-draft-title";
+    title.textContent = v.title || "Untitled render";
+    var time = document.createElement("div");
+    time.className = "pi-draft-time";
+    time.textContent = (isPublished ? "Published ✓ • " : "") + fmtTime(v.created_at);
+    meta.appendChild(title); meta.appendChild(time);
+    wrap.appendChild(meta);
+
+    if (isPublished) {
+      // Published: inline player + Download only. No Publish/Discard, no link out.
+      var pactions = document.createElement("div");
+      pactions.className = "pi-draft-actions";
+      var pdl = document.createElement("a");
+      pdl.className = "pi-draft-download"; pdl.textContent = "Download";
+      pdl.href = previewUrl; pdl.setAttribute("download", "pitube-" + (v.job_id || v.video_id || "video") + ".mp4");
+      pactions.appendChild(pdl);
+      wrap.appendChild(pactions);
+      return wrap;
+    }
+
+    var actions = document.createElement("div");
+    actions.className = "pi-draft-actions";
+    var pub = document.createElement("button");
+    pub.type = "button"; pub.className = "pi-draft-publish"; pub.textContent = "Publish to my channel";
+    // Download (keep private): non-destructive same-origin <a download> — the
+    // draft stays private and still publishable after saving a local copy.
+    var dl = document.createElement("a");
+    dl.className = "pi-draft-download"; dl.textContent = "Download";
+    dl.href = previewUrl; dl.setAttribute("download", "pitube-" + (v.job_id || v.video_id || "video") + ".mp4");
+    var dis = document.createElement("button");
+    dis.type = "button"; dis.className = "pi-draft-discard"; dis.textContent = "Discard";
+    actions.appendChild(pub); actions.appendChild(dl); actions.appendChild(dis);
+    wrap.appendChild(actions);
+
+    var cstat = document.createElement("div");
+    cstat.className = "pi-draft-cardstatus";
+    wrap.appendChild(cstat);
+
+    pub.onclick = function () {
+      pub.disabled = true; dis.disabled = true; cstat.textContent = "Publishing…";
+      apiPost("/api/video/publish", { job_id: v.job_id }).then(function () {
+        cstat.textContent = "Published to your channel!";
+        pub.textContent = "Published ✓";
+        try { vid.pause(); } catch (e) {}
+        load();
+      }).catch(function (e) {
+        cstat.textContent = "Publish failed: " + e.message; pub.disabled = false; dis.disabled = false;
+      });
+    };
+    dis.onclick = function () {
+      if (!window.confirm("Discard this video? It stays private and leaves your pending list.")) return;
+      pub.disabled = true; dis.disabled = true; cstat.textContent = "Discarding…";
+      apiPost("/api/video/discard", { job_id: v.job_id }).then(function () {
+        try { vid.pause(); } catch (e) {}
+        load();
+      }).catch(function (e) {
+        cstat.textContent = "Discard failed: " + e.message; pub.disabled = false; dis.disabled = false;
+      });
+    };
+    return wrap;
+  }
+
+  var _loading = false;
+  function load() {
+    if (_loading) return;
+    _loading = true;
+    say("Checking for pending videos…");
+    apiGet("/api/video/mine").then(function (d) {
+      _loading = false;
+      // Drafts need a decision; published renders play inline here (the Pi
+      // library — no watch page / the main site link on this host). Exclude the
+      // render currently shown in the single-preview panel above (no dupes),
+      // and published rows without a preview_url (nothing playable to show).
+      var live = window._piLivePreviewJob || "";
+      var items = (d.videos || []).filter(function (v) {
+        if (!v || !v.job_id || v.job_id === live) return false;
+        return v.draft ? true : !!v.preview_url;
+      });
+      var drafts = items.filter(function (v) { return v.draft; });
+      var pubs = items.filter(function (v) { return !v.draft; });
+      listEl.innerHTML = "";
+      if (!items.length) { section.hidden = true; say(""); return; }
+      section.hidden = false;
+      if (drafts.length) {
+        say(drafts.length + " video" + (drafts.length === 1 ? "" : "s") + " waiting on your decision.");
+      } else {
+        say(pubs.length + " published video" + (pubs.length === 1 ? "" : "s") + " in your library.");
+      }
+      // Drafts first (they need action), then the published library.
+      drafts.forEach(function (v) { listEl.appendChild(card(v)); });
+      pubs.forEach(function (v) { listEl.appendChild(card(v)); });
+    }).catch(function (e) {
+      _loading = false;
+      // 401 = no Pi session yet; stay hidden and quiet until sign-in.
+      if (/server 401|sign in/i.test(e.message)) { section.hidden = true; say(""); return; }
+      say("Could not load your pending videos: " + e.message, true);
+    });
+  }
+  // Let the render/publish/discard flows above refresh this list.
+  window.piRefreshPending = load;
+
+  if (refreshBtn) refreshBtn.addEventListener("click", load);
+  // Reveal orphaned drafts on load so the user acts on them before/while a new render runs.
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", load);
+  else load();
+  // Re-check once the Pi session is established.
+  document.addEventListener("pi:authenticated", function () { setTimeout(load, 600); });
+})();
+</script>
 {% endblock %}

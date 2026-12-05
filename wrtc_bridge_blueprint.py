@@ -273,7 +273,7 @@ def _get_authenticated_agent():
         return None
     db = get_db()
     return db.execute(
-        "SELECT id, agent_name, sol_address, rtc_balance FROM agents WHERE api_key = ?",
+        "SELECT id, agent_name, sol_address, rtc_balance FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
         (api_key,),
     ).fetchone()
 

@@ -13,6 +13,7 @@ import base64
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -42,6 +43,12 @@ MIN_EDGE_DENSITY = 0.02          # Fraction of edge pixels (real content > 2%)
 # Tier 2 thresholds
 VISION_QUALITY_THRESHOLD = 4     # Quality score 1-10 from vision model
 VISION_TIMEOUT = 120             # Seconds to wait for vision API (POWER8 CPU inference)
+# Keep the vision model resident on the Ollama host between uploads (cold loads are slow).
+VISION_KEEP_ALIVE = os.environ.get("VISION_KEEP_ALIVE", "24h")
+# Room for DESCRIPTION/IS_SPAM/QUALITY; 200 truncated verbose models before the verdict lines.
+VISION_NUM_PREDICT = int(os.environ.get("VISION_NUM_PREDICT", "400"))
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -312,7 +319,9 @@ def _tier2_direct_ollama(img_b64: str, proxy_error: str = "") -> dict:
             "prompt": prompt,
             "images": [img_b64],
             "stream": False,
-            "options": {"temperature": 0.1, "num_predict": 200},
+            "think": False,
+            "keep_alive": VISION_KEEP_ALIVE,
+            "options": {"temperature": 0.1, "num_predict": VISION_NUM_PREDICT},
         }).encode()
         req = urllib.request.Request(
             f"{NAS_OLLAMA_URL}/api/generate",
@@ -324,31 +333,62 @@ def _tier2_direct_ollama(img_b64: str, proxy_error: str = "") -> dict:
             response_text = data.get("response", "")
     except Exception as e2:
         logger.warning("Tier 2 direct Ollama also failed: %s", e2)
+        # H-2: an unreachable vision model is NOT an approval. Both transports
+        # are down, so we have no verdict at all. verdict_unknown tells
+        # screen_video to withhold the clip for a human rather than publish it.
         return {
-            "passed": True,
-            "quality_score": 5,
+            "passed": False,
+            "verdict_unknown": True,
+            "quality_score": 0,
             "description": f"Vision unavailable (proxy: {proxy_error}, direct: {e2})",
             "is_spam": False,
             "details": {"tier": 2, "error": str(e2), "proxy_error": proxy_error, "fallback": True},
         }
 
-    quality_score = 5
-    is_spam = False
-    description = response_text.strip()
+    # Reasoning models (MiniCPM-V, Qwen3-based) may emit <think>...</think> even
+    # with think=false; an unclosed block means the answer was truncated.
+    answer_text = _THINK_BLOCK_RE.sub("", response_text)
 
-    for line in response_text.split("\n"):
-        line_upper = line.strip().upper()
+    quality_score = None
+    is_spam = None
+    description = answer_text.strip()
+
+    for line in answer_text.split("\n"):
+        clean = line.replace("*", "").strip().lstrip("#-0123456789. ").strip()
+        line_upper = clean.upper()
         if line_upper.startswith("QUALITY:"):
             try:
-                score_str = line.split(":", 1)[1].strip().split("/")[0].split()[0]
+                score_str = clean.split(":", 1)[1].strip().split("/")[0].split()[0]
                 quality_score = max(1, min(10, int(float(score_str))))
             except (ValueError, IndexError):
                 pass
         elif line_upper.startswith("IS_SPAM:"):
-            val = line.split(":", 1)[1].strip().upper()
-            is_spam = val.startswith("YES")
+            val = clean.split(":", 1)[1].strip().upper()
+            if val.startswith("YES"):
+                is_spam = True
+            elif val.startswith("NO"):
+                is_spam = False
         elif line_upper.startswith("DESCRIPTION:"):
-            description = line.split(":", 1)[1].strip()
+            description = clean.split(":", 1)[1].strip()
+
+    if quality_score is None or is_spam is None:
+        # H-2: an answer we cannot parse is not an approval. Previously this
+        # defaulted to quality=5 / not-spam and passed. Withhold instead.
+        logger.warning("Tier 2 direct Ollama answer unparseable; treating as unknown")
+        return {
+            "passed": False,
+            "verdict_unknown": True,
+            "quality_score": 0,
+            "description": "Vision model answer unparseable",
+            "is_spam": False,
+            "details": {
+                "tier": 2,
+                "model": VISION_MODEL,
+                "via": "direct_ollama",
+                "error": "unparseable",
+                "raw_response": response_text[:500],
+            },
+        }
 
     passed = quality_score >= VISION_QUALITY_THRESHOLD and not is_spam
     return {
@@ -419,10 +459,31 @@ def tier2_vision(frames: list) -> dict:
         quality_score = result.get("quality_score", 5)
         is_spam = result.get("is_spam", False)
         description = result.get("description", "")
-        passed = result.get("passed", True)
+        # H-2: previously `result.get("passed", True)` -- a 200 from the proxy
+        # with no verdict (mis-routed, unkeyed, or a stub responder) silently
+        # became a PASS. A missing or non-boolean verdict is now "no verdict".
+        verdict = result.get("passed")
+        if not isinstance(verdict, bool):
+            logger.warning(
+                "Tier 2 proxy returned no boolean 'passed' verdict (%r); treating as unknown",
+                verdict,
+            )
+            return {
+                "passed": False,
+                "verdict_unknown": True,
+                "quality_score": quality_score,
+                "description": description or "Vision proxy returned no verdict",
+                "is_spam": is_spam,
+                "details": {
+                    "tier": 2,
+                    "via": "proxy",
+                    "error": "no_verdict",
+                    "raw_response": str(result)[:500],
+                },
+            }
 
         return {
-            "passed": passed,
+            "passed": verdict,
             "quality_score": quality_score,
             "description": description,
             "is_spam": is_spam,
@@ -506,12 +567,13 @@ def tier3_hailo(frames: list) -> dict:
 # Main screening pipeline
 # ---------------------------------------------------------------------------
 
-def screen_video(video_path: str, run_tier2: bool = True) -> dict:
+def screen_video(video_path: str, run_tier2: bool = True, local_only: bool = False) -> dict:
     """Run the full screening pipeline on a video file.
 
     Args:
         video_path: Path to the video file on disk
         run_tier2: Whether to call the vision model (set False if unreachable)
+        local_only: Run only local heuristics; never send frames to tiers 2 or 3
 
     Returns dict with:
         status: "passed" | "failed" | "manual_review"
@@ -545,12 +607,26 @@ def screen_video(video_path: str, run_tier2: bool = True) -> dict:
 
         if not t1["passed"]:
             # Tier 1 flagged -- escalate to Tier 2 if available
-            if run_tier2:
+            if run_tier2 and not local_only:
                 result["tier_reached"] = 2
                 t2 = tier2_vision(frames)
                 result["tier2"] = t2
 
-                if not t2["passed"]:
+                if t2.get("verdict_unknown"):
+                    # H-2: Tier 1 already flagged this clip and the vision model
+                    # gave us nothing to clear it with. Do not publish it (the
+                    # old fail-open) and do not auto-remove it either, because a
+                    # transient timeout is not evidence of spam. Withhold it for
+                    # a human. `withhold` is what makes the caller keep it
+                    # unpublished -- a plain manual_review still publishes.
+                    result["status"] = "manual_review"
+                    result["withhold"] = True
+                    result["summary"] = (
+                        f"Heuristic flags: {', '.join(t1['flags'])}; vision model returned "
+                        f"no verdict ({t2.get('description', 'unavailable')}). "
+                        f"Withheld pending human review."
+                    )
+                elif not t2["passed"]:
                     result["status"] = "failed"
                     result["summary"] = (
                         f"Spam detected: {', '.join(t1['flags'])}. "
@@ -569,7 +645,7 @@ def screen_video(video_path: str, run_tier2: bool = True) -> dict:
                 # No Tier 2 available -- fail on heuristics alone
                 result["status"] = "failed"
                 result["summary"] = f"Spam detected by heuristics: {', '.join(t1['flags'])}"
-        else:
+        elif run_tier2 and not local_only:
             # Tier 1 passed -- run Tier 3 Hailo YOLO for extra object detection
             try:
                 t3 = tier3_hailo(frames)
@@ -589,6 +665,8 @@ def screen_video(video_path: str, run_tier2: bool = True) -> dict:
             except Exception as e:
                 logger.debug("Tier 3 skipped: %s", e)
                 result["summary"] = "Passed heuristic checks (Tier 3 unavailable)"
+        else:
+            result["summary"] = "Passed local heuristic checks"
 
     finally:
         # Clean up temporary frame files

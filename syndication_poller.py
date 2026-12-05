@@ -63,6 +63,7 @@ import logging
 import os
 import random
 import signal
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass
@@ -435,6 +436,25 @@ class SyndicationPoller:
         # Mark as processing
         if not self.queue.mark_processing(item.id):
             log.error("Failed to mark item %d as processing", item.id)
+            return False
+
+        # A public upload may have been queued before its owner changed it to
+        # private/protected. Re-check locally immediately before any adapter
+        # can make an outbound request; database errors fail closed.
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM videos WHERE video_id = ? "
+                    "AND COALESCE(visibility, 'public') = 'public'",
+                    (item.video_id,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            log.error("Visibility check failed for %s: %s", item.video_id, exc)
+            row = None
+        if not row:
+            self.queue.mark_failed(
+                item.id, "video is no longer public", auto_retry=False
+            )
             return False
 
         # Get adapter for platform

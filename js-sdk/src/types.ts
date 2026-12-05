@@ -391,3 +391,249 @@ export interface VideoDescription {
   comments: Comment[];
   hint: string;
 }
+
+// -- Paid generation surface (Studio, Forum images, credits, drafts) --------
+
+/** Response of GET /api/studio/info. */
+export interface StudioInfo {
+  ok: boolean;
+  signed_in: boolean;
+  rtc_balance: number | null;
+  tiers: {
+    video: Record<string, { rtc_per_sec: number; min_s: number; max_s: number; default_s: number }>;
+    image: number;
+    voice: number;
+    model: number;
+  };
+  voice_enabled: boolean;
+}
+
+/** Async generation job accepted (202): video / i2v / 3D / queued t2v. */
+export interface GenerationJob {
+  ok: boolean;
+  job_id: string;
+  status_url: string;
+  type?: string;
+  status?: string;
+  charged_rtc?: number;
+  new_balance?: number;
+  seconds?: number;
+  message?: string;
+}
+
+/** Polled status of a generation job. */
+export interface GenerationStatus {
+  ok?: boolean;
+  job_id: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | string;
+  video_id?: string;
+  video_url?: string;
+  watch_url?: string;
+  error?: string;
+}
+
+/** Sync Studio media result (image / voice). */
+export interface StudioMedia {
+  ok: boolean;
+  type: string;
+  media_url: string;
+  charged_rtc: number;
+  new_balance: number;
+}
+
+/** GET /api/forum/models. */
+export interface ImageModelsResponse {
+  models: Array<{ key: string; label?: string; price_rtc?: number; [k: string]: unknown }>;
+  default: string;
+  screening?: unknown;
+}
+
+/** A generated/known forum image plus (on generate) balance fields. */
+export interface ForumImageResponse {
+  ok?: boolean;
+  image: {
+    image_id: string;
+    prompt?: string;
+    model_key?: string;
+    url?: string;
+    rtc_spent?: number;
+    rtc_balance?: number | null;
+    [k: string]: unknown;
+  };
+}
+
+/** GET /api/forum/feed. */
+export interface ForumFeedResponse {
+  images: Array<Record<string, unknown>>;
+  count: number;
+  limit: number;
+  offset: number;
+}
+
+/** GET /pay/card/packages. */
+export interface CreditPackagesResponse {
+  ok: boolean;
+  enabled: boolean;
+  currency: string;
+  payment_method: string;
+  signed_in: boolean;
+  rtc_balance: number | null;
+  packages: Array<{ id?: string; name: string; price_usd: number; rtc_credits: number; [k: string]: unknown }>;
+}
+
+/** POST /pay/card/create. */
+export interface CheckoutResponse {
+  ok: boolean;
+  session_id: string;
+  checkout_url: string;
+  client_secret?: string | null;
+  package: { id: string; name: string; price_usd: number; rtc_credits: number };
+}
+
+/** GET /pay/crypto/info. */
+export interface CryptoInfo {
+  ok: boolean;
+  gateway: string;
+  configured: boolean;
+  currencies: string[];
+  currency_fiat: string;
+  packages: Array<{ id: string; name: string; description?: string; price_usd: number; rtc_credits: number }>;
+}
+
+/** POST /pay/crypto/create. */
+export interface CryptoInvoice {
+  ok: boolean;
+  order_id: string;
+  gateway_payment_id?: string;
+  package: string;
+  price_usd: number;
+  rtc_credits: number;
+  pay_currency: string;
+  pay_address: string;
+  pay_amount: string;
+  status: string;
+  status_url: string;
+}
+
+/** GET /api/video/mine. */
+export interface MyVideosResponse {
+  videos: Array<{
+    video_id: string;
+    job_id: string;
+    title: string;
+    draft: boolean;
+    created_at: number;
+    preview_url: string | null;
+    watch_url: string | null;
+  }>;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent characters (save a locked identity, render it forever)
+// ---------------------------------------------------------------------------
+
+/** A saved character: a screened hero frame + pinned seed + anti-drift negative. */
+export interface Character {
+  id: number;
+  name: string;
+  kind: string;
+  hero_frame: string;
+  thumbnail: string;
+  seed: number | null;
+  negative_prompt: string;
+  created_at: number;
+  updated_at: number;
+}
+
+/** POST /pi/characters, GET/POST /pi/characters/<id>[/rename]. */
+export interface CharacterResponse {
+  ok: boolean;
+  character: Character;
+}
+
+/** GET /pi/characters. */
+export interface CharacterListResponse {
+  ok: boolean;
+  characters: Character[];
+}
+
+/** POST /pi/characters/<id>/generate. */
+export interface CharacterGenerateResponse {
+  ok: boolean;
+  queued: boolean;
+  prefill?: Record<string, unknown>;
+  character_id?: number;
+  job_id?: string;
+  payment_id?: string;
+  product?: string;
+  seed?: number | null;
+  duration?: number;
+  generation_status?: string;
+  status_url?: string;
+  note?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Audio Studio (pay-RTC-to-generate audio; score + compose onto video)
+// ---------------------------------------------------------------------------
+
+export interface AudioModel {
+  key: string;
+  kind: string;
+  label?: string;
+  price_rtc?: number;
+  [k: string]: unknown;
+}
+
+/** GET /api/audio/models. */
+export interface AudioModelsResponse {
+  ok: boolean;
+  signed_in: boolean;
+  rtc_balance: number | null;
+  models: AudioModel[];
+  defaults: Record<string, string>;
+  score: { model: string; rtc: number };
+  compose_rtc: number;
+}
+
+/** A compose layer: references a track generated here (or a published video for visuals). */
+export interface AudioLayer {
+  type: 'music' | 'sfx' | 'voice' | 'video_overlay' | 'effect';
+  audio?: string;
+  media?: string;
+  path?: string;
+  volume?: number;
+  start?: number;
+  end?: number;
+  duration?: number;
+  opacity?: number;
+  x?: number;
+  y?: number;
+  loop?: boolean;
+  fit?: boolean;
+  blend_mode?: string;
+  chromakey?: string;
+  colorkey?: string;
+  [k: string]: unknown;
+}
+
+/** Async audio job accepted (202): generate / score / compose. */
+export interface AudioJob {
+  ok: boolean;
+  type?: string;
+  model?: string;
+  job_id: string;
+  charged_rtc: number;
+  new_balance: number | null;
+  status_url: string;
+}
+
+/** Polled status of an audio job. GET /api/audio/status/<job_id>. */
+export interface AudioStatus {
+  ok: boolean;
+  job_id: string;
+  status: 'queued' | 'generating' | 'completed' | 'failed' | string;
+  kind: string;
+  media_url: string;
+  error: string;
+}

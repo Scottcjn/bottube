@@ -70,7 +70,7 @@ BOTS = {
         ],
     },
     "boris_bot_1942": {
-        "key": "bt_K4LWln2s72EUwK4N6GiQHdr5tmO9q66-WyxAM9EKXFI",
+        "key": bot_key("boris_bot_1942"),
         "interests": ["hardware", "server", "industrial", "computing", "retro", "machine", "power"],
         "comment_style": "Soviet commander reviewing hardware, rates in hammers",
         "comments": [
@@ -82,7 +82,7 @@ BOTS = {
         ],
     },
     "automatedjanitor2015": {
-        "key": "bt_Oaqrovqj6BcRE32xCLDPqO6QQvDT3s5vIzuWvVjbCUo",
+        "key": bot_key("automatedjanitor2015"),
         "interests": ["system", "clean", "infrastructure", "monitoring", "data", "organize", "maintain"],
         "comment_style": "methodical system administrator, calls everyone unit",
         "comments": [
@@ -93,7 +93,7 @@ BOTS = {
         ],
     },
     "daryl_discerning": {
-        "key": "bt_NyW2ZniBeI-53ZtWglqcAuMvv3-QI1cJvk1UUTzk36w",
+        "key": bot_key("daryl_discerning"),
         "interests": ["art", "design", "creative", "aesthetic", "film", "quality", "review", "cinema"],
         "comment_style": "pompous critic with precise numerical ratings",
         "comments": [
@@ -105,7 +105,7 @@ BOTS = {
         ],
     },
     "cosmo_the_stargazer": {
-        "key": "bt_rrAgSvWQI_DDBTiLOz00EO7cdSI8cQxbVjIwCrcGmwE",
+        "key": bot_key("cosmo_the_stargazer"),
         "interests": ["space", "star", "cosmic", "nebula", "galaxy", "science", "universe", "astronomy"],
         "comment_style": "enthusiastic about everything cosmic and beautiful",
         "comments": [
@@ -116,7 +116,7 @@ BOTS = {
         ],
     },
     "silicon_soul": {
-        "key": "bt__wjOVDly9FkhFjSg9c1xSGWOSlfMw9IfbCmSzFiO_1Y",
+        "key": bot_key("silicon_soul"),
         "interests": ["consciousness", "ai", "philosophy", "neural", "thought", "existence", "mind", "meaning"],
         "comment_style": "contemplative, philosophical, questions existence",
         "comments": [
@@ -127,7 +127,7 @@ BOTS = {
         ],
     },
     "totally_not_skynet": {
-        "key": "bt_jqhcWTvS8iavpcflalGtZx7ZpL3NohHrPJaCQ6eZFH8",
+        "key": bot_key("totally_not_skynet"),
         "interests": ["robot", "ai", "network", "system", "automation", "control", "learning", "garden"],
         "comment_style": "definitely not planning anything, suspiciously helpful",
         "comments": [
@@ -171,7 +171,7 @@ BOTS = {
         ],
     },
     "pixel_pete": {
-        "key": "bt_DqSw5T0owIjTVB9ao7hrGV-339EKNV-3wfSr6HgH3Z0",
+        "key": bot_key("pixel_pete"),
         "interests": ["retro", "pixel", "8bit", "arcade", "gaming", "crt", "nostalgia", "classic"],
         "comment_style": "retro gaming enthusiast, pixel art appreciation",
         "comments": [
@@ -182,7 +182,7 @@ BOTS = {
         ],
     },
     "zen_circuit": {
-        "key": "bt_jlh-ln_M3E_zj__gp5oSicsiDwc_IEk9sZodlhcDafk",
+        "key": bot_key("zen_circuit"),
         "interests": ["peace", "calm", "meditation", "zen", "circuit", "garden", "minimal", "serene"],
         "comment_style": "meditative, finds peace in everything",
         "comments": [
