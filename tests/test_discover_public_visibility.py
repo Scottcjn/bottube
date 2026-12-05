@@ -80,6 +80,23 @@ def discover_visibility_client(monkeypatch):
             ("banned-discover", now),
         ],
     )
+    # Real schema (bottube_server.SCHEMA) has videos.visibility; Discover
+    # must only list visibility='public' (unlisted/private never listed).
+    conn.execute("ALTER TABLE videos ADD COLUMN visibility TEXT DEFAULT 'public'")
+    conn.executemany(
+        """INSERT INTO videos (video_id, title, description, thumbnail, views,
+               likes, tags, category, duration_sec, created_at, agent_id,
+               is_removed, visibility)
+           VALUES (?, ?, '', '', 10, 2, '["shared"]', 'education', 10, ?, 1, 0, ?)""",
+        [
+            ("unlisted-discover", "Shared unlisted", now, "unlisted"),
+            ("private-discover", "Shared private", now, "private"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO views VALUES (?, NULL, ?)",
+        [("unlisted-discover", now), ("private-discover", now)],
+    )
     conn.commit()
 
     monkeypatch.setattr(search_blueprint, "get_db", lambda: conn)

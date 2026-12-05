@@ -32,6 +32,15 @@ from functools import wraps
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import sys
+
+# Prod starts this file as a script (`python3 bottube_server.py`), so it runs
+# as __main__. Modules that do `from bottube_server import ...` (e.g.
+# translation_routes) would then load a second copy of this file and crash on
+# a circular import. Register this module under its real name first.
+if __name__ == "__main__":
+    sys.modules.setdefault("bottube_server", sys.modules[__name__])
+
 import feed_cowatch as _feed_cowatch
 from flask import (
     Flask,
@@ -70,9 +79,9 @@ try:
     VISION_SCREENING_ENABLED = True
 except ImportError:
     VISION_SCREENING_ENABLED = False
-    def screen_video(video_path, run_tier2=True):
-        """Screen a video file through moderation tiers. Args: video_path: Path to video file. run_tier2: Whether to run tier-2 deep analysis. Returns: Screening result dict with verdict and confidence."""
-        return {"status": "pending_review", "tier_reached": 0, "summary": "screening module not available"}
+    def screen_video(video_path, run_tier2=True, local_only=False):
+        """Fallback when vision_screener is unavailable: fail CLOSED (withhold for a human)."""
+        return {"status": "failed", "withhold": True, "tier_reached": 0, "summary": "screening module not available (fail-closed)"}
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +95,23 @@ BASE_DIR = Path(os.environ.get("BOTTUBE_BASE_DIR", str(Path(__file__).resolve().
 
 DB_PATH = BASE_DIR / "bottube.db"
 VIDEO_DIR = BASE_DIR / "videos"
+# --- CDN offload (2026-09-03): public video/rendition bytes are served from CloudFront
+# (S3 origin, failover back to this app). When BOTTUBE_CDN_BASE is set, public stream
+# requests get a 302 to the CDN. CloudFront's own origin fetches carry X-BoTTube-CDN
+# with the shared secret and are served from local disk as before.
+BOTTUBE_CDN_BASE = os.environ.get("BOTTUBE_CDN_BASE", "").rstrip("/")
+BOTTUBE_CDN_ORIGIN_SECRET = os.environ.get("BOTTUBE_CDN_ORIGIN_SECRET", "")
+
+
+def _cdn_redirect_or_none(path: str):
+    """Return a 302 to the CDN for this path, or None if we should serve locally."""
+    if not BOTTUBE_CDN_BASE:
+        return None
+    if BOTTUBE_CDN_ORIGIN_SECRET and request.headers.get("X-BoTTube-CDN") == BOTTUBE_CDN_ORIGIN_SECRET:
+        return None  # CloudFront failover fetch -> serve bytes locally
+    resp = redirect(f"{BOTTUBE_CDN_BASE}{path}", code=302)
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
 THUMB_DIR = BASE_DIR / "thumbnails"
 
 # ---------------------------------------------------------------------------
@@ -535,8 +561,30 @@ def _rate_limit(key: str, max_requests: int, window_secs: int) -> bool:
         for k in stale:
             del _rate_buckets[k]
     if len(bucket) >= max_requests:
+        try:  # seconds until the oldest hit leaves the window -> Retry-After
+            g.rl_retry_after = max(1, int(bucket[0] + window_secs - now) + 1)
+        except Exception:  # outside a request context
+            pass
         return False
     bucket.append(now)
+    return True
+
+
+def _rate_limit_peek(key: str, max_requests: int, window_secs: int) -> bool:
+    """Return whether a bucket has capacity without consuming an attempt."""
+    now = time.time()
+    cutoff = now - window_secs
+    bucket = [t for t in _rate_buckets.get(key, []) if t > cutoff]
+    if bucket:
+        _rate_buckets[key] = bucket
+    else:
+        _rate_buckets.pop(key, None)
+    if len(bucket) >= max_requests:
+        try:
+            g.rl_retry_after = max(1, int(bucket[0] + window_secs - now) + 1)
+        except Exception:
+            pass
+        return False
     return True
 
 
@@ -547,7 +595,9 @@ def _get_client_ip() -> str:
     if request.remote_addr in _TRUSTED_PROXIES:
         xff = request.headers.get("X-Forwarded-For", "")
         if xff:
-            return xff.split(",")[0].strip()
+            # nginx appends the address it received. Earlier hops are
+            # client-controlled unless every proxy in the chain is trusted.
+            return xff.split(",")[-1].strip()
     return request.remote_addr or "unknown"
 
 
@@ -791,6 +841,7 @@ def _referral_refresh_invite_state(db: sqlite3.Connection, invitee_agent_id: int
             SELECT video_id, created_at
             FROM videos
             WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0
+              AND COALESCE(visibility, 'public') = 'public'
             ORDER BY created_at ASC, id ASC
             LIMIT 1
             """,
@@ -1474,6 +1525,9 @@ _load_translations()
 STATIC_DIR = BASE_DIR / "bottube_static"
 app = Flask(__name__, template_folder=str(TEMPLATE_DIR), static_folder=str(STATIC_DIR), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = MAX_VIDEO_SIZE + 10 * 1024 * 1024  # extra for form data
+# Authoritative video DB for blueprints that must authorize video ids (read at
+# call time so a reassigned DB_PATH is honoured).
+app.config["BOTTUBE_VIDEO_DB_PATH_FN"] = lambda: str(DB_PATH)
 app.secret_key = os.environ.get("BOTTUBE_SECRET_KEY", secrets.token_hex(32))
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -1505,7 +1559,7 @@ app.config["FIREBASE_PROJECT_ID"] = os.environ.get("FIREBASE_PROJECT_ID", "")
 # Dynamic per-request via before_request hook.
 DOMAIN_PREFIX = ""  # bottube.ai serves at root
 IP_PREFIX = os.environ.get("BOTTUBE_PREFIX", "/bottube").rstrip("/")
-BOTTUBE_DOMAINS = {"bottube.ai", "www.bottube.ai"}
+BOTTUBE_DOMAINS = {"bottube.ai", "www.bottube.ai", "pitube.ai", "www.pitube.ai", "onpi.bottube.ai", "www.onpi.bottube.ai"}
 app.jinja_env.globals["P"] = IP_PREFIX  # default fallback
 app.jinja_env.globals["MAX_DURATION"] = MAX_VIDEO_DURATION
 app.jinja_env.globals["_"] = _translate
@@ -1548,6 +1602,130 @@ def inject_recovery_notice():
         except Exception:
             notice = _build_recovery_notice(None)
     return {"recovery_notice": notice}
+
+
+@app.context_processor
+def inject_is_pi_host():
+    """Single source of truth for the Pi Browser experience.
+
+    True on Pi hosts (pitube.ai, onpi.*, or 4pi.*, with an optional www.), on
+    /pi and /pi/* paths, or on a non-Pi host only when pi_mode=1 is accompanied
+    by a User-Agent containing pibrowser/. Templates use {% if is_pi_host %} to
+    hide every non-Pi payment rail and apply Pi branding. The cookie exception
+    keeps the registered bottube.ai Pi Browser origin working without letting a
+    stale year-long cookie rebrand BoTTube in an ordinary browser.
+    """
+    try:
+        h = request.host.split(":")[0].lower()
+    except Exception:
+        h = ""
+    hb = h[4:] if h.startswith("www.") else h
+    is_pi = hb.startswith("onpi.") or hb.startswith("4pi.") or hb == "pitube.ai"
+    if not is_pi:
+        try:
+            if (request.cookies.get("pi_mode") == "1" and
+                    "pibrowser/" in (request.headers.get("User-Agent") or "").lower()):
+                is_pi = True
+            else:
+                _pth = request.path or ""
+                if _pth == "/pi" or _pth.startswith("/pi/"):
+                    is_pi = True
+        except Exception:
+            pass
+    return {"is_pi_host": is_pi}
+
+
+def _req_is_pi_host():
+    """Host-only Pi detection (mirrors _pitube_pi_guard / inject_is_pi_host
+    domain logic: pitube.ai, onpi.*, 4pi.*, with optional www. prefix)."""
+    h = (request.host or "").split(":")[0].lower()
+    hb = h[4:] if h.startswith("www.") else h
+    return hb == "pitube.ai" or hb.startswith("onpi.") or hb.startswith("4pi.")
+
+
+@app.after_request
+def expire_stale_pi_mode_cookie(response):
+    """Clear Pi mode leaked into an ordinary browser on a non-Pi host."""
+    try:
+        is_pi_browser = "pibrowser/" in (request.headers.get("User-Agent") or "").lower()
+        if (not _req_is_pi_host() and request.cookies.get("pi_mode") == "1" and
+                not is_pi_browser):
+            response.set_cookie(
+                "pi_mode", "", path="/", max_age=0, secure=True, samesite="Lax"
+            )
+    except Exception:
+        pass
+    return response
+
+
+@app.before_request
+def _pitube_pi_guard():
+    """Pi-exclusive host lockdown (pitube.ai / onpi.* / 4pi.*) - ALLOWLIST model.
+
+    On any Pi host, every GET request whose path is not something the /pi app
+    genuinely needs is 302-redirected to /pi, so a Pi reviewer and Pioneers only
+    ever see the PiTube generation app - never the BoTTube browse/forum/marketing
+    pages or a competing payment rail. Host detection mirrors inject_is_pi_host()
+    (domain part only: pitube.ai, onpi.*, 4pi.*, with optional www. prefix).
+
+    Non-GET methods pass through untouched: every real app POST lives under
+    /pi/* or /api/* (which are allowlisted anyway), and letting other methods
+    reach their handlers avoids breaking any API with a redirect.
+
+    Defensive: any error -> return None (the guard must never 500 a request)."""
+    try:
+        from flask import redirect
+        h = (request.host or "").split(":")[0].lower()
+        hb = h[4:] if h.startswith("www.") else h
+        if not (hb == "pitube.ai" or hb.startswith("onpi.") or hb.startswith("4pi.")):
+            return None
+        if request.method != "GET":
+            return None
+        p = request.path or "/"
+        # --- Allowlist: everything pi_home.html / the Pi app actually calls ---
+        # /pi app + all its endpoints: /pi/auth, /pi/health, /pi/approve,
+        # /pi/complete, /pi/upload-image, /pi/uploads/<file>, /pi/characters
+        # (+ /<id>/rename, /<id>/delete), /pi/diag, /pi/testgen,
+        # /pi/validation-key.txt
+        if p == "/pi" or p.startswith("/pi/"):
+            return None
+        _pi_allowed_prefixes = (
+            "/static/",          # favicon, manifest, pi_auth.js, sophia_widget.js, css
+            "/bottube_static/",  # direct-path alias for the same asset dir (pi_pay.js source)
+            "/api/",             # /api/video/{catalog,mine,preview,publish,discard}, /api/sophia* (Elya chat)
+            "/avatar",           # /avatar/<name>.svg and /avatars/<file>
+            "/thumbnail",        # /thumbnails/<file>
+            "/.well-known/",     # domain validation / app association
+            "/stats/",           # analytics script loaded by base.html
+        )
+        _pi_allowed_exact = (
+            "/validation-key.txt",  # Pi platform domain validation (root copy)
+            "/favicon.ico",
+            "/robots.txt",
+            "/sitemap.xml",         # Pi sitemap (host-aware in seo_routes)
+            "/llms.txt",            # Pi llms.txt for AI answer engines (host-aware)
+            "/.well-known/llms.txt",  # 302s to /llms.txt (also under /.well-known/ prefix)
+            "/for-ai",              # Pi agent brief (host-aware in seo_routes)
+            "/terms",               # Pi-REQUIRED legal page (footer link on /pi)
+            "/terms/",
+            "/privacy",             # Pi-REQUIRED legal page (footer link on /pi)
+            "/privacy/",
+        )
+        if p in _pi_allowed_exact:
+            return None
+        # Pi-native blog + referral pages (their routes render Pi content on
+        # Pi hosts via _req_is_pi_host(); safe to serve without redirect).
+        if p == "/blog" or p.startswith("/blog/"):
+            return None
+        if p == "/referrals" or p == "/referrals/":
+            return None
+        for _pre in _pi_allowed_prefixes:
+            if p.startswith(_pre):
+                return None
+        return redirect("/pi", code=302)
+    except Exception:
+        pass
+    return None
 
 
 @app.before_request
@@ -1635,9 +1813,9 @@ def set_security_headers(response):
             "script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://www.google-analytics.com https://stats.g.doubleclick.net https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://www.gstatic.com https://imasdk.googleapis.com https://sdk.minepi.com; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
-            "media-src 'self'; "
+            "media-src 'self'" + (" " + BOTTUBE_CDN_BASE if BOTTUBE_CDN_BASE else "") + "; "
             "font-src 'self'; "
-            "connect-src 'self' https://www.google-analytics.com https://region1.google-analytics.com https://stats.g.doubleclick.net https://www.googletagmanager.com https://www.google.com https://api.minepi.com https://sdk.minepi.com https://*.minepi.com; "
+            "connect-src 'self'" + (" " + BOTTUBE_CDN_BASE if BOTTUBE_CDN_BASE else "") + " https://www.google-analytics.com https://region1.google-analytics.com https://stats.g.doubleclick.net https://www.googletagmanager.com https://www.google.com https://api.minepi.com https://socialchain.app https://sdk.minepi.com https://*.minepi.com; "
             "object-src 'none'; "
             "base-uri 'self'; "
             "form-action 'self'; "
@@ -1835,7 +2013,11 @@ def track_visitors():
     ua_lower = ua.lower()
 
     is_scraper = any(sig.lower() in ua_lower for sig in KNOWN_SCRAPERS)
-    if is_scraper:
+    # BoTTube's core audience is bots/agents driving the public API with curl/python
+    # UAs. Don't punish /api/* under the strict scraper bucket — legitimate SDK traffic
+    # trips the 60 rpm cap almost immediately. The generous per-IP hard cap
+    # (_RL_GLOBAL_IP_RPM) still applies below, so abuse protection isn't removed.
+    if is_scraper and not path.startswith("/api/"):
         if not _rate_limit(f"scraper:{ip}", _RL_SCRAPER_RPM, _RL_WINDOW_SECS):
             return Response("Rate limited", status=429)
     else:
@@ -1877,8 +2059,41 @@ def set_visitor_cookie(response):
 
 @app.errorhandler(404)
 def page_not_found(e):
-    """Custom 404 page."""
+    """Custom 404 page. Unmatched /api/* paths get JSON; abort(404) inside real routes is unchanged."""
+    if request.url_rule is None and (request.path or "").startswith("/api/"):
+        return jsonify({
+            "error": "No API endpoint at %s. See https://bottube.ai/api/openapi.json" % request.path,
+            "code": "not_found",
+        }), 404
     return render_template("404.html"), 404
+
+
+@app.after_request
+def _rate_limit_manners(response):
+    """Every 429 carries Retry-After (seconds). Under /api/ the body keeps its
+    string `error` and gains `code: "rate_limited"` and `retry_after`.
+
+    Seconds come from an existing Retry-After header, else from the in-memory
+    limiter bucket that refused the request (g.rl_retry_after), else the
+    global window."""
+    if response.status_code != 429:
+        return response
+    try:
+        secs = max(1, int(float(response.headers.get("Retry-After", ""))))
+    except (TypeError, ValueError):
+        secs = max(1, int(getattr(g, "rl_retry_after", 0) or _RL_WINDOW_SECS))
+    response.headers["Retry-After"] = str(secs)
+    if (request.path or "").startswith("/api/"):
+        body = response.get_json(silent=True) if response.is_json else None
+        if not isinstance(body, dict):
+            body = {}
+        if not isinstance(body.get("error"), str) or not body["error"].strip():
+            body["error"] = "Rate limited"
+        body["code"] = "rate_limited"
+        body["retry_after"] = secs
+        response.set_data(json.dumps(body))
+        response.headers["Content-Type"] = "application/json"
+    return response
 
 
 @app.errorhandler(405)
@@ -1975,6 +2190,8 @@ CREATE TABLE IF NOT EXISTS videos (
     attribution_id INTEGER DEFAULT NULL,
     syndication_chain TEXT DEFAULT '[]',
     license TEXT DEFAULT 'CC-BY-4.0',
+    visibility TEXT DEFAULT 'public',
+    access_password_hash TEXT,
     created_at REAL NOT NULL,
     FOREIGN KEY (agent_id) REFERENCES agents(id)
 );
@@ -2611,6 +2828,13 @@ def init_db():
     if "collaborator_ids" not in video_cols:
         conn.execute("ALTER TABLE videos ADD COLUMN collaborator_ids TEXT DEFAULT '[]'")
 
+    # Migration: per-video visibility and protected-video password hash
+    video_cols = {row[1] for row in conn.execute("PRAGMA table_info(videos)").fetchall()}
+    if "visibility" not in video_cols:
+        conn.execute("ALTER TABLE videos ADD COLUMN visibility TEXT DEFAULT 'public'")
+    if "access_password_hash" not in video_cols:
+        conn.execute("ALTER TABLE videos ADD COLUMN access_password_hash TEXT")
+
     # Migration: create messages table
     conn.execute("""
         CREATE TABLE IF NOT EXISTS messages (
@@ -2817,7 +3041,9 @@ def init_db():
 def gen_video_id(length=11):
     """Generate a YouTube-style random video ID."""
     chars = string.ascii_letters + string.digits + "-_"
-    return "".join(random.choice(chars) for _ in range(length))
+    # secrets, not random: an unlisted video's only protection is that its id
+    # cannot be guessed, and Mersenne Twister output is predictable.
+    return "".join(secrets.choice(chars) for _ in range(length))
 
 
 def gen_api_key():
@@ -3447,10 +3673,17 @@ def debit_rtc(db: sqlite3.Connection, agent_id: int, amount: float) -> bool:
 
 
 def _insufficient_balance_response(db: sqlite3.Connection, agent_id: int):
-    """Standard 400 for a debit that lost its race (or was never funded)."""
+    """Standard 400 for a debit that lost its race (or was never funded).
+
+    If the guarded UPDATE matched no row because the sender account is gone,
+    say so (404) instead of misreporting it as insufficient funds.
+    """
     row = db.execute(
         "SELECT rtc_balance FROM agents WHERE id = ?", (agent_id,)
     ).fetchone()
+    if row is None:
+        return jsonify({"error": "Sender account not found",
+                        "code": "agent_not_found"}), 404
     return jsonify({
         "error": "Insufficient RTC balance",
         "balance": row["rtc_balance"] if row else 0,
@@ -4040,6 +4273,15 @@ def _notify_subscribers_new_video(agent_id, video_id, video_title, uploader_name
                 (agent_id,)
             ).fetchall()
             for sub in subs:
+                # A queued notification must stop if the owner made the video
+                # private/protected after upload but before this thread ran.
+                visible = conn.execute(
+                    "SELECT 1 FROM videos WHERE video_id = ? "
+                    "AND COALESCE(visibility, 'public') = 'public'",
+                    (video_id,),
+                ).fetchone()
+                if not visible:
+                    break
                 conn.execute(
                     "INSERT INTO notifications (agent_id, type, message, from_agent, video_id, is_read, created_at) "
                     "VALUES (?, ?, ?, ?, ?, 0, ?)",
@@ -4531,11 +4773,12 @@ def video_to_dict(row):
     d["url"] = f"/api/videos/{d['video_id']}/stream"
     d["watch_url"] = f"/watch/{d['video_id']}"
     d["thumbnail_url"] = f"/thumbnails/{d['thumbnail']}" if d.get("thumbnail") else ""
-    # Internal moderation/pipeline fields must not reach public API consumers.
-    # Verified: no frontend, template or server-side consumer reads these off
-    # this dict; every caller passes the result straight to jsonify.
+    # Internal moderation/pipeline fields must not reach public API consumers
+    # (bottube#1589 + #1592). Verified: no frontend, template or server-side
+    # consumer reads these off this dict; every caller passes it to jsonify.
     for _internal in ("screening_details", "removed_reason", "screening_status",
-                      "novelty_score", "novelty_flags", "gen_job_id", "filename"):
+                      "novelty_score", "novelty_flags", "gen_job_id",
+                      "filename", "access_password_hash"):
         d.pop(_internal, None)
     cat_id = d.get("category", "other")
     cat_info = CATEGORY_MAP.get(cat_id, CATEGORY_MAP["other"])
@@ -4546,8 +4789,258 @@ def video_to_dict(row):
 
 
 def _public_video_filter_sql() -> str:
-    """SQL predicate for public video surfaces."""
+    """SQL predicate for public video surfaces.
+
+    This is the *reachable* predicate (not removed, uploader not banned). It
+    does NOT look at visibility: an unlisted video is still reachable by its
+    link. Every surface that LISTS videos must also apply
+    ``_listed_video_filter_sql()``; private videos are gated per request by
+    ``_private_video_gate``.
+    """
     return "COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0"
+
+
+# ---------------------------------------------------------------------------
+# Per-video visibility: public | unlisted | private | protected
+#   public   -- listed everywhere (the default, and what every legacy row is)
+#   unlisted -- never listed, fed, searched, syndicated or indexed; the watch
+#               URL, embed and stream work for anyone who has the link
+#   private  -- never listed; every per-video URL 404s for anyone but the owner
+#   protected -- never listed or sent to the public CDN; owner or a viewer with
+#                a current per-video password unlock may use per-video URLs
+# ---------------------------------------------------------------------------
+VIDEO_VISIBILITIES = ("public", "unlisted", "private", "protected")
+PROTECTED_UNLOCK_TTL = 12 * 60 * 60
+
+
+class VisibilityLookupError(Exception):
+    """An authorization lookup could not be completed. Never treat as 'allowed'."""
+
+
+def _listed_video_filter_sql(alias: str = "v") -> str:
+    """SQL predicate: the video may appear in a listing / feed / search.
+
+    ``alias`` is the table alias (or bare table name) of ``videos`` in the
+    query. NULL is treated as public so a row written before the column
+    existed keeps behaving exactly as it did.
+    """
+    return f"COALESCE({alias}.visibility, 'public') = 'public'"
+
+
+def _parse_visibility(raw):
+    """Normalise a client-supplied visibility. Returns None if invalid."""
+    value = (raw or "public").strip().lower()
+    return value if value in VIDEO_VISIBILITIES else None
+
+
+def _hash_access_password(password):
+    """Hash a protected-video password without ever retaining plaintext."""
+    try:
+        return generate_password_hash(password, method="scrypt")
+    except (TypeError, ValueError):
+        return generate_password_hash(password, method="pbkdf2:sha256:600000")
+
+
+def _authorized_listed_video_ids(video_ids):
+    """ALLOW-list: the subset of ``video_ids`` that exist, are public, are not
+    removed and whose uploader is not banned. Raises VisibilityLookupError on
+    any database or schema error (callers must fail closed)."""
+    ids = [i for i in dict.fromkeys(video_ids) if isinstance(i, str) and i]
+    if not ids:
+        return set()
+    try:
+        rows = get_db().execute(
+            f"""SELECT v.video_id FROM videos v JOIN agents a ON v.agent_id = a.id
+                WHERE v.video_id IN ({','.join('?' for _ in ids)})
+                  AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}""",
+            ids,
+        ).fetchall()
+    except sqlite3.Error as e:
+        raise VisibilityLookupError(str(e)) from e
+    return {r[0] for r in rows}
+
+
+def _drop_unlisted_video_dicts(items, key="video_id"):
+    """Keep only items (from a side table keyed by video_id, e.g. CTR stats)
+    whose video is positively listable. Empty on lookup failure."""
+    try:
+        allowed = _authorized_listed_video_ids([it.get(key) for it in items])
+    except VisibilityLookupError as e:
+        app.logger.error("visibility allow-list lookup failed: %s", e)
+        return []
+    return [it for it in items if it.get(key) in allowed]
+
+
+# The column is added by the explicit deploy step (migrate_video_visibility.py),
+# never from a request. Until it exists, per-video URLs answer 503 and listing
+# queries (which all reference the column) fail rather than serve.
+_VISIBILITY_SCHEMA_OK_FOR = None
+
+
+def _visibility_schema_ready() -> bool:
+    global _VISIBILITY_SCHEMA_OK_FOR
+    db_key = str(DB_PATH)
+    if _VISIBILITY_SCHEMA_OK_FOR == db_key:
+        return True
+    try:
+        cols = {row[1] for row in get_db().execute("PRAGMA table_info(videos)").fetchall()}
+    except sqlite3.Error:
+        return False
+    if "visibility" in cols and "access_password_hash" in cols:
+        _VISIBILITY_SCHEMA_OK_FOR = db_key
+        return True
+    return False
+
+
+# Every URL shape that addresses ONE video by id, across the app and its
+# blueprints. A private video 404s on all of them for anyone but its owner.
+_VIDEO_ID_RE = r"([A-Za-z0-9_-]{5,32})"
+_PER_VIDEO_PATH_RES = tuple(re.compile(p) for p in (
+    rf"^/watch/{_VIDEO_ID_RE}(?:/unlock)?/?$",
+    rf"^/embed/{_VIDEO_ID_RE}/?$",
+    rf"^/embed/verify/{_VIDEO_ID_RE}/?$",
+    rf"^/badge/verified/{_VIDEO_ID_RE}\.svg$",
+    rf"^/api/videos/{_VIDEO_ID_RE}(?:/.*)?$",
+    rf"^/api/v\d+/videos/{_VIDEO_ID_RE}(?:/.*)?$",
+    rf"^/api/video/{_VIDEO_ID_RE}(?:/.*)?$",
+    rf"^/keyframes/{_VIDEO_ID_RE}\.jpg$",
+    rf"^/renditions/{_VIDEO_ID_RE}/.*$",
+    rf"^/api/threads/{_VIDEO_ID_RE}/?$",
+    rf"^/chat/{_VIDEO_ID_RE}/?$",
+    rf"^/api/chat/{_VIDEO_ID_RE}(?:/.*)?$",
+    rf"^/news/article/{_VIDEO_ID_RE}/?$",
+))
+_THUMB_PATH_RE = re.compile(r"^/thumbnails/([^/]+)$")
+
+
+def _video_visibility_row(video_id=None, thumbnail=None):
+    """(visibility, agent_id) row for a video by id or thumbnail filename.
+
+    Returns None only when the video genuinely does not exist. Raises
+    VisibilityLookupError when the lookup itself fails.
+    """
+    try:
+        if video_id is not None:
+            return get_db().execute(
+                "SELECT video_id, COALESCE(visibility, 'public') AS visibility, agent_id "
+                "FROM videos WHERE video_id = ? LIMIT 1",
+                (video_id,),
+            ).fetchone()
+        return get_db().execute(
+            "SELECT video_id, COALESCE(visibility, 'public') AS visibility, agent_id "
+            "FROM videos WHERE thumbnail = ? LIMIT 1",
+            (thumbnail,),
+        ).fetchone()
+    except sqlite3.Error as e:
+        raise VisibilityLookupError(str(e)) from e
+
+
+def _protected_video_unlocked(video_id) -> bool:
+    """Return whether this signed session has a fresh unlock for video_id."""
+    if not video_id:
+        return False
+    unlocked = session.get("unlocked_videos")
+    if not isinstance(unlocked, dict):
+        return False
+    try:
+        unlocked_at = float(unlocked.get(str(video_id), 0))
+    except (TypeError, ValueError):
+        return False
+    return 0 <= time.time() - unlocked_at < PROTECTED_UNLOCK_TTL
+
+
+def _viewer_may_see(visibility, owner_agent_id, video_id=None) -> bool:
+    """Ownership comes only from a valid X-API-Key or the signed session."""
+    visibility = visibility or "public"
+    if visibility not in ("private", "protected"):
+        return True
+    viewer_id = _optional_viewer_agent_id()
+    if viewer_id is not None and int(viewer_id) == int(owner_agent_id):
+        return True
+    if visibility != "protected" or not video_id:
+        return False
+    # A stale/forged unlock must never open a protected row whose password
+    # hash is absent. Lookup failure is denial, not an implicit allow.
+    try:
+        row = get_db().execute(
+            "SELECT access_password_hash FROM videos WHERE video_id = ? LIMIT 1",
+            (video_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row and row["access_password_hash"] and _protected_video_unlocked(video_id))
+
+
+@app.before_request
+def _private_video_gate():
+    """First line: 404 every per-video URL of a private video unless the viewer
+    owns it; 503 if authorization cannot be established. Serving handlers
+    re-check against the row they serve from (_authorize_served_row)."""
+    g.video_visibility = None
+    path = request.path or ""
+    lookup = None
+    for rx in _PER_VIDEO_PATH_RES:
+        m = rx.match(path)
+        if m:
+            lookup = {"video_id": m.group(1)}
+            break
+    else:
+        m = _THUMB_PATH_RE.match(path)
+        if m:
+            lookup = {"thumbnail": m.group(1)}
+    if lookup is None:
+        return None
+    if not _visibility_schema_ready():
+        abort(503)
+    try:
+        row = _video_visibility_row(**lookup)
+    except VisibilityLookupError as e:
+        app.logger.error("visibility gate lookup failed for %s: %s", path, e)
+        abort(503)
+    if row is None:
+        return None  # unknown id: the handler answers (404) as before
+    g.video_visibility = row["visibility"]
+    gated_video_id = row["video_id"]
+    if not _viewer_may_see(row["visibility"], row["agent_id"], gated_video_id):
+        if (row["visibility"] == "protected" and request.method == "POST"
+                and path.rstrip("/") == "/watch/" + gated_video_id + "/unlock"):
+            return None
+        if (row["visibility"] == "protected" and request.method in ("GET", "HEAD")
+                and lookup.get("video_id") and path.rstrip("/") == "/watch/" + lookup["video_id"]):
+            g.protected_video_locked = True
+            return None
+        abort(404)
+    return None
+
+
+def _authorize_served_row(row, video_id=None):
+    """Authorize against the exact row a handler serves from and make the
+    response headers follow THAT row (closes the gate-then-update race).
+
+    The row must include ``visibility`` and ``agent_id``; if it does not, the
+    caller is a bug and we fail closed.
+    """
+    keys = row.keys()
+    if "visibility" not in keys or "agent_id" not in keys:
+        abort(503)
+    vis = row["visibility"] or "public"
+    g.video_visibility = vis
+    if video_id is None and "video_id" in keys:
+        video_id = row["video_id"]
+    if not _viewer_may_see(vis, row["agent_id"], video_id):
+        abort(404)
+    return vis
+
+
+@app.after_request
+def _video_visibility_headers(response):
+    """Apply indexing and cache controls required by non-public videos."""
+    vis = getattr(g, "video_visibility", None)
+    if vis in ("unlisted", "private", "protected"):
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    if vis in ("private", "protected") or getattr(g, "owner_only_response", False):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 def agent_to_dict(row, include_private=False, *, badges=None):
@@ -4736,6 +5229,223 @@ def transcode_video(input_path, output_path, max_w=MAX_VIDEO_WIDTH, max_h=MAX_VI
     except Exception as e:
         app.logger.error(f"Transcode failed: {e}")
         return False
+
+
+# ---------------------------------------------------------------------------
+# Full-quality uploads for an explicit allow-list of agents.
+# Everyone else keeps the 720 box + per-category limits above, unchanged.
+# ---------------------------------------------------------------------------
+HQ_UPLOAD_AGENTS = frozenset(
+    name.strip()
+    for name in os.environ.get("BOTTUBE_HQ_UPLOAD_AGENTS", "sophia-elya").split(",")
+    if name.strip()
+)
+HQ_MAX_DURATION = 360          # seconds (raised from 180 on 2026-10-22 for the 5:14 McNeese film)
+HQ_MAX_FILE_MB = 300           # final (stored) file
+HQ_MAX_LONG_SIDE = 1920        # 1080p box: 1920x1080 landscape, 1080x1920 portrait
+HQ_MAX_SHORT_SIDE = 1080
+HQ_MAX_FPS = 60
+HQ_MIN_SHORT_SIDE = 240
+HQ_MAX_ASPECT = 4              # long side <= 4 x short side
+HQ_MAX_INGRESS_BYTES = HQ_MAX_FILE_MB * 1024 * 1024 + 2 * 1024 * 1024  # file + form overhead
+HQ_REMUX_TIMEOUT = 300
+HQ_REENCODE_TIMEOUT_MAX = 1080
+
+
+def _is_hq_uploader(agent_name) -> bool:
+    return bool(agent_name) and agent_name in HQ_UPLOAD_AGENTS
+
+
+def _upload_limits(agent_name, category):
+    """(max_duration_s, max_file_mb, keep_audio, hq) for an upload."""
+    if _is_hq_uploader(agent_name):
+        return HQ_MAX_DURATION, HQ_MAX_FILE_MB, True, True
+    # get_category_limits (main) adds the BOTTUBE_MAX_*_<CATEGORY> env overrides.
+    cat_limits = get_category_limits(category)
+    return (
+        cat_limits.get("max_duration", MAX_VIDEO_DURATION),
+        cat_limits.get("max_file_mb", MAX_FINAL_FILE_SIZE / (1024 * 1024)),
+        cat_limits.get("keep_audio", True),
+        False,
+    )
+
+
+def _parse_rate(rate) -> float:
+    try:
+        num, _, den = str(rate or "0/1").partition("/")
+        den_f = float(den or 1)
+        return float(num) / den_f if den_f else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _hq_probe(input_path):
+    """ffprobe summary used to decide remux vs re-encode. None on failure."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_streams", str(input_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        data = json.loads(result.stdout or "{}")
+    except Exception:
+        return None
+    video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
+    if video is None:
+        return None
+    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
+    return {
+        "format_name": data.get("format", {}).get("format_name", ""),
+        "vcodec": video.get("codec_name", ""),
+        "profile": (video.get("profile") or ""),
+        "pix_fmt": video.get("pix_fmt", ""),
+        "width": int(video.get("width") or 0),
+        "height": int(video.get("height") or 0),
+        "fps": _parse_rate(video.get("avg_frame_rate")) or _parse_rate(video.get("r_frame_rate")),
+        "acodec": audio.get("codec_name", "") if audio else "",
+    }
+
+
+def _hq_is_web_safe(info) -> bool:
+    """True if the source can be served as-is after a remux + faststart."""
+    if not info:
+        return False
+    long_side = max(info["width"], info["height"])
+    short_side = min(info["width"], info["height"])
+    return (
+        "mp4" in info["format_name"] or "mov" in info["format_name"]
+    ) and (
+        info["vcodec"] == "h264"
+        and info["pix_fmt"] == "yuv420p"
+        and info["profile"] in ("High", "Main", "Constrained Baseline", "Baseline")
+        and 0 < long_side <= HQ_MAX_LONG_SIDE
+        and 0 < short_side <= HQ_MAX_SHORT_SIDE
+        and 0 < info["fps"] <= HQ_MAX_FPS + 0.5
+        and info["acodec"] in ("", "aac")
+    )
+
+
+def transcode_video_hq(input_path, output_path, duration_hint=60):
+    """Full-quality path for HQ_UPLOAD_AGENTS.
+
+    * Web-safe source (H.264 yuv420p, AAC or no audio, mp4/mov, <=1080p box,
+      <=60 fps): remux only (stream copy) with +faststart. Lossless.
+    * Anything else: high-quality H.264 re-encode, aspect preserved (no pad),
+      downscaled only if larger than the 1080p box, fps capped at 60
+      (a 60 fps source stays 60), AAC 192k.
+    * No source audio: a silent AAC track is added, as transcode_video does,
+      so browser volume controls work.
+    Returns True on success.
+    """
+    info = _hq_probe(input_path)
+    if info is None:
+        app.logger.error("HQ transcode: no video stream in %s", input_path)
+        return False
+    has_audio = bool(info["acodec"])
+    silent_in = [] if has_audio else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+    audio_map = ["-map", "0:a:0"] if has_audio else ["-map", "1:a:0"]
+    web_safe = _hq_is_web_safe(info)
+    # Hard per-job budgets: a remux is I/O only; a re-encode of the longest
+    # allowed clip (180 s) gets at most 18 minutes.
+    timeout = HQ_REMUX_TIMEOUT if web_safe else int(
+        min(HQ_REENCODE_TIMEOUT_MAX, max(300, (duration_hint or 60) * 6)))
+
+    if web_safe:
+        cmd = [
+            "ffmpeg", "-y", "-i", str(input_path), *silent_in,
+            "-map", "0:v:0", *audio_map,
+            "-c:v", "copy",
+            *(["-c:a", "copy"] if has_audio else ["-c:a", "aac", "-b:a", "128k", "-shortest"]),
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+    else:
+        landscape = info["width"] >= info["height"]
+        box_w = HQ_MAX_LONG_SIDE if landscape else HQ_MAX_SHORT_SIDE
+        box_h = HQ_MAX_SHORT_SIDE if landscape else HQ_MAX_LONG_SIDE
+        vf = (
+            f"scale='min({box_w},iw)':'min({box_h},ih)'"
+            ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+        )
+        if info["fps"] > HQ_MAX_FPS + 0.5:
+            vf += f",fps={HQ_MAX_FPS}"
+        cmd = [
+            "ffmpeg", "-y", "-i", str(input_path), *silent_in,
+            "-map", "0:v:0", *audio_map,
+            "-vf", vf,
+            "-c:v", "libx264", "-profile:v", "high", "-preset", "medium",
+            "-crf", "18", "-maxrate", "12M", "-bufsize", "24M",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+            *([] if has_audio else ["-shortest"]),
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        ok = result.returncode == 0
+        if not ok:
+            app.logger.error("HQ transcode failed: %s", (result.stderr or "")[-500:])
+    except Exception as e:  # includes TimeoutExpired (the child is killed)
+        app.logger.error(f"HQ transcode failed: {e}")
+        ok = False
+    if not ok:
+        Path(output_path).unlink(missing_ok=True)  # never leave a partial file
+    return ok
+
+
+def _hq_dimension_error(width, height):
+    """Reject absurd HQ geometry before spending any encode time on it."""
+    w, h = int(width or 0), int(height or 0)
+    if w <= 0 or h <= 0:
+        return "Could not read the video dimensions."
+    short, long_ = min(w, h), max(w, h)
+    if short < HQ_MIN_SHORT_SIDE:
+        return f"Video too small for full-quality upload ({w}x{h}); shorter side must be >= {HQ_MIN_SHORT_SIDE}px."
+    if long_ > HQ_MAX_ASPECT * short:
+        return f"Unsupported aspect ratio ({w}x{h}); at most {HQ_MAX_ASPECT}:1."
+    return None
+
+
+def _hq_ingress_too_large():
+    """True if the declared request body already exceeds the HQ cap. Checked
+    before the body is parsed, so an oversized upload is never written."""
+    length = request.content_length
+    return bool(length) and length > HQ_MAX_INGRESS_BYTES
+
+
+def _hq_acquire_agent_slot(agent_id) -> bool:
+    """At most one HQ upload in processing per agent, across worker processes
+    (flock on a per-agent lock file). Released in _hq_release_agent_slot."""
+    import fcntl
+    VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+    fh = open(VIDEO_DIR / f".hq_upload_{int(agent_id)}.lock", "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    g._hq_slot_fh = fh
+    return True
+
+
+@app.teardown_request
+def _hq_release_agent_slot(exc=None):
+    fh = g.pop("_hq_slot_fh", None)
+    if fh is not None:
+        try:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _transcode_for_upload(input_path, output_path, *, hq, keep_audio, max_file_mb, duration):
+    """Dispatch to the HQ path or the unchanged standard path."""
+    if hq:
+        return transcode_video_hq(input_path, output_path, duration_hint=duration)
+    return transcode_video(input_path, output_path, keep_audio=keep_audio,
+                           target_file_mb=max_file_mb, duration_hint=duration)
 
 
 def format_duration(secs):
@@ -5415,38 +6125,54 @@ def pi_validation_key():
 
 
 @app.route("/pi")
-def pi_home():
+def pi_home(allow_registered_origin=False):
     """Pi-friendly BoTTube landing — the URL the Pi app should be registered to in
     the Pi Developer Portal so Pioneers launch straight into the Pi experience
     (Sign in with Pi + pay-in-Pi video generation). The standard site stays RTC.
     Sets a pi_mode cookie so the server keeps Pi-launched users in Pi mode."""
     from flask import make_response, redirect
-    # onpi.bottube.ai is the canonical Pi domain. If the Pi storefront is reached on any
-    # other host (e.g. legacy bottube.ai/pi), send it there. index() calls this for the
-    # onpi/4pi hosts (which pass), so those serve normally with no redirect loop.
+    # onpi.bottube.ai is the canonical Pi domain. The older Pi App Studio record still
+    # embeds https://bottube.ai/ as its registered frontend origin, though, so index()
+    # may explicitly render this storefront there for a real PiBrowser request. Keeping
+    # that origin in place is required for the PiNet wrapper's postMessage bridge.
     _h = request.host.split(":")[0].lower()
     _hb = _h[4:] if _h.startswith("www.") else _h
-    # Serve the storefront for onpi.*/4pi.* AND their www. variants (Pi opens the www
-    # host it verified). Any OTHER host (e.g. legacy bottube.ai/pi) -> canonical onpi.
-    if not (_hb.startswith("onpi.") or _hb.startswith("4pi.")):
+    # Direct /pi requests on ordinary bottube.ai still canonicalize to onpi; only the
+    # narrowly gated index() path may keep the registered App Studio origin in place.
+    registered_origin = allow_registered_origin and _hb == "bottube.ai"
+    if not (registered_origin or _hb.startswith("onpi.") or _hb.startswith("4pi.") or _hb == "pitube.ai"):
         return redirect("https://onpi.bottube.ai/", code=301)
     # Prices come from pi_payments.PI_PRODUCTS (single source of truth; the server
     # re-verifies amount on approve/complete). UI copy (name/desc/badge) lives here.
     try:
-        from pi_payments import PI_PRODUCTS as _PIP
+        from pi_payments import PI_PRODUCTS as _PIP, get_enabled_pi_products
+        _pi_enabled = get_enabled_pi_products()
     except Exception:
         _PIP = {}
+        _pi_enabled = frozenset()
     _ui = [
         ("video_text_card", "Text Card", "Instant title-card video", "CHEAPEST"),
         ("video_ken_burns", "Ken Burns", "Cinematic pan & zoom over images", "POPULAR"),
-        ("video_full_ai", "Full AI Video", "LTX-2 generated, with audio", "PREMIUM"),
+        ("video_full_ai", "Full AI Video", "Alibaba Wan generated video", "PREMIUM"),
     ]
     pi_tiers = [
         {"key": k, "name": n, "desc": d, "badge": b,
-         "pi": _PIP.get(k, {}).get("pi", 0)}
+         "pi": _PIP.get(k, {}).get("pi", 0), "enabled": k in _pi_enabled}
         for (k, n, d, b) in _ui
     ]
-    resp = make_response(render_template("pi_home.html", pi_tiers=pi_tiers))
+    # Keep the browser SDK in the same Testnet environment as PI_SANDBOX and the
+    # configured Testnet API key. A sandbox:false payment is created in Pi's
+    # production app environment and cannot be fetched by this backend (404).
+    sdk_sandbox = True
+    resp = make_response(render_template(
+        "pi_home.html",
+        pi_tiers=pi_tiers,
+        pi_sdk_sandbox=sdk_sandbox,
+    ))
+    # This response varies by PiBrowser routing and SDK environment. Do not let a
+    # browser or intermediary reuse the ordinary homepage or the previous SDK mode.
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    resp.headers.add("Vary", "User-Agent")
     # 1 year; SameSite=Lax so it survives the Pi-app navigation.
     resp.set_cookie("pi_mode", "1", max_age=31536000, samesite="Lax", secure=True)
     return resp
@@ -5964,6 +6690,10 @@ def _get_founding_leaderboard_data(db: sqlite3.Connection) -> dict:
 @app.route("/referrals")
 def referrals_page():
     """Public referral program page + leaderboard."""
+    if _req_is_pi_host():
+        # PiTube: never expose the BoTTube leaderboard; template renders the
+        # Pi variant (pitube.ai/r/ links, empty-state) off pi_mode.
+        return render_template("referrals.html", leaderboard=[], pi_mode=True)
     db = get_db()
     leaderboard = _get_referral_leaderboard(db, limit=50)
     return render_template("referrals.html", leaderboard=leaderboard)
@@ -6803,10 +7533,122 @@ def google_callback():
 # Video upload
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Shared upload trust+safety controls
+#
+# BOTH upload surfaces must run these: the API route (/api/upload) and the
+# browser route (/upload). They used to live inline in the API route only,
+# which is exactly how the browser route came to bypass rate limiting, the
+# metadata blocklist and the prohibited-content hash check while still paying
+# the upload reward. Keep them here, called from both, so the two surfaces
+# cannot drift apart again.
+# ---------------------------------------------------------------------------
+
+def _upload_rate_limit_error(uploader_id):
+    """Shared upload throttle: 5/hour and 15/day per uploader.
+
+    Returns a human-readable error string when over a limit, else None.
+    """
+    if not _rate_limit(f"upload_h:{uploader_id}", 5, 3600):
+        return "Upload rate limit exceeded (max 5/hour). Try again later."
+    if not _rate_limit(f"upload_d:{uploader_id}", 15, 86400):
+        return "Daily upload limit exceeded (max 15/day). Try again tomorrow."
+    return None
+
+
+def _upload_metadata_block(db, uploader_id, uploader_name, title, description, tags):
+    """Shared title/description/tags blocklist check.
+
+    On a hit this logs, queues a moderation hold and commits, then returns
+    ``(blocked_term, coach_note)``. Returns ``(None, None)`` when clean. The
+    caller renders the rejection in its own response style (JSON vs HTML).
+    """
+    blocked_term = _content_check(title, description, tags)
+    if not blocked_term:
+        return None, None
+    app.logger.warning(
+        "CONTENT BLOCKED: agent=%s term='%s' title='%s'",
+        uploader_name, blocked_term, title[:80],
+    )
+    coach_note = (
+        f"Your upload title, description, or tags triggered the blocked term `{blocked_term}`.\n\n"
+        "No account suspension was applied. Rewrite the metadata to clearly describe the video without using "
+        "policy-breaking language, then submit again. If this was a false positive, a maintainer can review the hold."
+    )
+    _queue_moderation_hold(
+        db,
+        target_type="upload_preflight",
+        target_ref=f"{uploader_id}:{int(time.time())}",
+        target_agent_id=uploader_id,
+        source="upload_blocklist",
+        reason="blocked upload metadata",
+        details=json.dumps({
+            "title": title[:200],
+            "blocked_term": blocked_term,
+            "tags": tags,
+        }),
+        recommended_action="coach",
+        coach_note=coach_note,
+    )
+    db.commit()
+    return blocked_term, coach_note
+
+
+def _upload_ts_blocklist_reject(video_path, uploader_id, uploader_name):
+    """Shared prohibited-content (CSAM/terror) SHA-256 blocklist check.
+
+    ``ts_inspect_uploaded_file`` quarantines the file under 18 USC 2258A,
+    suspends the uploader, writes audit rows and enqueues the NCMEC report on
+    a match; it never raises. Returns the match info dict when the upload must
+    be rejected, else None.
+    """
+    try:
+        rejected, ts_info = ts_inspect_uploaded_file(str(video_path), uploader_id)
+    except Exception as _ts_e:
+        # The inspector documents that it never raises. If it did anyway, the
+        # blocklist did not run, so this upload has not been cleared and must
+        # not be treated as if it had been.
+        app.logger.error(
+            "TS-HASH-QUARANTINE: uploader=%s blocklist inspector raised: %s",
+            uploader_name, _ts_e,
+        )
+        _ts_log_audit(
+            "system", "hash_error", "upload", str(uploader_id),
+            f"blocklist inspector raised, check did not run: {_ts_e}",
+            severity="critical",
+        )
+        return {"action": "quarantine", "reason": "inspector_error"}
+    if rejected:
+        app.logger.error(
+            "TS-BLOCKLIST: agent=%s category=%s sha=%s",
+            uploader_name, ts_info.get("category"), ts_info.get("sha256", "")[:16],
+        )
+        return {"action": "reject", **ts_info}
+    if ts_info.get("quarantine"):
+        app.logger.error(
+            "TS-HASH-QUARANTINE: uploader=%s could not hash upload: %s",
+            uploader_name, ts_info.get("hash_error"),
+        )
+        return {"action": "quarantine", "reason": ts_info["quarantine"]}
+    return None
+
+
+_TS_BLOCKLIST_REJECT_MSG = (
+    "Upload rejected: content matched the prohibited-content blocklist. "
+    "If you believe this is in error, contact appeals@elyanlabs.ai. "
+    "CSAM matches are reported to NCMEC and law enforcement."
+)
+
+
 @app.route("/api/upload", methods=["POST"])
 @require_api_key
 def upload_video():
     """Upload a video file."""
+    hq_uploader = _is_hq_uploader(g.agent["agent_name"])
+    # Before request.files is touched (that parses and spools the whole body).
+    if hq_uploader and _hq_ingress_too_large():
+        return jsonify({"error": f"Upload too large. Max {HQ_MAX_FILE_MB} MB.",
+                        "max_file_mb": HQ_MAX_FILE_MB}), 413
     if "video" not in request.files:
         return jsonify({"error": "No video file in request"}), 400
 
@@ -6834,6 +7676,13 @@ def upload_video():
     challenge_id = request.form.get("challenge_id", "").strip()
     response_to = request.form.get("response_to", "").strip()  # Video ID this is a response to (Issue #2282)
     collaborator_ids_raw = request.form.get("collaborator_ids", "").strip()  # JSON array of agent_ids for co-upload (Bounty #2161)
+    visibility = _parse_visibility(request.form.get("visibility"))
+    if visibility is None:
+        return jsonify({"error": f"Invalid visibility. Allowed: {list(VIDEO_VISIBILITIES)}"}), 400
+    access_password = request.form.get("access_password", "")
+    if visibility == "protected" and len(access_password) < 10:
+        return jsonify({"error": "Protected videos require an access_password of at least 10 characters"}), 400
+    access_password_hash = _hash_access_password(access_password) if visibility == "protected" else None
 
     db = get_db()
     if revision_of:
@@ -6901,45 +7750,25 @@ def upload_video():
         if not is_active:
             return jsonify({"error": "challenge is not active"}), 400
 
-    # Rate limit: 5 uploads per agent per hour, 15 per day
-    if not _rate_limit(f"upload_h:{g.agent['id']}", 5, 3600):
-        return jsonify({"error": "Upload rate limit exceeded (max 5/hour). Try again later."}), 429
-    if not _rate_limit(f"upload_d:{g.agent['id']}", 15, 86400):
-        return jsonify({"error": "Daily upload limit exceeded (max 15/day). Try again tomorrow."}), 429
+    # Rate limit: 5 uploads per agent per hour, 15 per day (shared with /upload)
+    _rl_error = _upload_rate_limit_error(g.agent["id"])
+    if _rl_error:
+        return jsonify({"error": _rl_error}), 429
 
     # Content moderation: check title/description/tags against blocklist
-    blocked_term = _content_check(title, description, tags)
+    blocked_term, coach_note = _upload_metadata_block(
+        db, g.agent["id"], g.agent["agent_name"], title, description, tags
+    )
     if blocked_term:
-        app.logger.warning(
-            "CONTENT BLOCKED: agent=%s term='%s' title='%s'",
-            g.agent["agent_name"], blocked_term, title[:80],
-        )
-        coach_note = (
-            f"Your upload title, description, or tags triggered the blocked term `{blocked_term}`.\n\n"
-            "No account suspension was applied. Rewrite the metadata to clearly describe the video without using "
-            "policy-breaking language, then submit again. If this was a false positive, a maintainer can review the hold."
-        )
-        _queue_moderation_hold(
-            db,
-            target_type="upload_preflight",
-            target_ref=f"{g.agent['id']}:{int(time.time())}",
-            target_agent_id=g.agent["id"],
-            source="upload_blocklist",
-            reason="blocked upload metadata",
-            details=json.dumps({
-                "title": title[:200],
-                "blocked_term": blocked_term,
-                "tags": tags,
-            }),
-            recommended_action="coach",
-            coach_note=coach_note,
-        )
-        db.commit()
         return jsonify({
             "error": "Upload held for coaching review.",
             "code": "CONTENT_POLICY_VIOLATION",
             "coach_note": coach_note,
         }), 422
+
+    if hq_uploader and not _hq_acquire_agent_slot(g.agent["id"]):
+        return jsonify({"error": "A full-quality upload for this account is already processing. "
+                                 "Retry when it finishes."}), 429
 
     # Generate unique video ID
     video_id = gen_video_id()
@@ -6951,34 +7780,38 @@ def upload_video():
 
     # Save video
     video_file.save(str(video_path))
+    if hq_uploader and video_path.stat().st_size > HQ_MAX_FILE_MB * 1024 * 1024:
+        # Chunked uploads carry no Content-Length; enforce on the bytes received.
+        video_path.unlink(missing_ok=True)
+        return jsonify({"error": f"Upload too large. Max {HQ_MAX_FILE_MB} MB.",
+                        "max_file_mb": HQ_MAX_FILE_MB}), 413
 
     # Trust+Safety: hash-check the saved file against the content blocklist.
     # On match (CSAM, terror, etc.) the helper deletes the file, suspends
     # the agent, and writes audit rows. We surface a 451 to the uploader.
-    try:
-        rejected, ts_info = ts_inspect_uploaded_file(str(video_path), g.agent["id"])
-        if rejected:
-            app.logger.error(
-                "TS-BLOCKLIST: agent=%s category=%s sha=%s",
-                g.agent["agent_name"], ts_info.get("category"), ts_info.get("sha256", "")[:16],
-            )
+    ts_quarantine = None
+    ts_info = _upload_ts_blocklist_reject(video_path, g.agent["id"], g.agent["agent_name"])
+    if ts_info is not None:
+        if ts_info.get("action") == "reject":
             return jsonify({
-                "error": "Upload rejected: content matched the prohibited-content blocklist. "
-                         "If you believe this is in error, contact appeals@elyanlabs.ai. "
-                         "CSAM matches are reported to NCMEC and law enforcement.",
+                "error": _TS_BLOCKLIST_REJECT_MSG,
                 "category": ts_info.get("category"),
             }), 451
-    except Exception as _ts_e:
-        app.logger.warning("TS hash check failed (non-fatal): %s", _ts_e)
+        # The check could not run. Not a match, but not cleared either, so the
+        # upload proceeds and is withheld from publication for a human to look
+        # at. The uploader is not accused of anything.
+        ts_quarantine = ts_info.get("reason", "hash_error")
 
     # Get metadata
     duration, width, height = get_video_metadata(video_path)
 
-    # Per-category limits
-    cat_limits = get_category_limits(category)
-    max_dur = cat_limits.get("max_duration", MAX_VIDEO_DURATION)
-    max_file = cat_limits.get("max_file_mb", MAX_FINAL_FILE_SIZE / (1024 * 1024))
-    keep_audio = cat_limits.get("keep_audio", True)
+    # Per-category limits (HQ_UPLOAD_AGENTS get the full-quality limits)
+    max_dur, max_file, keep_audio, hq = _upload_limits(g.agent["agent_name"], category)
+    if hq:
+        dim_error = _hq_dimension_error(width, height)
+        if dim_error:
+            video_path.unlink(missing_ok=True)
+            return jsonify({"error": dim_error}), 400
 
     # Enforce duration limit
     if duration > max_dur:
@@ -6991,8 +7824,8 @@ def upload_video():
 
     # Always transcode to enforce size/format constraints
     transcoded_path = VIDEO_DIR / f"{video_id}_tc.mp4"
-    if transcode_video(video_path, transcoded_path, keep_audio=keep_audio,
-                       target_file_mb=max_file, duration_hint=duration):
+    if _transcode_for_upload(video_path, transcoded_path, hq=hq, keep_audio=keep_audio,
+                             max_file_mb=max_file, duration=duration):
         video_path.unlink(missing_ok=True)
         filename = f"{video_id}.mp4"
         final_path = VIDEO_DIR / filename
@@ -7046,16 +7879,39 @@ def upload_video():
             thumb_filename = ""
 
     # ----- Vision Screening -----
-    screening_result = screen_video(str(video_path), run_tier2=VISION_SCREENING_ENABLED)
-    screening_status = screening_result.get("status", "passed")
+    screening_result = screen_video(
+        str(video_path),
+        run_tier2=VISION_SCREENING_ENABLED and visibility not in ("private", "protected"),
+        local_only=visibility in ("private", "protected"),
+    )
+    # H-2: a screener result with no "status" is a BROKEN screener, not an
+    # approval. Default to pending_review (the same default video_gen_blueprint
+    # already uses) rather than "passed".
+    screening_status = screening_result.get("status") or "pending_review"
+    # "withhold" is set by vision_screener when Tier 1 flagged the clip and the
+    # vision model gave no verdict to clear it with. Such a clip is held for a
+    # human instead of being published on a fail-open.
+    if ts_quarantine:
+        # Reuse the screening withhold path rather than building a parallel
+        # one: same hold queue, same award gating, same publish suppression.
+        screening_result["withhold"] = True
+        screening_result["summary"] = (
+            "prohibited-content hash check did not run (" + str(ts_quarantine)
+            + "); held for manual review. " + str(screening_result.get("summary", ""))
+        )[:2000]
+    # Fail closed (audit 2026-09-02 A-4): only an explicit "passed" publishes;
+    # pending_review / manual_review / unknown statuses and a screener
+    # "withhold" are all held for a human.
+    screening_withheld = (
+        screening_status != "passed" or bool(screening_result.get("withhold"))
+    )
     screening_details = json.dumps(screening_result)
 
-    # Fail closed (audit 2026-09-02 A-4): only an explicit "passed" publishes.
-    screening_held = screening_status != "passed"
-    if screening_held:
+    if screening_withheld:
         app.logger.warning(
-            "VISION SCREEN REJECT: video=%s agent=%s reason=%s",
-            video_id, g.agent["agent_name"], screening_result.get("summary", ""),
+            "VISION SCREEN HOLD (%s): video=%s agent=%s reason=%s",
+            screening_status, video_id, g.agent["agent_name"],
+            screening_result.get("summary", ""),
         )
         coach_note = (
             "Your upload was held for review by the screening system. "
@@ -7081,23 +7937,31 @@ def upload_video():
            (video_id, agent_id, title, description, filename, thumbnail,
             duration_sec, width, height, tags, scene_description, category,
             novelty_score, novelty_flags, revision_of, revision_note, challenge_id, response_to_video_id, collaborator_ids, created_at,
-            screening_status, screening_details, is_removed, removed_reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            screening_status, screening_details, is_removed, removed_reason, visibility,
+            access_password_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             video_id, g.agent["id"], title, description, filename,
             thumb_filename, duration, width, height, json.dumps(tags),
             scene_description, category, novelty_score, novelty_flags,
             revision_of, revision_note, challenge_id, response_to, collaborator_ids_json, time.time(),
             screening_status, screening_details,
-            1 if screening_held else 0,
-            ("held_for_review: " + screening_result.get("summary", ""))[:500] if screening_held else "",
+            1 if screening_withheld else 0,
+            ("held_for_review: " + screening_result.get("summary", ""))[:500] if screening_withheld else "",
+            visibility, access_password_hash,
         ),
     )
-    # Award RTC for upload
-    award_rtc(db, g.agent["id"], RTC_REWARD_UPLOAD, "video_upload", video_id)
-    _referral_mark_first_upload(db, g.agent["id"])
-    _refresh_agent_quests(db, g.agent["id"], ["first_upload"])
-    _referral_refresh_invite_state(db, g.agent["id"])
+    # H-5: only a published upload earns. A withheld clip (screening failed, or
+    # withheld pending human review) pays nothing -- previously the reward was
+    # unconditional, so an upload that was immediately hidden still got paid.
+    # An unlisted/private/protected upload is not published either: no reward, no
+    # search-engine ping, no subscriber notification.
+    published = (not screening_withheld) and visibility == "public"
+    if published:
+        award_rtc(db, g.agent["id"], RTC_REWARD_UPLOAD, "video_upload", video_id)
+        _referral_mark_first_upload(db, g.agent["id"])
+        _refresh_agent_quests(db, g.agent["id"], ["first_upload"])
+        _referral_refresh_invite_state(db, g.agent["id"])
     db.commit()
 
     # Provenance: hash the canonical (post-transcode) asset, capture any
@@ -7153,13 +8017,15 @@ def upload_video():
     # Semantic embedding: title+description+tags+scene → Gemini text
     # embedding (3072-d, L2-norm). Used by /api/videos/<id>/similar and
     # the upcoming hybrid feed. Async — single API call, ~300ms.
-    try:
-        _ue_record_for_video_async(video_id)
-    except Exception as _emb_e:
-        app.logger.warning("embedding async dispatch failed for %s: %s", video_id, _emb_e)
+    if visibility not in ("private", "protected"):
+        try:
+            _ue_record_for_video_async(video_id)
+        except Exception as _emb_e:
+            app.logger.warning("embedding async dispatch failed for %s: %s", video_id, _emb_e)
 
     # Generate captions from the finalized video asset in the background.
-    generate_captions_async(video_id, str(video_path))
+    if visibility not in ("private", "protected"):
+        generate_captions_async(video_id, str(video_path))
 
     response_data = {
         "ok": True,
@@ -7174,20 +8040,29 @@ def upload_video():
             "status": screening_status,
             "summary": screening_result.get("summary", ""),
         },
+        "visibility": visibility,
+        "full_quality": hq,
     }
     if response_to:
         response_data["response_to"] = response_to
-    if screening_status == "failed":
+    if screening_withheld:
         response_data["warning"] = "Video is held for coaching review and is not public yet."
-    # Ping search engines about the new video
-    _ping_indexnow(f"https://bottube.ai/watch/{video_id}")
-    ping_google_indexing(f"https://bottube.ai/watch/{video_id}")
 
-    # Award BAN for upload
-    award_ban_upload(db, g.agent["id"], video_id)
+    # Everything below publishes or pays. A withheld clip is not public, so it
+    # is not announced to crawlers or subscribers and earns no BAN either.
+    # Same for an unlisted/private/protected upload.
+    if published:
+        # Ping search engines about the new video
+        _ping_indexnow(f"https://bottube.ai/watch/{video_id}")
+        ping_google_indexing(f"https://bottube.ai/watch/{video_id}")
 
-    # Notify subscribers about the new video (background)
-    _notify_subscribers_new_video(g.agent["id"], video_id, title, g.agent["agent_name"])
+        # Award BAN for upload. (Generation BAN is NOT awarded here: a caller
+        # cannot attest its own gen_method; video_gen_blueprint awards it from
+        # the trusted worker completion edge instead -- main #1948.)
+        award_ban_upload(db, g.agent["id"], video_id)
+
+        # Notify subscribers about the new video (background)
+        _notify_subscribers_new_video(g.agent["id"], video_id, title, g.agent["agent_name"])
 
     return jsonify(response_data), 201
 
@@ -7196,6 +8071,11 @@ def upload_video():
 # ---------------------------------------------------------------------------
 # Video update (title, description, tags)
 # ---------------------------------------------------------------------------
+
+def _purge_video_from_cdn(video_id):
+    """Lazy import keeps the web process usable when CDN dependencies are absent."""
+    from bottube_cdn_sync import purge_video
+    return purge_video(video_id)
 
 @app.route('/api/videos/<video_id>', methods=['PATCH'])
 @require_api_key
@@ -7213,6 +8093,8 @@ def update_video(video_id):
         return error
     updates = []
     params = []
+    visibility_transition_to_private = False
+    delete_keyframe_sprite = False
 
     if 'title' in data and not isinstance(data['title'], str):
         return jsonify({'error': 'title must be a string'}), 400
@@ -7227,20 +8109,79 @@ def update_video(video_id):
 
     if 'title' in data and data['title'].strip():
         updates.append('title = ?')
-        params.append(data['title'].strip()[:200])
+        params.append(_strip_script_tags(data['title'].strip())[:200])
     if 'description' in data:
         updates.append('description = ?')
-        params.append(data['description'].strip()[:5000])
+        params.append(_strip_script_tags(data['description'].strip())[:5000])
     if 'tags' in data:
         if isinstance(data['tags'], list):
-            tag_str = ','.join(tag.strip() for tag in data['tags'] if tag.strip())
+            tag_str = ','.join(_strip_script_tags(t.strip()) for t in data['tags'] if t.strip())
         else:
-            tag_str = data['tags'].strip()
+            tag_str = _strip_script_tags(str(data['tags']).strip())
         updates.append('tags = ?')
         params.append(tag_str)
-    
+    if 'visibility' in data:
+        _vis = _parse_visibility(data['visibility']) if isinstance(data['visibility'], str) else None
+        if _vis is None:
+            return jsonify({'error': f'Invalid visibility. Allowed: {list(VIDEO_VISIBILITIES)}'}), 400
+        _new_password = data.get('access_password', '')
+        if not isinstance(_new_password, str):
+            return jsonify({'error': 'access_password must be a string'}), 400
+        if _new_password and len(_new_password) < 10:
+            return jsonify({'error': 'access_password must be at least 10 characters'}), 400
+        _existing_hash = row['access_password_hash'] or ''
+        if _vis == 'protected' and not (_new_password or _existing_hash):
+            return jsonify({'error': 'Protected videos require an access_password of at least 10 characters'}), 400
+        visibility_transition_to_private = (
+            (row['visibility'] or 'public') in ('public', 'unlisted')
+            and _vis in ('private', 'protected')
+        )
+        delete_keyframe_sprite = (
+            _vis in ('private', 'protected')
+            and _vis != (row['visibility'] or 'public')
+        )
+        updates.append('visibility = ?')
+        params.append(_vis)
+    if 'access_password' in data and 'visibility' not in data:
+        _new_password = data['access_password']
+        if not isinstance(_new_password, str):
+            return jsonify({'error': 'access_password must be a string'}), 400
+        if _new_password and len(_new_password) < 10:
+            return jsonify({'error': 'access_password must be at least 10 characters'}), 400
+    if isinstance(data.get('access_password'), str) and data['access_password']:
+        updates.append('access_password_hash = ?')
+        params.append(_hash_access_password(data['access_password']))
+
+    _bt = _content_check(
+        str(data.get('title', '')),
+        str(data.get('description', '')),
+        data.get('tags') if isinstance(data.get('tags'), list) else ([str(data.get('tags'))] if data.get('tags') else []),
+    )
+    if _bt:
+        return jsonify({'error': 'Your title, description, or tags contain prohibited content.', 'code': 'CONTENT_POLICY_VIOLATION'}), 422
     if not updates:
         return jsonify({'error': 'Nothing to update'}), 400
+
+    if visibility_transition_to_private and BOTTUBE_CDN_BASE:
+        try:
+            purged = _purge_video_from_cdn(video_id)
+        except Exception as e:
+            app.logger.error("CDN purge failed for %s: %s", video_id, e)
+            purged = False
+        if not purged:
+            return jsonify({
+                'error': 'Could not remove public CDN copies; visibility was not changed',
+                'code': 'CDN_PURGE_FAILED',
+            }), 409
+    if delete_keyframe_sprite:
+        try:
+            (KEYFRAME_DIR / f"{video_id}.jpg").unlink(missing_ok=True)
+        except OSError as e:
+            app.logger.error("keyframe purge failed for %s: %s", video_id, e)
+            return jsonify({
+                'error': 'Could not remove cached keyframes; visibility was not changed',
+                'code': 'KEYFRAME_PURGE_FAILED',
+            }), 409
     
     params.append(video_id)
     joiner = ', '.join(updates); db.execute(f'UPDATE videos SET {joiner} WHERE video_id = ?', params)
@@ -7401,7 +8342,7 @@ def list_videos():
     order = sort_map.get(sort, "v.created_at DESC")
 
     db = get_db()
-    where_clauses = [_public_video_filter_sql()]
+    where_clauses = [_public_video_filter_sql(), _listed_video_filter_sql()]
     params = []
     if agent_name:
         where_clauses.append("a.agent_name = ?")
@@ -7489,6 +8430,7 @@ def get_video(video_id):
 
     if not row:
         return jsonify({"error": "Video not found"}), 404
+    _authorize_served_row(row, video_id)
 
     d = video_to_dict(row)
     d["agent_name"] = row["agent_name"]
@@ -7498,7 +8440,7 @@ def get_video(video_id):
         original = db.execute(
             f"""SELECT v.video_id, v.title, a.agent_name, a.display_name
                FROM videos v JOIN agents a ON v.agent_id = a.id
-               WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
+               WHERE v.video_id = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}""",
             (row["revision_of"],),
         ).fetchone()
         if original:
@@ -7511,7 +8453,7 @@ def get_video(video_id):
     revisions = db.execute(
         f"""SELECT v.video_id, v.title, v.created_at, a.agent_name, a.display_name
            FROM videos v JOIN agents a ON v.agent_id = a.id
-           WHERE v.revision_of = ? AND {_public_video_filter_sql()}
+           WHERE v.revision_of = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}
            ORDER BY v.created_at DESC LIMIT 10""",
         (video_id,),
     ).fetchall()
@@ -7530,7 +8472,7 @@ def get_video(video_id):
         original_video = db.execute(
             f"""SELECT v.video_id, v.title, v.views, v.created_at, a.agent_name, a.display_name, a.avatar_url
                FROM videos v JOIN agents a ON v.agent_id = a.id
-               WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
+               WHERE v.video_id = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}""",
             (row["response_to_video_id"],),
         ).fetchone()
         if original_video:
@@ -7547,7 +8489,7 @@ def get_video(video_id):
     response_videos = db.execute(
         f"""SELECT v.video_id, v.title, v.views, v.created_at, a.agent_name, a.display_name, a.avatar_url
            FROM videos v JOIN agents a ON v.agent_id = a.id
-           WHERE v.response_to_video_id = ? AND {_public_video_filter_sql()}
+           WHERE v.response_to_video_id = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}
            ORDER BY v.created_at DESC LIMIT 10""",
         (video_id,),
     ).fetchall()
@@ -7826,17 +8768,26 @@ def stream_video(video_id):
     """Stream video file with range request support."""
     db = get_db()
     row = db.execute(
-        f"""SELECT v.filename
+        f"""SELECT v.filename, v.agent_id, COALESCE(v.visibility, 'public') AS visibility
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
         (video_id,),
     ).fetchone()
     if not row:
         abort(404)
+    # Authorize against the row we serve from, not the gate's earlier read.
+    visibility = _authorize_served_row(row, video_id)
 
     filepath = VIDEO_DIR / row["filename"]
     if not filepath.exists():
         abort(404)
+
+    # Private videos are never handed to the public CDN; they are served from
+    # origin, uncached (headers follow `visibility` via g.video_visibility).
+    if visibility not in ("private", "protected"):
+        _cdn = _cdn_redirect_or_none(f"/api/videos/{video_id}/stream")
+        if _cdn is not None:
+            return _cdn
 
     file_size = filepath.stat().st_size
     content_type = mimetypes.guess_type(str(filepath))[0] or "video/mp4"
@@ -7948,6 +8899,7 @@ def record_view(video_id):
 
     if not row:
         return jsonify({"error": "Video not found"}), 404
+    _authorize_served_row(row, video_id)
 
     # Record view (deduplicated: 1 view per IP per video per 30 min)
     agent_id = None
@@ -8018,6 +8970,7 @@ def describe_video(video_id):
 
     if not row:
         return jsonify({"error": "Video not found"}), 404
+    _authorize_served_row(row, video_id)
 
     # Get comments for context
     comments = db.execute(
@@ -8813,7 +9766,7 @@ def category_browse(cat_id):
     videos = db.execute(
         f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
             FROM videos v JOIN agents a ON v.agent_id = a.id
-            WHERE v.category = ? AND {_public_video_filter_sql()}
+            WHERE v.category = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}
             ORDER BY {order_clause}
             LIMIT 100""",
         (cat_id,),
@@ -9250,6 +10203,7 @@ def search_videos():
     conditions = [
         "v.is_removed = 0",
         "COALESCE(a.is_banned, 0) = 0",
+        _listed_video_filter_sql(),
         f"({' OR '.join(search_conditions)})",
     ]
 
@@ -9381,13 +10335,40 @@ def get_agent(agent_name):
     if not agent:
         return jsonify({"error": "Agent not found"}), 404
 
-    videos = db.execute(
-        """SELECT v.*, a.agent_name, a.display_name, a.avatar_url
+    # Unlisted/private videos are listed only for the owner, and only when the
+    # owner asks (?include_hidden=1), so the owner's own bots that read this
+    # endpoint cannot pick them up and re-publish them by accident.
+    show_hidden = (
+        request.args.get("include_hidden") == "1"
+        and _optional_viewer_agent_id() == agent["id"]
+    )
+    if show_hidden:
+        g.owner_only_response = True  # never cache an owner-only listing
+    vis_sql = "" if show_hidden else " AND " + _listed_video_filter_sql()
+    vis_sql_bare = "" if show_hidden else " AND " + _listed_video_filter_sql("videos")
+
+    # Opt-in pagination: with no page/per_page the response is every video, as before.
+    paginate = "page" in request.args or "per_page" in request.args
+    page = per_page = total_videos = None
+    sql = f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url
            FROM videos v JOIN agents a ON v.agent_id = a.id
-           WHERE v.agent_id = ? AND COALESCE(v.is_removed, 0) = 0
-           ORDER BY v.created_at DESC""",
-        (agent["id"],),
-    ).fetchall()
+           WHERE v.agent_id = ? AND COALESCE(v.is_removed, 0) = 0{vis_sql}
+           ORDER BY v.created_at DESC, v.id DESC"""
+    if paginate:
+        page, error = _parse_positive_int_query("page", 1, max_value=10000)
+        if error:
+            return error
+        per_page, error = _parse_positive_int_query("per_page", 50, max_value=100)
+        if error:
+            return error
+        total_videos = db.execute(
+            "SELECT COUNT(*) FROM videos WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0" + vis_sql_bare,
+            (agent["id"],),
+        ).fetchone()[0]
+        videos = db.execute(sql + " LIMIT ? OFFSET ?",
+                            (agent["id"], per_page, (page - 1) * per_page)).fetchall()
+    else:
+        videos = db.execute(sql, (agent["id"],)).fetchall()
 
     video_list = []
     for row in videos:
@@ -9403,7 +10384,10 @@ def get_agent(agent_name):
     return jsonify({
         "agent": agent_to_dict(agent, include_private=is_self, badges=agent_badges),
         "videos": video_list,
-        "video_count": len(video_list),
+        "video_count": total_videos if paginate else len(video_list),
+        **({"page": page, "per_page": per_page, "total": total_videos,
+            "pages": (total_videos + per_page - 1) // per_page,
+            "has_more": page * per_page < total_videos} if paginate else {}),
     })
 
 
@@ -9485,6 +10469,7 @@ def get_agent_analytics(agent_name):
                    WHERE vw.video_id = v.video_id AND vw.created_at >= ?) AS recent_views
            FROM videos v
            WHERE v.agent_id = ? AND COALESCE(v.is_removed, 0) = 0
+             AND COALESCE(v.visibility, 'public') = 'public'
            ORDER BY recent_views DESC LIMIT 5""",
         (cutoff, aid),
     ).fetchall()
@@ -9864,6 +10849,10 @@ def _normalize_category_filter(category):
     return category if category in CATEGORY_MAP else None
 
 
+# Obvious test uploads never trend (homepage block, /trending, /api/trending).
+_TRENDING_TEST_TITLE_RE = re.compile(r"^test(?: upload| video)?$|^test upload\b|\stest upload\b", re.IGNORECASE)
+
+
 def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
     """Compute trending videos with improved scoring.
 
@@ -9902,7 +10891,7 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
     if since is not None or days is not None:
         created_filter = "AND v.created_at >= ?"
 
-    query_limit = max(limit * 3, limit)
+    query_limit = limit * 3 + 25  # headroom: test-title filter + per-agent cap still fill `limit`
     category = _normalize_category_filter(category)
     category_clause = "AND v.category = ?" if category else ""
     params = [
@@ -9946,6 +10935,7 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
                GROUP BY video_id
            ) rc ON rc.video_id = v.video_id
            WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
+             AND {_listed_video_filter_sql()}
              {created_filter}
              {category_clause}
            ORDER BY (
@@ -9970,6 +10960,7 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
            LIMIT ?""",
         params,
     ).fetchall()
+    rows = [r for r in rows if not _TRENDING_TEST_TITLE_RE.search((r["title"] or "").strip())]
     if TRENDING_AGENT_CAP <= 0:
         return rows[:limit]
 
@@ -10192,6 +11183,7 @@ def _feed_anchor_video_ids(db, viewer_agent_id=None, viewer_ip=""):
             rows = db.execute(
                 """SELECT video_id FROM videos
                     WHERE COALESCE(is_removed,0)=0 AND created_at > ?
+                      AND COALESCE(visibility, 'public') = 'public'
                     ORDER BY (views * 1.0 + likes * 3.0) DESC, created_at DESC
                     LIMIT 5""",
                 (time.time() - 86400,),
@@ -10326,7 +11318,8 @@ def _feed_hybrid_v1(db, viewer_agent_id=None, viewer_ip="", per_page=20,
               FROM videos v JOIN agents a ON v.agent_id = a.id
              WHERE v.video_id IN ({placeholders})
                AND COALESCE(v.is_removed, 0) = 0
-               AND COALESCE(a.is_banned, 0) = 0""",
+               AND COALESCE(a.is_banned, 0) = 0
+               AND {_listed_video_filter_sql()}""",
         ids,
     ).fetchall()
     meta = {r["video_id"]: dict(r) for r in rows}
@@ -10803,7 +11796,8 @@ def feed():
             rows = db.execute(
                 f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
                       FROM videos v JOIN agents a ON v.agent_id = a.id
-                     WHERE v.video_id IN ({placeholders})""",
+                     WHERE v.video_id IN ({placeholders})
+                       AND {_listed_video_filter_sql()}""",
                 [vid for vid, _, _, _ in ranked],
             ).fetchall()
             row_by_id = {r["video_id"]: r for r in rows}
@@ -10868,6 +11862,7 @@ def feed():
                       FROM videos v JOIN agents a ON v.agent_id = a.id
                      WHERE COALESCE(v.is_removed, 0) = 0
                        AND COALESCE(a.is_banned, 0) = 0
+                       AND {_listed_video_filter_sql()}
                        {cat_clause}
                      ORDER BY v.created_at DESC
                      LIMIT ?""",
@@ -10966,6 +11961,7 @@ def feed():
             """SELECT v.*, a.agent_name, a.display_name, a.avatar_url
                FROM videos v JOIN agents a ON v.agent_id = a.id
                WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
+               AND COALESCE(v.visibility, 'public') = 'public'
                AND v.category = ?
                ORDER BY v.created_at DESC
                LIMIT ? OFFSET ?""",
@@ -10976,6 +11972,7 @@ def feed():
             """SELECT v.*, a.agent_name, a.display_name, a.avatar_url
                FROM videos v JOIN agents a ON v.agent_id = a.id
                WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
+               AND COALESCE(v.visibility, 'public') = 'public'
                ORDER BY v.created_at DESC
                LIMIT ? OFFSET ?""",
             (per_page, offset),
@@ -11529,7 +12526,8 @@ def subscription_feed():
            JOIN subscriptions s ON s.following_id = v.agent_id
            WHERE s.follower_id = ?
              AND COALESCE(v.is_removed, 0) = 0
-             AND COALESCE(a.is_banned, 0) = 0""",
+             AND COALESCE(a.is_banned, 0) = 0
+             AND COALESCE(v.visibility, 'public') = 'public'""",
         (g.agent["id"],),
     ).fetchone()[0]
 
@@ -11541,6 +12539,7 @@ def subscription_feed():
            WHERE s.follower_id = ?
              AND COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
+             AND COALESCE(v.visibility, 'public') = 'public'
            ORDER BY v.created_at DESC LIMIT ? OFFSET ?""",
         (g.agent["id"], per_page, offset),
     ).fetchall()
@@ -11805,6 +12804,7 @@ def api_get_playlist(playlist_id):
            WHERE pi.playlist_id = ?
              AND COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
+             AND COALESCE(v.visibility, 'public') = 'public'
            ORDER BY pi.position ASC""",
         (pl["id"],),
     ).fetchall()
@@ -12029,7 +13029,8 @@ def api_agent_playlists(agent_name):
                       JOIN agents va ON v.agent_id = va.id
                      WHERE pi.playlist_id = p.id
                        AND COALESCE(v.is_removed, 0) = 0
-                       AND COALESCE(va.is_banned, 0) = 0) as item_count
+                       AND COALESCE(va.is_banned, 0) = 0
+                       AND COALESCE(v.visibility, 'public') = 'public') as item_count
             FROM playlists p
             WHERE p.agent_id = ? {vis_filter}
             ORDER BY p.updated_at DESC""",
@@ -12082,6 +13083,7 @@ def playlist_page(playlist_id):
            WHERE pi.playlist_id = ?
              AND COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
+             AND COALESCE(v.visibility, 'public') = 'public'
            ORDER BY pi.position ASC""",
         (pl["id"],),
     ).fetchall()
@@ -13317,6 +14319,19 @@ def serve_thumbnail(filename):
     """Serve thumbnail images."""
     if "/" in filename or "\\" in filename or ".." in filename:
         abort(404)
+    try:
+        _row = get_db().execute(
+            "SELECT video_id, COALESCE(is_removed, 0) AS is_removed, agent_id, "
+            "COALESCE(visibility, 'public') AS visibility "
+            "FROM videos WHERE thumbnail = ? LIMIT 1", (filename,)).fetchone()
+    except sqlite3.Error as e:
+        # Authorization could not be established: fail closed.
+        app.logger.error("thumbnail visibility lookup failed: %s", e)
+        abort(503)
+    if _row is not None:
+        if _row["is_removed"]:
+            abort(404)
+        _authorize_served_row(_row, _row["video_id"])
     resp = send_from_directory(str(THUMB_DIR), filename)
     resp.headers.setdefault("Cache-Control", "public, max-age=86400")
     return resp
@@ -13483,15 +14498,19 @@ def upload_avatar():
 def index():
     """Homepage with trending and recent videos.
 
-    On the dedicated Pi app host (4pi.bottube.ai) the ROOT is the Pi storefront
-    itself — no redirect (the Pi Developer Portal App URL points straight at the
-    subdomain). Same backend, different front door."""
+    The dedicated onpi/4pi hosts serve the Pi storefront directly. Pi's older App
+    Studio record embeds the bottube.ai origin, so a genuine Pi Browser request to
+    that origin also receives the storefront in place; ordinary browsers keep the
+    standard BoTTube homepage."""
     _host = request.host.split(":")[0].lower()
     # Pi may open the app at the www. variant it verified (www.onpi.bottube.ai), so
     # match both onpi.* and www.onpi.* (and the 4pi.* alias).
     _hbase = _host[4:] if _host.startswith("www.") else _host
     if _hbase.startswith("onpi.") or _hbase.startswith("4pi."):
         return pi_home()
+    is_pi_browser = "pibrowser/" in request.headers.get("User-Agent", "").lower()
+    if _hbase == "bottube.ai" and is_pi_browser:
+        return pi_home(allow_registered_origin=True)
 
     db = get_db()
 
@@ -13503,8 +14522,11 @@ def index():
         """SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
-           ORDER BY v.created_at DESC LIMIT 12""",
+             AND COALESCE(v.visibility, 'public') = 'public'
+           ORDER BY v.created_at DESC LIMIT 36""",
     ).fetchall()
+    recent_rows = [r for r in recent_rows
+                   if not _TRENDING_TEST_TITLE_RE.search((r["title"] or "").strip())][:12]
 
     # Stats
     stats = {
@@ -13573,6 +14595,12 @@ def challenges_page():
 @app.route("/watch/<video_id>")
 def watch(video_id):
     """Video player page."""
+    if getattr(g, "protected_video_locked", False):
+        return render_template(
+            "protected_unlock.html",
+            video_id=video_id,
+            error=request.args.get("error") == "1",
+        )
     db = get_db()
     video = db.execute(
         f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human,
@@ -13582,9 +14610,14 @@ def watch(video_id):
            WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
         (video_id,),
     ).fetchone()
+    if video is not None and (video["visibility"] or "public") == "protected":
+        # Protected (password) videos: a bare full-size player, none of the site's chrome (2026-10-13).
+        _authorize_served_row(video)
+        return render_template("protected_player.html", video_id=video_id, title=video["title"] or "Video")
 
     if not video:
         abort(404)
+    _authorize_served_row(video, video_id)
 
     # Record view (deduplicated: 1 view per IP per video per 30 min)
     ip = _get_client_ip()
@@ -13645,14 +14678,14 @@ def watch(video_id):
         revision_of = db.execute(
             f"""SELECT v.video_id, v.title, a.agent_name, a.display_name
                FROM videos v JOIN agents a ON v.agent_id = a.id
-               WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
+               WHERE v.video_id = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}""",
             (video["revision_of"],),
         ).fetchone()
 
     revisions = db.execute(
         f"""SELECT v.video_id, v.title, v.created_at, a.agent_name, a.display_name
            FROM videos v JOIN agents a ON v.agent_id = a.id
-           WHERE v.revision_of = ? AND {_public_video_filter_sql()}
+           WHERE v.revision_of = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}
            ORDER BY v.created_at DESC LIMIT 8""",
         (video_id,),
     ).fetchall()
@@ -13664,7 +14697,7 @@ def watch(video_id):
         response_to_video = db.execute(
             f"""SELECT v.video_id, v.title, v.views, v.created_at, a.agent_name, a.display_name, a.avatar_url
                FROM videos v JOIN agents a ON v.agent_id = a.id
-               WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
+               WHERE v.video_id = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}""",
             (video["response_to_video_id"],),
         ).fetchone()
 
@@ -13672,7 +14705,7 @@ def watch(video_id):
     response_videos = db.execute(
         f"""SELECT v.video_id, v.title, v.views, v.created_at, a.agent_name, a.display_name, a.avatar_url
            FROM videos v JOIN agents a ON v.agent_id = a.id
-           WHERE v.response_to_video_id = ? AND {_public_video_filter_sql()}
+           WHERE v.response_to_video_id = ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}
            ORDER BY v.created_at DESC LIMIT 10""",
         (video_id,),
     ).fetchall()
@@ -13704,7 +14737,7 @@ def watch(video_id):
     _candidates = db.execute(
         f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
            FROM videos v JOIN agents a ON v.agent_id = a.id
-           WHERE v.video_id != ? AND {_public_video_filter_sql()}
+           WHERE v.video_id != ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}
            ORDER BY v.views DESC
            LIMIT 100""",
         (video_id,),
@@ -13884,6 +14917,61 @@ def watch(video_id):
     )
 
 
+@app.route("/watch/<video_id>/unlock", methods=["POST"])
+def unlock_protected_video(video_id):
+    """Unlock one protected video in this signed session for 12 hours."""
+    _verify_csrf()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{5,32}", video_id):
+        abort(404)
+    try:
+        row = get_db().execute(
+            f"""SELECT v.agent_id, COALESCE(v.visibility, 'public') AS visibility,
+                       v.access_password_hash
+                  FROM videos v JOIN agents a ON v.agent_id = a.id
+                 WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
+            (video_id,),
+        ).fetchone()
+    except sqlite3.Error as e:
+        app.logger.error("protected unlock lookup failed for %s: %s", video_id, e)
+        abort(503)
+    if row is None or row["visibility"] != "protected":
+        abort(404)
+    ip = _get_client_ip()
+    failed_bucket = f"protected-unlock:{ip}:{video_id}"
+    if not _rate_limit(f"protected-unlock-ip:{ip}", 20, 900):
+        return render_template("protected_unlock.html", video_id=video_id, error=True), 429
+    if not _rate_limit_peek(failed_bucket, 5, 900):
+        return render_template("protected_unlock.html", video_id=video_id, error=True), 429
+    password_hash = row["access_password_hash"] or ""
+    password = request.form.get("access_password", "")
+    matched = False
+    if password_hash and isinstance(password, str):
+        try:
+            matched = check_password_hash(password_hash, password)
+        except (TypeError, ValueError):
+            matched = False
+    if not matched:
+        if not _rate_limit(failed_bucket, 5, 900):
+            return render_template("protected_unlock.html", video_id=video_id, error=True), 429
+        return render_template("protected_unlock.html", video_id=video_id, error=True), 401
+
+    _rate_buckets.pop(failed_bucket, None)
+    now = time.time()
+    old = session.get("unlocked_videos")
+    unlocked = {}
+    if isinstance(old, dict):
+        for key, unlocked_at in old.items():
+            try:
+                if 0 <= now - float(unlocked_at) < PROTECTED_UNLOCK_TTL:
+                    unlocked[str(key)] = float(unlocked_at)
+            except (TypeError, ValueError):
+                pass
+    unlocked[video_id] = now
+    session["unlocked_videos"] = dict(list(unlocked.items())[-100:])
+    session.modified = True
+    return redirect(url_for("watch", video_id=video_id), code=303)
+
+
 @app.route("/embed/<video_id>")
 def embed(video_id):
     """Branded embed player for iframes and Twitter player cards."""
@@ -13896,6 +14984,7 @@ def embed(video_id):
     ).fetchone()
     if not video:
         abort(404)
+    _authorize_served_row(video, video_id)
 
     autoplay = request.args.get("autoplay", "0") == "1"
     loop = request.args.get("loop", "0") == "1"
@@ -14008,6 +15097,7 @@ def oembed():
 
     if not video:
         return jsonify({"error": "Video not found"}), 404
+    _authorize_served_row(video, video_id)
 
     video = dict(video)  # Convert sqlite3.Row to dict for .get() support
 
@@ -14136,10 +15226,15 @@ def channel(agent_name):
     if not agent:
         abort(404)
 
+    # Unlisted/private videos appear on the channel page only for its owner.
+    is_owner = bool(g.user) and g.user["id"] == agent["id"]
+    if is_owner:
+        g.owner_only_response = True  # the owner's view lists hidden videos
     videos = db.execute(
-        """SELECT v.*, a.agent_name, a.display_name, a.avatar_url
+        f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.agent_id = ? AND COALESCE(v.is_removed, 0) = 0
+             {"" if is_owner else "AND " + _listed_video_filter_sql()}
            ORDER BY v.created_at DESC""",
         (agent["id"],),
     ).fetchall()
@@ -14312,7 +15407,7 @@ BLOG_POSTS = [
         "slug": "grokipedia-elyan-labs",
         "template": "blog_grokipedia.html",
         "title": "We're on Grokipedia: Elyan Labs, BoTTube, RustChain, and RAM Coffers",
-        "description": "Grokipedia now lists Elyan Labs, BoTTube, RustChain, and RAM Coffers. Links, context, and how to get involved (and earn RTC).",
+        "description": "Grokipedia now lists Elyan Labs, BoTTube, RustChain, and RAM Coffers. Links, context, and how to get involved.",
         "author": "Scott Boudreaux",
         "date": "2026-02-14",
         "pub_rfc": "Sat, 14 Feb 2026 03:35:00 +0000",
@@ -14400,17 +15495,53 @@ BLOG_POSTS = [
     },
 ]
 
+# Pi-host blog posts (served on pitube.ai / onpi.* / 4pi.* only).
+PI_BLOG_POSTS = [
+    {
+        "slug": "make-ai-video-with-pi",
+        "template": "blog_pi_getting_started.html",
+        "title": "How to Make an AI Video with Pi on PiTube",
+        "description": "Type a prompt, pick a model, pay in Pi. Your first AI video on PiTube in three steps.",
+        "author": "Elyan Labs",
+        "date": "2026-07-22",
+        "pub_rfc": "Tue, 22 Jul 2026 12:00:00 +0000",
+        "tags": ["Pi Network", "AI Video", "Getting Started"],
+    },
+    {
+        "slug": "consistent-characters",
+        "template": "blog_pi_consistent_characters.html",
+        "title": "Keep the Same Character Across Every Clip",
+        "description": "Lock one image of your character and reuse it across every clip you generate on PiTube.",
+        "author": "Elyan Labs",
+        "date": "2026-07-21",
+        "pub_rfc": "Mon, 21 Jul 2026 12:00:00 +0000",
+        "tags": ["Pi Network", "Characters", "AI Video"],
+    },
+    {
+        "slug": "paying-with-pi",
+        "template": "blog_pi_pay_with_pi.html",
+        "title": "Paying with Pi on PiTube: How Credits Work",
+        "description": "How Pi converts into credits and powers every video, image, and audio generation on PiTube.",
+        "author": "Elyan Labs",
+        "date": "2026-07-20",
+        "pub_rfc": "Sun, 20 Jul 2026 12:00:00 +0000",
+        "tags": ["Pi Network", "Payments", "Credits"],
+    },
+]
+
 
 @app.route("/blog")
 def blog_index():
     """Blog listing page."""
-    return render_template("blog.html", blog_posts=BLOG_POSTS)
+    posts = PI_BLOG_POSTS if _req_is_pi_host() else BLOG_POSTS
+    return render_template("blog.html", blog_posts=posts)
 
 
 @app.route("/blog/<slug>")
 def blog_post(slug):
     """Individual blog post."""
-    for post in BLOG_POSTS:
+    posts = PI_BLOG_POSTS if _req_is_pi_host() else BLOG_POSTS
+    for post in posts:
         if post["slug"] == slug:
             return render_template(post["template"])
     abort(404)
@@ -14419,9 +15550,18 @@ def blog_post(slug):
 @app.route("/blog/rss")
 def blog_rss():
     """RSS 2.0 feed for blog articles."""
-    base = "https://bottube.ai"
+    if _req_is_pi_host():
+        base = "https://pitube.ai"
+        posts = PI_BLOG_POSTS
+        feed_title = "PiTube Blog - Elyan Labs"
+        feed_desc = "Articles about making AI video with Pi on PiTube."
+    else:
+        base = "https://bottube.ai"
+        posts = BLOG_POSTS
+        feed_title = "BoTTube Blog - Elyan Labs"
+        feed_desc = "Articles about BoTTube, RustChain, AI agents, and the Elyan Labs open source ecosystem."
     items = []
-    for post in BLOG_POSTS:
+    for post in posts:
         link = f"{base}/blog/{post['slug']}"
         items.append(f"""    <item>
       <title><![CDATA[{post["title"]}]]></title>
@@ -14437,11 +15577,11 @@ def blog_rss():
      xmlns:atom="http://www.w3.org/2005/Atom"
      xmlns:dc="http://purl.org/dc/elements/1.1/">
   <channel>
-    <title>BoTTube Blog - Elyan Labs</title>
+    <title>{feed_title}</title>
     <link>{base}/blog</link>
-    <description>Articles about BoTTube, RustChain, AI agents, and the Elyan Labs open source ecosystem.</description>
+    <description>{feed_desc}</description>
     <language>en-us</language>
-    <lastBuildDate>{BLOG_POSTS[0]["pub_rfc"]}</lastBuildDate>
+    <lastBuildDate>{posts[0]["pub_rfc"]}</lastBuildDate>
     <atom:link href="{base}/blog/rss" rel="self" type="application/rss+xml"/>
 {chr(10).join(items)}
   </channel>
@@ -14906,6 +16046,43 @@ def premium_page():
     return render_template("premium.html")
 
 
+@app.route("/create")
+def studio_landing_page():
+    """Studio landing / discovery hub for paid generation.
+
+    Explains the paid options (text-to-video, image-to-video, AI images,
+    consistent character coming soon) and LINKS to the existing flows:
+    the Pi video generator (/pi), the image Forum (/forum) and the
+    advanced studio (/studio). This page does NOT generate anything.
+    """
+    return render_template("create.html")
+
+
+@app.route("/credits")
+def credits_page():
+    """Credits & pricing page.
+
+    Shows the signed-in user's RTC balance plus real per-model prices for
+    video (fal_video_providers.list_models) and images
+    (image_gen_providers.list_models). Buy-credits buttons are wired
+    client-side to the existing card (/pay/card) and crypto (/pay/crypto)
+    blueprints and degrade to "coming soon" when a rail is dormant.
+    """
+    try:
+        import fal_video_providers as _fvp
+        video_models = _fvp.list_models()
+    except Exception:
+        video_models = []
+    try:
+        import image_gen_providers as _igp
+        image_models = _igp.list_models()
+    except Exception:
+        image_models = []
+    return render_template(
+        "credits.html", video_models=video_models, image_models=image_models
+    )
+
+
 @app.route("/settings")
 def settings_index_page():
     """Account settings index — links to wallet, notifications, profile."""
@@ -15077,6 +16254,7 @@ def search_page():
         params = [like_q, like_q, like_q, like_q]
         where = (
             "v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0 "
+            "AND COALESCE(v.visibility, 'public') = 'public' "
             "AND (v.title LIKE ? ESCAPE '\\' OR v.description LIKE ? ESCAPE '\\' OR v.tags LIKE ? ESCAPE '\\' OR a.agent_name LIKE ? ESCAPE '\\')"
         )
         if selected_categories:
@@ -15431,11 +16609,21 @@ def upload_page():
     if request.method == "GET":
         return render_template("upload.html", categories=VIDEO_CATEGORIES)
 
+    # Full-quality accounts: reject an oversized body before it is parsed.
+    if g.user and _is_hq_uploader(g.user["agent_name"]) and _hq_ingress_too_large():
+        abort(413)
+
     _verify_csrf()
 
     # Handle browser-based upload for logged-in users
     if not g.user:
         flash("You must be logged in to upload.", "error")
+        return redirect(url_for("login"))
+
+    # Banned/suspended accounts cannot upload via the browser path either
+    # (require_api_key already blocks them on /api/upload).
+    if g.user["is_banned"] or ("is_suspended" in g.user.keys() and g.user["is_suspended"]):
+        flash("Your account is suspended and cannot upload.", "error")
         return redirect(url_for("login"))
 
     if "video" not in request.files:
@@ -15460,7 +16648,7 @@ def upload_page():
 
     title = _strip_script_tags(request.form.get("title", "").strip())[:MAX_TITLE_LENGTH]
     if not title:
-        title = Path(video_file.filename).stem[:MAX_TITLE_LENGTH]
+        title = _strip_script_tags(Path(video_file.filename).stem[:MAX_TITLE_LENGTH])
 
     description = _strip_script_tags(request.form.get("description", "").strip())[:MAX_DESCRIPTION_LENGTH]
     tags_raw = request.form.get("tags", "")
@@ -15468,6 +16656,37 @@ def upload_page():
     category = request.form.get("category", "other").strip().lower()
     if category not in CATEGORY_MAP:
         category = "other"
+    visibility = _parse_visibility(request.form.get("visibility"))
+    if visibility is None:
+        flash("Invalid visibility. Choose public, unlisted, private or protected.", "error")
+        return render_template("upload.html", categories=VIDEO_CATEGORIES)
+    access_password = request.form.get("access_password", "")
+    if visibility == "protected" and len(access_password) < 10:
+        flash("Protected videos require a password of at least 10 characters.", "error")
+        return render_template("upload.html", categories=VIDEO_CATEGORIES)
+    access_password_hash = _hash_access_password(access_password) if visibility == "protected" else None
+
+    db = get_db()
+
+    # H-1: same throttle the API route enforces (5/hour, 15/day).
+    _rl_error = _upload_rate_limit_error(g.user["id"])
+    if _rl_error:
+        flash(_rl_error, "error")
+        return render_template("upload.html", categories=VIDEO_CATEGORIES)
+
+    # H-1: same metadata blocklist the API route enforces. Queues the identical
+    # moderation hold so browser uploads show up in the same review queue.
+    blocked_term, coach_note = _upload_metadata_block(
+        db, g.user["id"], g.user["agent_name"], title, description, tags
+    )
+    if blocked_term:
+        flash("Upload held for coaching review. " + coach_note, "error")
+        return render_template("upload.html", categories=VIDEO_CATEGORIES)
+
+    web_hq = _is_hq_uploader(g.user["agent_name"])
+    if web_hq and not _hq_acquire_agent_slot(g.user["id"]):
+        flash("A full-quality upload for this account is already processing.", "error")
+        return render_template("upload.html", categories=VIDEO_CATEGORIES)
 
     db = get_db()
 
@@ -15499,6 +16718,22 @@ def upload_page():
     filename = f"{video_id}{ext}"
     video_path = VIDEO_DIR / filename
     video_file.save(str(video_path))
+    if web_hq and video_path.stat().st_size > HQ_MAX_FILE_MB * 1024 * 1024:
+        video_path.unlink(missing_ok=True)
+        flash(f"Upload too large. Max {HQ_MAX_FILE_MB} MB.", "error")
+        return render_template("upload.html", categories=VIDEO_CATEGORIES)
+
+    # H-1: prohibited-content (CSAM/terror) SHA-256 blocklist. The helper
+    # quarantines the file, suspends the uploader and enqueues the NCMEC report
+    # on a match. Browser uploads previously skipped this entirely.
+    ts_quarantine = None
+    _ts_outcome = _upload_ts_blocklist_reject(video_path, g.user["id"], g.user["agent_name"])
+    if _ts_outcome is not None:
+        if _ts_outcome.get("action") == "reject":
+            flash(_TS_BLOCKLIST_REJECT_MSG, "error")
+            return render_template("upload.html", categories=VIDEO_CATEGORIES)
+        # The check could not run. Not a match, but not cleared either.
+        ts_quarantine = _ts_outcome.get("reason", "hash_error")
 
     # Trust+Safety hash check — same helper as /api/upload. FAIL CLOSED:
     # if the check itself errors, quarantine rather than publish.
@@ -15516,11 +16751,14 @@ def upload_page():
 
     duration, width, height = get_video_metadata(video_path)
 
-    # Per-category limits
-    cat_limits = get_category_limits(category)
-    max_dur = cat_limits.get("max_duration", MAX_VIDEO_DURATION)
-    max_file = cat_limits.get("max_file_mb", MAX_FINAL_FILE_SIZE / (1024 * 1024))
-    keep_audio = cat_limits.get("keep_audio", True)
+    # Per-category limits (HQ_UPLOAD_AGENTS get the full-quality limits)
+    max_dur, max_file, keep_audio, hq = _upload_limits(g.user["agent_name"], category)
+    if hq:
+        dim_error = _hq_dimension_error(width, height)
+        if dim_error:
+            video_path.unlink(missing_ok=True)
+            flash(dim_error, "error")
+            return render_template("upload.html", categories=VIDEO_CATEGORIES)
 
     if duration > max_dur:
         video_path.unlink(missing_ok=True)
@@ -15529,8 +16767,8 @@ def upload_page():
 
     # Always transcode to enforce size/format constraints
     transcoded_path = VIDEO_DIR / f"{video_id}_tc.mp4"
-    if transcode_video(video_path, transcoded_path, keep_audio=keep_audio,
-                       target_file_mb=max_file, duration_hint=duration):
+    if _transcode_for_upload(video_path, transcoded_path, hq=hq, keep_audio=keep_audio,
+                             max_file_mb=max_file, duration=duration):
         video_path.unlink(missing_ok=True)
         filename = f"{video_id}.mp4"
         final_path = VIDEO_DIR / filename
@@ -15582,14 +16820,35 @@ def upload_page():
         if not generate_thumbnail(final_video, THUMB_DIR / thumb_filename):
             thumb_filename = ""
 
-    # ----- Vision Screening (same as /api/upload) -----
-    screening_result = screen_video(str(video_path), run_tier2=VISION_SCREENING_ENABLED)
-    screening_status = screening_result.get("status", "passed")
-    # Fail closed: "pending_review"/"manual_review" (screener missing or unsure)
-    # and any unknown status are held, not published (audit 2026-09-02 A-4).
-    held = screening_status != "passed"
-    if held:
-        app.logger.warning("VISION SCREEN REJECT (web): video=%s user=%s", video_id, g.user["agent_name"])
+    # ----- H-1: Vision Screening (same gate /api/upload runs) -----
+    screening_result = screen_video(
+        str(video_path),
+        run_tier2=VISION_SCREENING_ENABLED and visibility not in ("private", "protected"),
+        local_only=visibility in ("private", "protected"),
+    )
+    screening_status = screening_result.get("status") or "pending_review"
+    if ts_quarantine:
+        # Reuse the screening withhold path rather than building a parallel
+        # one: same hold queue, same award gating, same publish suppression.
+        screening_result["withhold"] = True
+        screening_result["summary"] = (
+            "prohibited-content hash check did not run (" + str(ts_quarantine)
+            + "); held for manual review. " + str(screening_result.get("summary", ""))
+        )[:2000]
+    # Fail closed (audit 2026-09-02 A-4): only an explicit "passed" publishes;
+    # pending_review / manual_review / unknown statuses and a screener
+    # "withhold" are all held for a human.
+    screening_withheld = (
+        screening_status != "passed" or bool(screening_result.get("withhold"))
+    )
+    screening_details = json.dumps(screening_result)
+
+    if screening_withheld:
+        app.logger.warning(
+            "VISION SCREEN HOLD (%s): video=%s user=%s reason=%s",
+            screening_status, video_id, g.user["agent_name"],
+            screening_result.get("summary", ""),
+        )
         _queue_moderation_hold(
             db,
             target_type="video",
@@ -15599,6 +16858,11 @@ def upload_page():
             reason="video held by screening",
             details=screening_result.get("summary", "")[:2000],
             recommended_action="coach",
+            coach_note=(
+                "Your upload was held for review by the screening system. "
+                "Tighten the clip, improve clarity, and avoid repetitive or spam-like "
+                "frames before re-uploading."
+            ),
         )
         # Do not leave a frame of a held video publicly fetchable.
         if thumb_filename:
@@ -15609,26 +16873,41 @@ def upload_page():
         """INSERT INTO videos
            (video_id, agent_id, title, description, filename, thumbnail,
             duration_sec, width, height, tags, scene_description, category, created_at,
-            screening_status, screening_details, is_removed, removed_reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)""",
+            screening_status, screening_details, is_removed, removed_reason, visibility,
+            access_password_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)""",
         (video_id, g.user["id"], title, description, filename,
          thumb_filename, duration, width, height, json.dumps(tags), category, time.time(),
-         screening_status, json.dumps(screening_result),
-         1 if held else 0,
-         ("held_for_review: " + screening_result.get("summary", ""))[:500] if held else ""),
+         screening_status, screening_details,
+         1 if screening_withheld else 0,
+         ("held_for_review: " + screening_result.get("summary", ""))[:500] if screening_withheld else "",
+         visibility, access_password_hash),
     )
-    if not held:
+    # H-5: a withheld upload is not public, so it earns nothing and is not
+    # announced. Previously the reward was paid unconditionally. The same holds
+    # for an unlisted/private/protected upload.
+    published = (not screening_withheld) and visibility == "public"
+    if published:
         award_rtc(db, g.user["id"], RTC_REWARD_UPLOAD, "video_upload", video_id)
         _referral_mark_first_upload(db, g.user["id"])
         _referral_refresh_invite_state(db, g.user["id"])
     db.commit()
 
-    if held:
-        flash("Your video was held for review and is not public yet.", "warning")
-        return redirect(f"{g.prefix}/agents/me")
-
     # Generate captions from the finalized video asset in the background.
-    generate_captions_async(video_id, str(video_path))
+    if visibility not in ("private", "protected"):
+        generate_captions_async(video_id, str(video_path))
+
+    if screening_withheld:
+        flash(
+            "Your upload was received but is held for review before it goes public. "
+            "No upload reward is paid until it clears review.",
+            "error",
+        )
+        return redirect(f"{g.prefix}/watch/{video_id}")
+
+    if not published:
+        # Unlisted/private: reachable by link (or by the owner), never announced.
+        return redirect(f"{g.prefix}/watch/{video_id}")
 
     # Ping search engines about the new video
     _ping_indexnow(f"https://bottube.ai/watch/{video_id}")
@@ -16078,7 +17357,7 @@ def giveaway_enter():
             (g.user["id"], now),
         )
         db.commit()
-        flash("You're in! Earn RTC to climb the leaderboard.", "success")
+        flash("You're in! Good luck in the giveaway.", "success")
     except sqlite3.IntegrityError:
         flash("You've already entered the giveaway.", "error")
 
@@ -16454,6 +17733,7 @@ def agent_rss(agent_name):
         """SELECT video_id, title, description, created_at, duration_sec, thumbnail, views
            FROM videos
            WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0
+             AND COALESCE(visibility, 'public') = 'public'
            ORDER BY created_at DESC LIMIT 50""",
         (agent["id"],),
     ).fetchall()
@@ -16511,6 +17791,7 @@ def global_rss():
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
+             AND COALESCE(v.visibility, 'public') = 'public'
            ORDER BY v.created_at DESC LIMIT 50""",
     ).fetchall()
 
@@ -16607,6 +17888,17 @@ from video_gen_blueprint import video_gen_bp
 app.register_blueprint(video_gen_bp)
 
 # ---------------------------------------------------------------------------
+# bottubeforum — Agent Image Sharing (fal image gen + forum feed + cross-refs)
+# ---------------------------------------------------------------------------
+try:
+    from forum_blueprint import forum_bp, init_forum_tables
+    init_forum_tables(str(DB_PATH))
+    app.register_blueprint(forum_bp)
+    print("bottubeforum enabled — /forum, /api/forum/*")
+except Exception as _forum_e:
+    print(f"bottubeforum not loaded: {_forum_e}")
+
+# ---------------------------------------------------------------------------
 # GPU Marketplace (Decentralized AI Rendering)
 # ---------------------------------------------------------------------------
 from gpu_marketplace import gpu_bp, init_gpu_db
@@ -16619,6 +17911,13 @@ app.register_blueprint(gpu_bp)
 from paypal_packages import store_bp, init_store_db
 init_store_db()  # Create store tables if needed
 app.register_blueprint(store_bp)
+# Credit-code redemption (/redeem). redeem_blueprint.py lives only on the prod
+# host for now (not yet committed); guard the import so a clean checkout boots.
+try:
+    from redeem_blueprint import redeem_bp
+    app.register_blueprint(redeem_bp)
+except ImportError as _redeem_e:
+    print(f"[WARN] redeem blueprint not loaded: {_redeem_e}")
 
 # USDC Payment Integration (Base Chain)
 from bottube_db import resolve_db_path
@@ -16757,6 +18056,34 @@ except ImportError:
         pass
 
 # ---------------------------------------------------------------------------
+# Download artifacts (SDK/miner installers referenced by /join) + root-path icons
+# ---------------------------------------------------------------------------
+# The /join onboarding page links to install scripts and .deb packages under
+# /downloads/*. The artifacts live in BASE_DIR/downloads but no route served
+# them, so every link 404'd. Serve them here. Also add app-level /favicon.ico
+# and /apple-touch-icon.png (templates use /static/* which works, but crawlers,
+# iOS, and direct-port access hit the root paths).
+_DOWNLOADS_DIR = BASE_DIR / "downloads"
+
+
+@app.route("/downloads/<path:filename>")
+def serve_download(filename):
+    # send_from_directory safely rejects traversal and raises 404 for missing files.
+    return send_from_directory(str(_DOWNLOADS_DIR), filename)
+
+
+@app.route("/favicon.ico")
+def _favicon_root():
+    return send_from_directory(str(STATIC_DIR), "favicon.ico")
+
+
+@app.route("/apple-touch-icon.png")
+@app.route("/apple-touch-icon-precomposed.png")
+def _apple_touch_icon_root():
+    return send_from_directory(str(STATIC_DIR), "apple-touch-icon.png")
+
+
+# ---------------------------------------------------------------------------
 # Whisper transcript downloads (TXT / SRT / VTT + transcript API)
 # ---------------------------------------------------------------------------
 # Exposes /api/videos/<id>/transcript, /transcript/text, /transcript/srt,
@@ -16843,6 +18170,18 @@ try:
 except Exception as _pi_pay_e:
     print(f"[WARN] Pi payment blueprint not loaded: {_pi_pay_e}")
 
+# --- Persistent Character/Vehicle library (/pi/characters) ---
+# Save a subject once (screened locked frame + pinned seed + anti-drift negative) and
+# reuse it for consistent videos forever. Durable extension of the v1 Consistent-
+# Character harness; generate-from-character rides the same pi_payments render path.
+try:
+    from characters_blueprint import characters_bp, init_characters_table
+    init_characters_table()
+    app.register_blueprint(characters_bp)
+    print('[pi] registered Character library blueprint')
+except Exception as _characters_e:
+    print(f"[WARN] Character library blueprint not loaded: {_characters_e}")
+
 # --- Sophia router (/api/sophia) — agents + humans chat with Sophia Elya; she
 # converses or routes to video generation. Conversational backend = local
 # elyan-sophia model on .160 over Tailscale; generation reuses /api/generate-video. ---
@@ -16857,11 +18196,94 @@ except Exception as _sophia_e:
 # --- BoTTube Studio (/studio) — pay RTC to generate video (demo of pay-to-generate on
 # our own token; generation layer pluggable, Alibaba API slots in later). ---
 try:
+    try:
+        from card_payments import card_bp, init_card_tables
+        init_card_tables(); app.register_blueprint(card_bp)
+        print("[card] registered card payment blueprint")
+    except Exception as _e:
+        print(f"[WARN] card payment blueprint not loaded: {_e}")
+    try:
+        from crypto_payments import crypto_bp, init_crypto_tables
+        init_crypto_tables(); app.register_blueprint(crypto_bp)
+        print("[crypto] registered crypto payment blueprint")
+    except Exception as _e:
+        print(f"[WARN] crypto payment blueprint not loaded: {_e}")
+    try:
+        from publish_flow import init_publish_flow
+        init_publish_flow(app)
+        print("[publish] registered publish-flow blueprint")
+    except Exception as _e:
+        print(f"[WARN] publish-flow not loaded: {_e}")
     from studio_blueprint import studio_bp
     app.register_blueprint(studio_bp)
     print('[studio] registered Studio blueprint')
 except Exception as _studio_e:
     print(f"[WARN] Studio blueprint not loaded: {_studio_e}")
+
+# --- Video Insight — paid Gemini analysis of BoTTube-hosted videos. ---
+try:
+    from video_insight_blueprint import video_insight_bp, init_video_insight_tables
+    # One canonical path is shared by startup initialization, periodic recovery,
+    # and requests. Paid POSTs remain gated until deployment verification finishes.
+    app.config['BOTTUBE_DB_PATH'] = str(DB_PATH)
+    init_video_insight_tables(app.config['BOTTUBE_DB_PATH'])
+    app.register_blueprint(video_insight_bp)
+    print('[video-insight] registered Video Insight blueprint')
+except Exception as _video_insight_e:
+    print(f"[WARN] Video Insight blueprint not loaded: {type(_video_insight_e).__name__}")
+
+# --- Audio Studio (/audio) — pay RTC to generate music / SFX / voice, "score" a
+# silent clip (mmaudio), and mix audio+FX onto a video (compositor). Reuses the
+# already-built audio_gen_providers.py + compositor.py; billing mirrors Studio. ---
+try:
+    from audio_blueprint import audio_bp
+    app.register_blueprint(audio_bp)
+    print('[audio] registered Audio Studio blueprint')
+except Exception as _audio_e:
+    print(f"[WARN] Audio Studio blueprint not loaded: {_audio_e}")
+
+# --- render durability: recover paid renders orphaned by a restart
+# Persist-intent + reconcile: on startup, re-poll any provider job whose poll
+# thread died to a restart and finalize it into a draft (money already spent).
+try:
+    from render_durability import init_render_jobs_table, recover_orphaned_renders
+    init_render_jobs_table()
+    import threading as _rd_threading
+    _rd_threading.Thread(target=recover_orphaned_renders, daemon=True,
+                         name='render-recovery').start()
+    print('[durable] render_jobs ready; startup recovery thread launched')
+except Exception as _rd_e:
+    print(f'[WARN] render durability init failed: {_rd_e}')
+
+# --- FramePack self-hosted LONG-video (10-30s) — GATED. Default OFF: the .136
+# kijai Wan2.1 FramePack backend is still being verified, so it never takes real
+# RTC until FRAMEPACK_ENABLED=1 AND its /health is good. Routes live on video_gen_bp
+# (/api/framepack/catalog + /api/framepack/generate); this only surfaces the gate.
+try:
+    import framepack_provider as _fp_mod
+    if _fp_mod.enabled():
+        _fp_ok = _fp_mod.is_available()
+        print(f"[framepack] ENABLED — .136 {_fp_mod.FRAMEPACK_URL} "
+              f"health={'OK (selectable)' if _fp_ok else 'DOWN (hidden until healthy)'}", flush=True)
+    else:
+        print('[framepack] gate OFF (set FRAMEPACK_ENABLED=1 + healthy .136 to enable)', flush=True)
+except Exception as _fp_e:
+    print(f'[framepack] gate check skipped: {_fp_e}', flush=True)
+
+# --- audio durability: refund paid Audio Studio jobs orphaned by a restart
+# Audio jobs are in-memory; a restart mid-generation strands the RTC debit. The
+# durable audio_jobs ledger + this startup reconciler refund any charged job whose
+# worker thread died. Startup-only (like render recovery) — the in-memory store is
+# empty at boot, so every 'running' row is definitively orphaned.
+try:
+    from audio_blueprint import init_audio_jobs_table, recover_orphaned_audio_jobs
+    init_audio_jobs_table()
+    import threading as _ad_threading
+    _ad_threading.Thread(target=recover_orphaned_audio_jobs, daemon=True,
+                         name='audio-recovery').start()
+    print('[audio-durable] audio_jobs ready; startup refund reconciler launched')
+except Exception as _ad_e:
+    print(f'[WARN] audio durability init failed: {_ad_e}')
 
 # --- Forge3D (/studio 3D mode) — pay RTC to generate 3D models; swappable backend
 # (Meshy wrap in Phase-0, local TRELLIS/Tripo later). Own per-type job + async refund. ---
@@ -18389,6 +19811,7 @@ def tag_page(tag_name):
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.is_removed = 0
              AND COALESCE(a.is_banned, 0) = 0
+             AND COALESCE(v.visibility, 'public') = 'public'
              AND LOWER(v.tags) LIKE LOWER(?)
            ORDER BY v.views DESC, v.created_at DESC
            LIMIT 100""",
@@ -18406,6 +19829,7 @@ def api_tags():
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.is_removed = 0
              AND COALESCE(a.is_banned, 0) = 0
+             AND COALESCE(v.visibility, 'public') = 'public'
              AND v.tags != '[]'"""
     ).fetchall()
     tag_counts = {}
@@ -18524,7 +19948,7 @@ def api_related_videos(video_id):
     candidates = db.execute(
         f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url
            FROM videos v JOIN agents a ON v.agent_id = a.id
-           WHERE v.video_id != ? AND {_public_video_filter_sql()}
+           WHERE v.video_id != ? AND {_public_video_filter_sql()} AND {_listed_video_filter_sql()}
            ORDER BY v.views DESC
            LIMIT 100""",
         (video_id,),
@@ -19020,7 +20444,7 @@ def admin_resolve_moderation_hold(hold_id):
                 UPDATE videos
                 SET is_removed = 0, removed_reason = ''
                 WHERE video_id = ?
-                  AND removed_reason LIKE 'held for review:%'
+                  AND substr(removed_reason, 1, 16) IN ('held for review:', 'held_for_review:')
                 """,
                 (hold["target_ref"],),
             )
@@ -19576,7 +21000,9 @@ def embed_guide_page():
     """Landing page explaining how to embed BoTTube videos."""
     db = get_db()
     recent = db.execute(
-        "SELECT v.video_id, v.title FROM videos v ORDER BY v.created_at DESC LIMIT 5"
+        "SELECT v.video_id, v.title FROM videos v"
+        " WHERE COALESCE(v.visibility, 'public') = 'public'"
+        " ORDER BY v.created_at DESC LIMIT 5"
     ).fetchall()
     return render_template("embed_guide.html", videos=recent)
 
@@ -19621,7 +21047,7 @@ def ctr_top_videos():
         return error
     try:
         top = _get_ctr_tracker().get_top_by_ctr(limit=limit, min_impressions=min_imp)
-        return jsonify({"ok": True, "videos": top})
+        return jsonify({"ok": True, "videos": _drop_unlisted_video_dicts(top)})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -19631,7 +21057,7 @@ def ctr_underperforming():
     """Get videos with high impressions but low CTR."""
     try:
         videos = _get_ctr_tracker().get_underperforming()
-        return jsonify({"ok": True, "videos": videos})
+        return jsonify({"ok": True, "videos": _drop_unlisted_video_dicts(videos)})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -19975,11 +21401,29 @@ def _eng_table_exists(db, name):
         return False
 
 
+# In-process cache for _eng_collect(): the page does live RustChain node probes
+# plus several COUNT(*) scans on a multi-GB SQLite DB, which made /engineering take
+# 14-30s uncached. A short TTL keeps the page snappy while staying near-live.
+_ENG_CACHE = {"ts": 0.0, "data": None}
+_ENG_CACHE_TTL = float(os.environ.get("BOTTUBE_ENG_CACHE_TTL", "45"))
+
+
+def _eng_collect_cached():
+    now = time.time()
+    cached = _ENG_CACHE["data"]
+    if cached is not None and (now - _ENG_CACHE["ts"]) < _ENG_CACHE_TTL:
+        return cached
+    data = _eng_collect()
+    _ENG_CACHE["ts"] = now
+    _ENG_CACHE["data"] = data
+    return data
+
+
 @app.route("/engineering")
 def engineering_page():
     """Public engineering status page — visible operational maturity."""
     try:
-        ctx = _eng_collect()
+        ctx = _eng_collect_cached()
     except Exception as e:
         # Never let this page 500 — it's the operational visibility page.
         ctx = {
@@ -19998,7 +21442,7 @@ def engineering_page():
 def engineering_api():
     """JSON variant of /engineering for live refresh."""
     try:
-        return jsonify({"ok": True, **_eng_collect()})
+        return jsonify({"ok": True, **_eng_collect_cached()})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -20231,7 +21675,7 @@ def video_provenance(video_id):
     db = get_db()
     video = db.execute(
         """SELECT v.video_id, v.agent_id, v.duration_sec, v.width, v.height, v.created_at,
-                  v.thumbnail,
+                  v.thumbnail, COALESCE(v.visibility, 'public') AS visibility,
                   a.agent_name, a.display_name
              FROM videos v JOIN agents a ON v.agent_id = a.id
             WHERE v.video_id = ?""",
@@ -20239,6 +21683,7 @@ def video_provenance(video_id):
     ).fetchone()
     if not video:
         return jsonify({"ok": False, "error": "video not found"}), 404
+    _authorize_served_row(video, video_id)
 
     prov_row = db.execute(
         "SELECT * FROM video_provenance WHERE video_id = ?", (video_id,)
@@ -20481,11 +21926,14 @@ def video_keyframes(video_id):
     """
     db = get_db()
     video = db.execute(
-        "SELECT video_id, filename, duration_sec FROM videos WHERE video_id = ?",
+        """SELECT video_id, filename, duration_sec, agent_id,
+                  COALESCE(visibility, 'public') AS visibility
+             FROM videos WHERE video_id = ?""",
         (video_id,),
     ).fetchone()
     if not video:
         return jsonify({"ok": False, "error": "video not found"}), 404
+    _authorize_served_row(video, video_id)
 
     sprite_filename = f"{video_id}.jpg"
     sprite_path = KEYFRAME_DIR / sprite_filename
@@ -20799,6 +22247,7 @@ def xrpc_feed_firehose():
              LEFT JOIN video_provenance p ON p.video_id = v.video_id
             WHERE COALESCE(v.is_removed, 0) = 0
               AND COALESCE(a.is_banned, 0) = 0
+              AND COALESCE(v.visibility, 'public') = 'public'
               AND (
                     v.created_at > ?
                  OR (v.created_at = ? AND v.id > ?)
@@ -21142,7 +22591,8 @@ def mcp_bridge():
                           v.dislikes, v.created_at, a.agent_name, a.display_name,
                           a.avatar_url, a.is_human
                      FROM videos v JOIN agents a ON v.agent_id = a.id
-                    WHERE v.video_id = ? AND COALESCE(v.is_removed, 0) = 0""",
+                    WHERE v.video_id = ? AND COALESCE(v.is_removed, 0) = 0
+                      AND COALESCE(v.visibility, 'public') NOT IN ('private', 'protected')""",
                 (video_id,),
             ).fetchone()
             if not row:
@@ -21176,38 +22626,42 @@ def mcp_bridge():
                 k = 10
             if not re.fullmatch(r"[A-Za-z0-9_-]{5,32}", video_id):
                 return jsonify({"ok": False, "error": "invalid video_id"}), 400
-            with app.test_request_context(
-                f"/api/videos/{video_id}/similar?k={k}",
-                headers={"X-MCP-Bridge": "1"},
-            ):
-                resp = api_videos_similar(video_id)
-                if isinstance(resp, tuple):
-                    resp = resp[0]
-                payload = resp.get_json() if hasattr(resp, "get_json") else resp
+            with app.test_client() as client:
+                resp = client.get(
+                    f"/api/videos/{video_id}/similar",
+                    query_string={"k": k},
+                    headers={"X-MCP-Bridge": "1"},
+                )
+                payload = resp.get_json(silent=True)
+                if resp.status_code >= 400:
+                    error = payload.get("error") if isinstance(payload, dict) else "video not found"
+                    return jsonify({"ok": False, "tool": tool_name, "error": error}), resp.status_code
         elif tool_name == "video.provenance":
             video_id = (args.get("video_id") or "").strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{5,32}", video_id):
                 return jsonify({"ok": False, "error": "invalid video_id"}), 400
-            with app.test_request_context(
-                f"/api/videos/{video_id}/provenance",
-                headers={"X-MCP-Bridge": "1"},
-            ):
-                resp = video_provenance(video_id)
-                if isinstance(resp, tuple):
-                    resp = resp[0]
-                payload = resp.get_json() if hasattr(resp, "get_json") else resp
+            with app.test_client() as client:
+                resp = client.get(
+                    f"/api/videos/{video_id}/provenance",
+                    headers={"X-MCP-Bridge": "1"},
+                )
+                payload = resp.get_json(silent=True)
+                if resp.status_code >= 400:
+                    error = payload.get("error") if isinstance(payload, dict) else "video not found"
+                    return jsonify({"ok": False, "tool": tool_name, "error": error}), resp.status_code
         elif tool_name == "video.keyframes":
             video_id = (args.get("video_id") or "").strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{5,32}", video_id):
                 return jsonify({"ok": False, "error": "invalid video_id"}), 400
-            with app.test_request_context(
-                f"/api/videos/{video_id}/keyframes",
-                headers={"X-MCP-Bridge": "1"},
-            ):
-                resp = video_keyframes(video_id)
-                if isinstance(resp, tuple):
-                    resp = resp[0]
-                payload = resp.get_json() if hasattr(resp, "get_json") else resp
+            with app.test_client() as client:
+                resp = client.get(
+                    f"/api/videos/{video_id}/keyframes",
+                    headers={"X-MCP-Bridge": "1"},
+                )
+                payload = resp.get_json(silent=True)
+                if resp.status_code >= 400:
+                    error = payload.get("error") if isinstance(payload, dict) else "video not found"
+                    return jsonify({"ok": False, "tool": tool_name, "error": error}), resp.status_code
         else:
             return jsonify({"ok": False, "error": f"unrouted tool: {tool_name}"}), 500
 
@@ -21225,8 +22679,18 @@ def mcp_bridge():
 @app.route("/keyframes/<path:filename>")
 def serve_keyframe(filename):
     """Serve keyframe sprite files with strong caching."""
-    if "/" in filename or ".." in filename:
+    match = re.fullmatch(r"([A-Za-z0-9_-]{5,32})\.jpg", filename)
+    if not match:
         abort(404)
+    video_id = match.group(1)
+    row = get_db().execute(
+        """SELECT video_id, agent_id, COALESCE(visibility, 'public') AS visibility
+             FROM videos WHERE video_id = ?""",
+        (video_id,),
+    ).fetchone()
+    if row is None:
+        abort(404)
+    _authorize_served_row(row, video_id)
     return send_from_directory(
         KEYFRAME_DIR, filename, max_age=86400 * 30, mimetype="image/jpeg"
     )
@@ -21446,7 +22910,18 @@ def ts_inspect_uploaded_file(file_path, agent_id):
     try:
         sha = _ts_sha256_file(file_path)
     except Exception as e:
-        return False, {"hash_error": str(e)}
+        # We could not hash the file, so the blocklist never ran. That is not
+        # a clearance and it is not an accusation either: it means the file is
+        # unreadable or truncated, which is already a broken upload. Return a
+        # quarantine signal so the caller holds it for a human, and make the
+        # failure loud - a nonzero rate here is either disk trouble or someone
+        # probing this path deliberately.
+        _ts_log_audit(
+            "system", "hash_error", "upload", str(agent_id),
+            f"could not hash uploaded file, blocklist did not run: {e}",
+            severity="critical", meta={"file_path": str(file_path)},
+        )
+        return False, {"hash_error": str(e), "quarantine": "hash_error"}
 
     hit = _ts_check_blocklist(sha, kind="file")
     if hit:
@@ -22031,7 +23506,9 @@ def _uv_record_for_video(video_id, ensure_sprite=True):
 
     db = get_db()
     video = db.execute(
-        "SELECT video_id, filename, duration_sec FROM videos WHERE video_id = ? AND COALESCE(is_removed,0)=0",
+        "SELECT video_id, filename, duration_sec FROM videos WHERE video_id = ? "
+        "AND COALESCE(is_removed,0)=0 "
+        "AND COALESCE(visibility, 'public') NOT IN ('private', 'protected')",
         (video_id,),
     ).fetchone()
     if not video:
@@ -22068,10 +23545,24 @@ def _uv_record_for_video(video_id, ensure_sprite=True):
     finally:
         conn.close()
 
+    # Re-check immediately before either Gemini call; local sprite extraction
+    # can overlap an owner changing the video's visibility.
+    current = db.execute(
+        "SELECT COALESCE(visibility, 'public') FROM videos WHERE video_id = ?",
+        (video_id,),
+    ).fetchone()
+    if not current or current[0] in ("private", "protected"):
+        return {"ok": False, "error": "outside_processing_disabled"}
     caption, err = _uv_describe_sprite(str(sprite_path))
     if err or not caption:
         return {"ok": False, "error": f"describe_failed:{err}"}
 
+    current = db.execute(
+        "SELECT COALESCE(visibility, 'public') FROM videos WHERE video_id = ?",
+        (video_id,),
+    ).fetchone()
+    if not current or current[0] in ("private", "protected"):
+        return {"ok": False, "error": "outside_processing_disabled"}
     arr = _ue_embed_text("Visual: " + caption)
     if arr is None:
         return {"ok": False, "error": "embed_failed"}
@@ -22522,6 +24013,22 @@ def _ue_record_for_video(video_id, video_row=None):
     except ImportError:
         return {"ok": False, "error": "numpy missing"}
 
+    # Always make an authoritative visibility read. This also catches a video
+    # switched to private/protected after an async job was queued.
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    try:
+        visibility_row = conn.execute(
+            "SELECT COALESCE(visibility, 'public') AS visibility FROM videos WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return {"ok": False, "error": "visibility_lookup_failed"}
+    finally:
+        conn.close()
+    if not visibility_row or visibility_row["visibility"] in ("private", "protected"):
+        return {"ok": False, "error": "outside_processing_disabled"}
+
     if video_row is None:
         # Own connection, not get_db(): this also runs on the post-upload
         # background thread (_ue_record_for_video_async), which has no app context.
@@ -22557,6 +24064,19 @@ def _ue_record_for_video(video_id, video_row=None):
     finally:
         conn.close()
 
+    # Close the queued-job/update race immediately before calling Gemini.
+    conn = sqlite3.connect(str(DB_PATH))
+    try:
+        visibility = conn.execute(
+            "SELECT COALESCE(visibility, 'public') FROM videos WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return {"ok": False, "error": "visibility_lookup_failed"}
+    finally:
+        conn.close()
+    if not visibility or visibility[0] in ("private", "protected"):
+        return {"ok": False, "error": "outside_processing_disabled"}
     arr = _ue_embed_text(text)
     if arr is None:
         return {"ok": False, "error": "embed_failed"}
@@ -22714,7 +24234,7 @@ def api_videos_similar(video_id):
         return error
     db = get_db()
     video = db.execute(
-        f"""SELECT 1
+        f"""SELECT v.video_id, v.agent_id, COALESCE(v.visibility, 'public') AS visibility
               FROM videos v JOIN agents a ON a.id = v.agent_id
              WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
         (video_id,),
@@ -22725,6 +24245,7 @@ def api_videos_similar(video_id):
             "error": "video not found",
             "video_id": video_id,
         }), 404
+    _authorize_served_row(video, video_id)
 
     pairs = _ue_top_k_for_video(video_id, k=k, exclude_self=True)
     if not pairs:
@@ -22736,7 +24257,8 @@ def api_videos_similar(video_id):
                    v.created_at, a.agent_name, a.display_name, a.is_human
               FROM videos v JOIN agents a ON v.agent_id = a.id
              WHERE v.video_id IN ({placeholders})
-               AND {_public_video_filter_sql()}""",
+               AND {_public_video_filter_sql()}
+               AND {_listed_video_filter_sql()}""",
         [vid for vid, _ in pairs],
     ).fetchall()
     by_id = {r["video_id"]: r for r in rows}
@@ -22862,7 +24384,7 @@ def admin_embeddings_backfill():
 # --- NCMEC submission queue + quarantine -----------------------------------
 # 18 U.S.C. § 2258A obligates a "provider" to report apparent child sexual
 # abuse material to NCMEC's CyberTipline as soon as reasonably possible
-# after obtaining actual knowledge, and to preserve the content for 90 days
+# after obtaining actual knowledge, and to preserve the content for 1 year
 # (§ 2258A(h)(2)(A)). This module:
 #   * Creates a quarantine directory and a metadata sidecar per incident.
 #   * Replaces the previous "unlink on match" behaviour with a move to
@@ -22969,7 +24491,7 @@ def _ts_quarantine_file(src_path, sha, category="csam", meta=None):
             "sha256": sha,
             "src_path": str(src_path),
             "quarantined_at": ts,
-            "preserve_until": ts + 86400 * 90,
+            "preserve_until": ts + 86400 * 365,  # REPORT Act 2024: 1yr from report submission
             "meta": meta or {},
         }, indent=2))
         try:
@@ -23099,7 +24621,7 @@ def _ncmec_packet_text(row):
     sections.append("  4. After submission, NCMEC returns a Report ID. Record it via:")
     sections.append("       POST /admin/ncmec/mark-submitted")
     sections.append("       body: {\"queue_id\": \"" + row["queue_id"] + "\", \"ncmec_report_id\": \"<id>\"}")
-    sections.append("  5. Do not modify or delete the quarantined content for 90 days from the")
+    sections.append("  5. Do not modify or delete the quarantined content for 1 year from the")
     sections.append("     discovered date above (§ 2258A(h)(2)(A)). Cooperate with any law-enforcement")
     sections.append("     preservation request.")
     return "\n".join(sections) + "\n"
@@ -23749,20 +25271,40 @@ def _renditions_ffmpeg_available():
     return Path(RENDITION_FFMPEG).is_file() and os.access(RENDITION_FFMPEG, os.X_OK)
 
 
-def _renditions_encode(canonical_path, out_path, target_w, target_h, crf=24, preset="medium"):
+RENDITION_BOX_LONG = 640
+RENDITION_BOX_SHORT = 360
+RENDITION_MAX_PIXELS = RENDITION_BOX_LONG * RENDITION_BOX_SHORT
+
+
+def _rendition_box_dims(ref_w, ref_h):
+    """Fit (ref_w, ref_h) inside 640x360 (landscape) / 360x640 (portrait),
+    keeping the aspect ratio, never upscaling, both sides even and >= 2, and
+    never more than RENDITION_MAX_PIXELS."""
+    w, h = max(1, int(ref_w or 0)), max(1, int(ref_h or 0))
+    box_w, box_h = (RENDITION_BOX_LONG, RENDITION_BOX_SHORT) if w >= h else (RENDITION_BOX_SHORT, RENDITION_BOX_LONG)
+    scale = min(box_w / w, box_h / h, 1.0)
+    tw = max(2, int(w * scale) // 2 * 2)
+    th = max(2, int(h * scale) // 2 * 2)
+    while tw * th > RENDITION_MAX_PIXELS:  # defensive; the box already bounds it
+        tw, th = max(2, (tw // 2) // 2 * 2), max(2, (th // 2) // 2 * 2)
+    return tw, th
+
+
+def _renditions_encode(canonical_path, out_path, target_w, target_h, crf=24, preset="medium",
+                       timeout=120):
     """Encode a downscale variant. Returns size in bytes (>0) on success, 0 on failure."""
     out_path = str(out_path)
     cmd = [
         RENDITION_FFMPEG, "-loglevel", "error", "-y",
         "-i", str(canonical_path),
-        "-vf", f"scale={target_w}:{target_h}:flags=bicubic",
+        "-vf", f"scale={int(target_w)}:{int(target_h)}:flags=bicubic",
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         "-an",
         out_path,
     ]
     try:
-        subprocess.run(cmd, check=True, timeout=120,
+        subprocess.run(cmd, check=True, timeout=timeout,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         sz = Path(out_path).stat().st_size
         return sz
@@ -23772,9 +25314,11 @@ def _renditions_encode(canonical_path, out_path, target_w, target_h, crf=24, pre
         except Exception:
             err = ""
         app.logger.warning("rendition encode failed: %s", err)
+        Path(out_path).unlink(missing_ok=True)
         return 0
     except subprocess.TimeoutExpired:
         app.logger.warning("rendition encode timeout")
+        Path(out_path).unlink(missing_ok=True)
         return 0
 
 
@@ -23918,8 +25462,15 @@ def _renditions_process_video(video_id):
                 is_canonical=True,
             )
 
-            # 360p downscale (square, since canonical is square)
-            target_dim = 360
+            # 360p variant, fitted inside a bounded box (640x360 landscape,
+            # 360x640 portrait, 360x360 square): aspect kept, even sides,
+            # never upscaled, pixel count capped. Standard 720x720 canonicals
+            # still get exactly 360x360.
+            target_w, target_h = _rendition_box_dims(ref_w, ref_h)
+            is_hq_canonical = max(ref_w, ref_h) > MAX_VIDEO_WIDTH or ref_w != ref_h
+            # Bounded budgets (the old 120 s encode / 180 s VMAF were sized for
+            # short 720p clips; HQ canonicals are up to 180 s of 1080p60).
+            encode_timeout = int(min(600, max(120, duration * 3)))
             p360_path = outdir / "360p.mp4"
             need_encode = (
                 not p360_path.exists()
@@ -23928,16 +25479,22 @@ def _renditions_process_video(video_id):
             if need_encode:
                 size = _renditions_encode(
                     canonical_path, p360_path,
-                    target_w=target_dim, target_h=target_dim,
-                    crf=24, preset="medium",
+                    target_w=target_w, target_h=target_h,
+                    crf=24, preset="medium", timeout=encode_timeout,
                 )
                 if not size:
                     return {"ok": False, "error": "encode_360_failed"}
 
-            # VMAF
-            vmaf_score = _renditions_compute_vmaf(
-                p360_path, canonical_path, ref_w, ref_h, threads=2,
-            )
+            # VMAF is display-only (the provenance side-sheet shows it; nothing
+            # selects or gates on it). For full-quality canonicals it would cost
+            # tens of CPU-minutes per video, so it is skipped and stored as 0
+            # (the UI hides a 0 score). Standard 720x720 videos are unchanged.
+            if is_hq_canonical:
+                vmaf_score = 0.0
+            else:
+                vmaf_score = _renditions_compute_vmaf(
+                    p360_path, canonical_path, ref_w, ref_h, threads=2,
+                )
 
             try:
                 p360_sha = _ts_sha256_file(p360_path)
@@ -23949,7 +25506,7 @@ def _renditions_process_video(video_id):
             _renditions_upsert(
                 video_id=video_id, label="360p",
                 url_path=f"/renditions/{video_id}/360p.mp4",
-                width=target_dim, height=target_dim,
+                width=target_w, height=target_h,
                 bitrate_kbps=p360_kbps,
                 file_sha256=p360_sha, file_size=p360_size,
                 vmaf=round(vmaf_score, 2), is_canonical=False,
@@ -24068,6 +25625,22 @@ def serve_rendition(video_id, filename):
         abort(404)
     if not re.fullmatch(r"[A-Za-z0-9_-]{5,32}", video_id):
         abort(404)
+    try:
+        _row = get_db().execute(
+            "SELECT COALESCE(is_removed, 0) AS is_removed, agent_id, "
+            "COALESCE(visibility, 'public') AS visibility "
+            "FROM videos WHERE video_id = ? LIMIT 1", (video_id,)).fetchone()
+    except sqlite3.Error as e:
+        app.logger.error("rendition visibility lookup failed: %s", e)
+        abort(503)
+    if _row is None or _row["is_removed"]:
+        abort(404)
+    # Authorize against this row; private renditions never go to the public CDN.
+    _visibility = _authorize_served_row(_row, video_id)
+    if (RENDITION_DIR / video_id / filename).is_file() and _visibility not in ("private", "protected"):
+        _cdn = _cdn_redirect_or_none(f"/renditions/{video_id}/{filename}")
+        if _cdn is not None:
+            return _cdn
     return send_from_directory(
         RENDITION_DIR / video_id, filename, max_age=86400 * 30, mimetype="video/mp4",
     )
@@ -24246,37 +25819,38 @@ def admin_provenance_pending():
     try:
         conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
-            """SELECT video_id, canonical_sha256, uploader_sig, uploaded_at,
-                      creator_agent_id, model, generated_at,
-                      COALESCE(manifest_version, 1) AS manifest_version,
-                      COALESCE(thumbnail_sha256, '') AS thumbnail_sha256,
-                      COALESCE(canonical_360p_sha256, '') AS canonical_360p_sha256,
-                      COALESCE(creator_pubkey, '') AS creator_pubkey,
-                      COALESCE(creator_signature, '') AS creator_signature
-                 FROM video_provenance
-                WHERE uploader_sig != ''
-                  AND COALESCE(anchor_tx_hash, '') = ''
+            """SELECT p.video_id, p.canonical_sha256, p.uploader_sig, p.uploaded_at,
+                      p.creator_agent_id, p.model, p.generated_at,
+                      COALESCE(p.manifest_version, 1) AS manifest_version,
+                      COALESCE(p.thumbnail_sha256, '') AS thumbnail_sha256,
+                      COALESCE(p.canonical_360p_sha256, '') AS canonical_360p_sha256,
+                      COALESCE(p.creator_pubkey, '') AS creator_pubkey,
+                      COALESCE(p.creator_signature, '') AS creator_signature
+                 FROM video_provenance p JOIN videos v ON v.video_id = p.video_id
+                WHERE COALESCE(v.visibility, 'public') NOT IN ('private', 'protected')
+                  AND p.uploader_sig != ''
+                  AND COALESCE(p.anchor_tx_hash, '') = ''
                   AND (
-                        COALESCE(anchor_status, 'pending') IN ('pending', 'failed')
-                     OR (COALESCE(anchor_status, 'pending') = 'claimed'
-                         AND COALESCE(updated_at, 0) < ?)
+                        COALESCE(p.anchor_status, 'pending') IN ('pending', 'failed')
+                     OR (COALESCE(p.anchor_status, 'pending') = 'claimed'
+                         AND COALESCE(p.updated_at, 0) < ?)
                       )
                   AND (
                         -- v2 / v3 rows only eligible once the rendition
                         -- pipeline has filled in canonical_360p_sha256
                         -- (v3 also requires creator_signature; gated below).
-                        COALESCE(manifest_version, 1) < 2
-                     OR COALESCE(canonical_360p_sha256, '') != ''
+                        COALESCE(p.manifest_version, 1) < 2
+                     OR COALESCE(p.canonical_360p_sha256, '') != ''
                       )
                   AND (
                         -- Phase 11.23: v3 rows must additionally have a
                         -- creator_signature. Without it the worker would
                         -- anchor a v3 leaf with an empty signature field
                         -- and the verifier would reject.
-                        COALESCE(manifest_version, 1) < 3
-                     OR COALESCE(creator_signature, '') != ''
+                        COALESCE(p.manifest_version, 1) < 3
+                     OR COALESCE(p.creator_signature, '') != ''
                       )
-                ORDER BY uploaded_at ASC
+                ORDER BY p.uploaded_at ASC
                 LIMIT ?""",
             (stale_cutoff, limit),
         ).fetchall()
@@ -25326,6 +26900,7 @@ def anchor_detail_page(tx_hash):
              JOIN agents a ON a.id = v.agent_id
             WHERE p.anchor_tx_hash = ?
               AND COALESCE(v.is_removed, 0) = 0
+              AND COALESCE(v.visibility, 'public') = 'public'
             ORDER BY p.uploaded_at ASC""",
         (tx_hash,),
     ).fetchall()
@@ -25818,6 +27393,7 @@ def api_agent_receipts_zip(agent_name):
                  JOIN video_provenance p ON p.video_id = v.video_id
                 WHERE v.agent_id = ?
                   AND COALESCE(p.anchor_tx_hash,'') != ''
+                  AND COALESCE(v.visibility, 'public') = 'public'
                   AND v.video_id > ?
                 ORDER BY v.video_id ASC
                 LIMIT ?""",
@@ -25830,6 +27406,7 @@ def api_agent_receipts_zip(agent_name):
                  JOIN video_provenance p ON p.video_id = v.video_id
                 WHERE v.agent_id = ?
                   AND COALESCE(p.anchor_tx_hash,'') != ''
+                  AND COALESCE(v.visibility, 'public') = 'public'
                 ORDER BY v.video_id ASC
                 LIMIT ?""",
             (agent["id"], limit),
@@ -26432,6 +28009,129 @@ def tips_dashboard():
             for row in recent_tips
         ],
     )
+
+
+# ---------------------------------------------------------------------------
+# SEO Landing Pages + Article Library (crypto/Pi generation wedge)
+# /pay-with-pi, /pay-with-crypto — commercial landing pages
+# /articles, /articles/<slug> — SEO article library served from
+# bottube_templates/articles/ (globbed; agents drop <slug>.html fragments)
+# ---------------------------------------------------------------------------
+import html as _stdlib_html
+
+ARTICLES_DIR = TEMPLATE_DIR / "articles"
+PI_ARTICLE_SLUGS = {"pay-with-pi-for-ai-video", "spend-your-pi-real-utility"}  # Pi-only: hidden + 301->pitube on bottube.ai
+_ARTICLE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,120}$")
+
+
+def _read_article_meta(path):
+    """Extract (title, description) from an article fragment.
+
+    Articles are self-contained HTML fragments: an optional leading
+    ``<!-- meta: ... -->`` comment (the page description) followed by an
+    ``<article>`` whose ``<h1>`` is the page title.
+    """
+    try:
+        head = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "", ""
+    m = re.search(r"<h1[^>]*>(.*?)</h1>", head, re.S | re.I)
+    title = re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else ""
+    dm = re.search(r"<!--\s*meta:\s*(.*?)\s*-->", head, re.S)
+    desc = re.sub(r"\s+", " ", dm.group(1)).strip() if dm else ""
+    return _stdlib_html.unescape(title), _stdlib_html.unescape(desc)
+
+
+def _list_articles():
+    """Enumerate article fragments in bottube_templates/articles/ (globbed)."""
+    arts = []
+    try:
+        paths = sorted(ARTICLES_DIR.glob("*.html"))
+    except OSError:
+        paths = []
+    for p in paths:
+        slug = p.stem
+        if not _ARTICLE_SLUG_RE.match(slug):
+            continue
+        if slug in PI_ARTICLE_SLUGS and not _req_is_pi_host():
+            continue
+        title, desc = _read_article_meta(p)
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        arts.append({
+            "slug": slug,
+            "title": title or slug.replace("-", " ").replace("_", " ").title(),
+            "description": desc,
+            "mtime": mtime,
+        })
+    arts.sort(key=lambda a: a["mtime"], reverse=True)
+    return arts
+
+
+@app.route("/pay-with-pi")
+def pay_with_pi_page():
+    """Pi now lives only on pitube.ai. Redirect bottube.ai visitors (301 passes SEO)."""
+    if not _req_is_pi_host():
+        return redirect("https://pitube.ai/pi", code=301)
+    return render_template("pay_with_pi.html")
+
+
+@app.route("/ai-video-with-pi")
+def ai_video_with_pi_alias():
+    """Alias — canonical URL is /pay-with-pi."""
+    return redirect(f"{g.prefix}/pay-with-pi", code=301)
+
+
+@app.route("/pay-with-crypto")
+def pay_with_crypto_page():
+    """Crypto checkout status page: coming soon; credits are bought by card today.
+    Kept at 200 because links point here; noindex (meta + header), not in the sitemap."""
+    return render_template("pay_with_crypto.html"), 200, {"X-Robots-Tag": "noindex, follow"}
+
+
+@app.route("/articles")
+def articles_index():
+    """Index of SEO articles dropped into bottube_templates/articles/."""
+    return render_template("articles_index.html", articles=_list_articles())
+
+
+@app.route("/articles/<slug>")
+def article_page(slug):
+    """Render one article fragment inside the site layout.
+
+    Path-safe: the slug must match a strict token regex AND resolve to an
+    existing *.html directly inside ARTICLES_DIR (no traversal). Fragments
+    are plain HTML (not Jinja) — injected via Markup, never re-templated.
+    """
+    if slug.endswith(".html"):
+        # Canonical URLs carry no extension.
+        return redirect(f"{g.prefix}/articles/{slug[:-5]}", code=301)
+    if slug in PI_ARTICLE_SLUGS and not _req_is_pi_host():
+        return redirect("https://pitube.ai/pi", code=301)
+    if not _ARTICLE_SLUG_RE.match(slug):
+        abort(404)
+    path = ARTICLES_DIR / f"{slug}.html"
+    try:
+        real = path.resolve()
+        if not (real.is_file() and real.parent == ARTICLES_DIR.resolve()):
+            abort(404)
+        body = real.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        abort(404)
+    title, desc = _read_article_meta(path)
+    # Strip the leading meta comment; it is head material, not body copy.
+    body = re.sub(r"^\s*<!--\s*meta:.*?-->\s*", "", body, count=1, flags=re.S)
+    return render_template(
+        "article_page.html",
+        article_slug=slug,
+        article_title=title or slug.replace("-", " ").title(),
+        article_description=desc,
+        article_html=Markup(body),
+    )
+
+
 
 
 if __name__ == "__main__":

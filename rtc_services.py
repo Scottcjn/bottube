@@ -31,9 +31,8 @@ log = logging.getLogger("bottube.rtc_services")
 
 rtc_services_bp = Blueprint("rtc_services", __name__)
 
-# Single source of truth for the RTC/USD reference (holder-scaled; $0.15 since
-# passing 1,500 wallet holders). An internal accounting unit, not a price.
-RTC_USD = 0.15
+# RTC is an experimental in-platform credit with no cash value and no off-ramp,
+# so no USD equivalent is shown anywhere (Scott, 2026-12-04).
 
 # ---------------------------------------------------------------------------
 # Service Catalog
@@ -310,14 +309,11 @@ def init_app(app, db_path):
                 "name": svc["name"],
                 "description": svc.get("description", ""),
                 "price_rtc": svc["price_rtc"],
-                "price_usd_approx": round(svc["price_rtc"] * RTC_USD, 2),
                 "ttl_hours": round(svc["token_ttl_sec"] / 3600, 1),
                 "uses": svc.get("uses_total", 1),
             })
         return jsonify({
             "services": services,
-            "rtc_reference_rate": RTC_USD,
-            "currency": "USD",
             "note": "Pay with RTC. Need RTC? Top up at /credits",
         })
 
@@ -354,6 +350,8 @@ def init_app(app, db_path):
 
         svc = SERVICE_CATALOG[service_key]
         total_cost = svc["price_rtc"] * quantity
+        if total_cost <= 0:
+            return jsonify({"error": "Invalid purchase amount"}), 400
 
         # Fast-fail on the balance we already read. This is only a courtesy
         # check -- `agent` was SELECTed earlier in the request, so the value is
@@ -577,12 +575,11 @@ a { color: #e8a838; }
 <p>Pay with RTC — the token earned by real hardware operators.</p>
 """
         for key, svc in SERVICE_CATALOG.items():
-            usd = round(svc["price_rtc"] * RTC_USD, 2)
             html += f"""
 <div class="card">
     <h3>{svc['name']}</h3>
     <p>{svc.get('description', '')}</p>
-    <div class="price">{svc['price_rtc']} RTC <span class="usd">(~${usd} USD)</span></div>
+    <div class="price">{svc['price_rtc']} RTC</div>
     <p>{svc.get('uses_total', 1)} use(s) · Valid for {round(svc['token_ttl_sec']/3600, 1)} hours</p>
     <a class="cta" href="/api/rtc/services">API: POST /api/rtc/pay</a>
 </div>"""

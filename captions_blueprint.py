@@ -422,8 +422,25 @@ def _caption_provider():
     return None
 
 
+def _video_allows_outside_processing(video_id: str) -> bool:
+    """Fail closed: only public and unlisted videos may reach speech APIs."""
+    try:
+        with _connect_db() as db:
+            row = db.execute(
+                "SELECT COALESCE(visibility, 'public') AS visibility "
+                "FROM videos WHERE video_id = ?",
+                (video_id,),
+            ).fetchone()
+        return bool(row and row["visibility"] not in ("private", "protected"))
+    except sqlite3.Error as exc:
+        log.warning("Caption visibility lookup failed for %s: %s", video_id, exc)
+        return False
+
+
 def generate_captions_for_video(video_id: str, video_path: str) -> bool:
     """Generate captions and store both VTT and SRT tracks."""
+    if not _video_allows_outside_processing(video_id):
+        return False
     provider = _caption_provider()
     if not provider:
         return False
@@ -433,6 +450,10 @@ def generate_captions_for_video(video_id: str, video_path: str) -> bool:
         return False
 
     try:
+        # Re-check immediately before the outbound provider call in case the
+        # owner changed visibility while local audio extraction was running.
+        if not _video_allows_outside_processing(video_id):
+            return False
         if provider == "whisper":
             result = _speech_to_text_whisper(audio_path)
             cues = _whisper_segments_to_cues(result.get("segments", []))
@@ -481,7 +502,7 @@ def generate_captions_for_video(video_id: str, video_path: str) -> bool:
 
 def generate_captions_async(video_id: str, video_path: str) -> None:
     """Fire-and-forget captions generation."""
-    if not _caption_provider():
+    if not _caption_provider() or not _video_allows_outside_processing(video_id):
         return
     thread = threading.Thread(
         target=generate_captions_for_video,
@@ -606,5 +627,41 @@ def search_captions():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    video_ids = find_caption_video_ids(query, limit=limit)
+    video_ids = _drop_hidden_video_ids(find_caption_video_ids(query, limit=limit))
     return jsonify({"query": query, "count": len(video_ids), "video_ids": video_ids})
+
+
+def _authoritative_video_db():
+    """The server's own video DB (not this module's side-DB guess)."""
+    import sqlite3 as _sqlite3
+    path_fn = current_app.config.get("BOTTUBE_VIDEO_DB_PATH_FN")
+    if path_fn is None:
+        raise _sqlite3.OperationalError("authoritative video DB not configured")
+    db = _sqlite3.connect(path_fn())
+    db.row_factory = _sqlite3.Row
+    return db
+
+
+def _drop_hidden_video_ids(video_ids):
+    """ALLOW-list: keep only ids of existing, public, non-removed videos whose
+    uploader is not banned. Any database or schema error returns [] (closed)."""
+    ids = [v for v in dict.fromkeys(video_ids or []) if isinstance(v, str) and v]
+    if not ids:
+        return []
+    try:
+        db = _authoritative_video_db()
+        try:
+            rows = db.execute(
+            "SELECT v.video_id FROM videos v JOIN agents a ON v.agent_id = a.id"
+            f" WHERE v.video_id IN ({','.join('?' for _ in ids)})"
+            " AND COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0"
+            " AND COALESCE(v.visibility, 'public') = 'public'",
+                ids,
+            ).fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        log.warning("Caption search visibility allow-list failed: %s", exc)
+        return []
+    allowed = {row[0] for row in rows}
+    return [vid for vid in ids if vid in allowed]
