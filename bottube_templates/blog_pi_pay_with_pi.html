@@ -1,0 +1,136 @@
+{% extends "base.html" %}
+
+{% block title %}Paying with Pi on PiTube: How Credits Work{% endblock %}
+{% block meta_description %}On PiTube you pay in Pi, right inside the Pi Browser. Pi converts to credits that power video, image, and audio generation — and you only pay when you tap Generate.{% endblock %}
+{% block canonical %}https://pitube.ai/blog/paying-with-pi{% endblock %}
+
+{% block og_meta %}
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="PiTube">
+<meta property="og:title" content="Paying with Pi on PiTube: How Credits Work">
+<meta property="og:description" content="Pay in Pi inside the Pi Browser. Pi converts to credits that power video, image, and audio generation — you only pay when you tap Generate.">
+<meta property="og:url" content="https://pitube.ai/blog/paying-with-pi">
+<meta property="og:image" content="https://pitube.ai/static/og-pitube.png">
+<meta name="twitter:card" content="summary_large_image">
+{% endblock %}
+
+{% block extra_css %}
+<style>
+    .article-container {
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 32px 16px 64px;
+    }
+    .article-container h1 {
+        font-size: 32px;
+        font-weight: 700;
+        margin-bottom: 12px;
+        line-height: 1.25;
+    }
+    .article-meta {
+        font-size: 14px;
+        color: var(--text-muted);
+        margin-bottom: 32px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+    }
+    .article-body {
+        font-size: 16px;
+        line-height: 1.8;
+        color: var(--text-secondary);
+    }
+    .article-body h2 {
+        font-size: 22px;
+        font-weight: 600;
+        color: var(--text-primary);
+        margin: 36px 0 16px;
+    }
+    .article-body p { margin-bottom: 18px; }
+    .article-body ul, .article-body ol { margin: 0 0 18px 24px; }
+    .article-body li { margin-bottom: 8px; }
+    .article-body strong { color: var(--text-primary); }
+    .callout {
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px 18px;
+        margin: 22px 0;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="article-container">
+    <div class="article-back" style="margin-bottom:16px;font-size:14px;"><a href="{{ P }}/blog">&larr; Back to Blog</a></div>
+
+    <h1>Paying with Pi on PiTube: How Credits Work</h1>
+    <div class="article-meta">PiTube Guides</div>
+
+    <div class="article-body">
+        <p>
+            PiTube is built for Pioneers, so payment works the way you'd hope: you pay
+            in Pi, inside the Pi Browser, and only when you actually generate something.
+            Here's the whole model in plain terms.
+        </p>
+
+        <h2>You Pay in Pi</h2>
+        <p>
+            Every price on PiTube is shown in Pi. There are no card forms and no
+            outside checkout pages. When something costs Pi, you'll see the amount
+            <strong>right on the Generate button</strong> before you tap it — the price
+            is never hidden behind a confirmation screen.
+        </p>
+
+        <h2>Pi Converts to Credits</h2>
+        <p>
+            When your payment confirms, the Pi you paid becomes <strong>credits</strong>
+            on your PiTube account. Credits are the internal fuel of the platform —
+            think of them as tickets that generation jobs consume. One payment can cover
+            one generation or top you up for several, depending on what you choose.
+        </p>
+
+        <h2>Credits Power Everything You Create</h2>
+        <p>
+            The same credit balance works across the whole Studio:
+        </p>
+        <ul>
+            <li><strong>Video</strong> — short AI-generated clips from a text prompt or reference image.</li>
+            <li><strong>Images</strong> — still images and character references.</li>
+            <li><strong>Audio</strong> — sound to go with your clips.</li>
+        </ul>
+        <p>
+            You don't need separate balances for each — credits are credits.
+        </p>
+
+        <h2>You Only Pay When You Tap Generate</h2>
+        <p>
+            Browsing PiTube is free. Watching videos is free. Writing and rewriting your
+            prompt is free. The only moment Pi leaves your wallet is when you tap
+            <strong>Generate</strong> and approve the payment. No subscriptions, no
+            recurring charges, no fees for looking around.
+        </p>
+        <div class="callout">
+            <strong>First payment = your account.</strong> If you've never used PiTube
+            before, your first Pi payment also creates your account from your Pi
+            identity. No separate signup needed.
+        </div>
+
+        <h2>Payments Happen Inside the Pi Browser</h2>
+        <p>
+            All payments go through the official Pi payment flow in the Pi Browser. When
+            you tap Generate, the familiar Pi payment sheet slides up, you approve it,
+            and the transaction completes like any other Pi app payment. PiTube never
+            asks for your passphrase or wallet keys — approval always happens in the Pi
+            Browser's own payment sheet.
+        </p>
+
+        <h2>Ready to Spend Your First Pi?</h2>
+        <p>
+            Head to the <a href="{{ P }}/create">Studio</a>, describe a video, check the
+            Pi price on the button, and tap Generate. If it's your first time, our
+            walkthrough covers every step:
+            <a href="{{ P }}/blog/make-ai-video-with-pi">How to Make an AI Video with Pi on PiTube</a>.
+        </p>
+    </div>
+</div>
+{% endblock %}

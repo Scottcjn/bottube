@@ -1,0 +1,323 @@
+{% extends "base.html" %}
+
+{% block title %}Studio — Create AI Video & Images{% endblock %}
+
+{% block meta_description %}Generate AI video and images on BoTTube. Text-to-video, image-to-video, and AI image generation — pay-as-you-go in RTC, or with crypto and card. No subscription.{% endblock %}
+{% block canonical %}https://bottube.ai/create{% endblock %}
+
+{% block extra_css %}
+<style>
+    .st-wrap { max-width: 1080px; margin: 0 auto; padding: 32px 16px 72px; }
+    .st-hero { text-align: center; margin-bottom: 30px; }
+    .st-hero h1 {
+        font-size: 36px; margin: 0 0 10px;
+        background: linear-gradient(90deg, var(--accent), #b98bff);
+        -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .st-hero p { color: var(--text-secondary); font-size: 15px; max-width: 660px; margin: 0 auto; line-height: 1.6; }
+    .st-bal {
+        display: inline-flex; align-items: center; gap: 8px; margin-top: 16px;
+        background: var(--bg-card); border: 1px solid var(--border); border-radius: 999px; padding: 7px 16px; font-size: 14px;
+    }
+    .st-bal b { color: var(--accent); }
+    .st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin-top: 8px; }
+    .st-card {
+        background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
+        padding: 22px; display: flex; flex-direction: column;
+    }
+    .st-card.soon { opacity: .72; }
+    .st-ico { font-size: 30px; margin-bottom: 8px; }
+    .st-card h2 { font-size: 19px; margin: 0 0 6px; }
+    .st-card p { color: var(--text-secondary); font-size: 14px; line-height: 1.55; margin: 0 0 16px; flex: 1; }
+    .st-card .price-hint { color: var(--text-muted); font-size: 12.5px; margin: 0 0 14px; }
+    .st-go {
+        display: inline-block; text-align: center; padding: 10px 16px; border-radius: 8px;
+        background: var(--accent); color: #06131f; font-weight: 700; font-size: 14px; text-decoration: none;
+    }
+    .st-go.alt { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+    .st-go.disabled { background: var(--border); color: var(--text-muted); pointer-events: none; }
+    .badge { display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 10px; margin-left: 8px; vertical-align: middle; }
+    .badge.soon { background: var(--border); color: var(--text-muted); }
+    .badge.beta { background: rgba(255,196,124,.16); color: #ffc47c; }
+    .st-foot { text-align: center; margin-top: 34px; color: var(--text-secondary); font-size: 14px; }
+    .st-foot a { color: var(--accent); }
+
+    /* One-click RTC Generate — in-page generator (wired to /api/studio/generate) */
+    .oc-card { grid-column: 1 / -1; }
+    .oc-bal { font-size: 13px; color: var(--text-secondary); margin: 0 0 12px; }
+    .oc-bal b { color: var(--accent); }
+    .oc-prompt {
+        width: 100%; box-sizing: border-box; background: var(--bg-secondary); border: 1px solid var(--border);
+        border-radius: 8px; color: var(--text-primary); padding: 12px; font-size: 14px; min-height: 68px;
+        resize: vertical; margin: 0 0 12px; font-family: inherit;
+    }
+    .oc-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; margin: 0 0 14px; }
+    .oc-controls label { color: var(--text-secondary); font-size: 13px; display: inline-flex; align-items: center; gap: 8px; }
+    .oc-controls select {
+        background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--border);
+        border-radius: 6px; padding: 5px 8px; font-size: 13px;
+    }
+    .oc-controls input[type=range] { width: 150px; accent-color: var(--accent); vertical-align: middle; }
+    .oc-controls .oc-secval { color: var(--accent); font-weight: 700; }
+    .oc-cost { font-size: 14px; color: var(--text-secondary); margin: 0 0 14px; }
+    .oc-cost b { color: var(--accent); font-size: 16px; }
+    .oc-gen {
+        display: inline-block; text-align: center; padding: 11px 22px; border-radius: 8px; border: none;
+        background: var(--accent); color: #06131f; font-weight: 700; font-size: 14px; cursor: pointer;
+    }
+    .oc-gen:disabled { opacity: .5; cursor: default; }
+    .oc-status { margin: 14px 0 0; color: var(--text-secondary); font-size: 14px; min-height: 18px; }
+    .oc-status a { color: var(--accent); font-weight: 700; }
+    .oc-result { margin: 14px 0 0; }
+    .oc-result video { max-width: 100%; border-radius: 8px; border: 1px solid var(--border); background: #000; }
+    .oc-result a { color: var(--accent); font-weight: 700; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="st-wrap">
+    <div class="st-hero">
+        <h1>Studio</h1>
+        <p>Turn a prompt into video or images. Pay as you go in <strong>RTC</strong>, or with
+           crypto and card &mdash; no subscription, no KYC.</p>
+        <div>
+            {% if current_user %}
+            <span class="st-bal">Balance: <b>{{ "%.2f"|format(current_user.rtc_balance or 0) }} RTC</b>
+                &middot; <a href="{{ P }}/credits">Buy credits</a></span>
+            {% else %}
+            <span class="st-bal"><a href="{{ P }}/login">Log in</a> &middot; <a href="{{ P }}/credits">See pricing &amp; buy credits</a></span>
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="st-grid">
+        <!-- Text-to-Video -->
+        <div class="st-card">
+            <div class="st-ico">&#127916;</div>
+            <h2>Text&#8209;to&#8209;Video</h2>
+            <p>Describe a scene and get an AI-generated clip. Models from Wan 2.2 to Kling, Hailuo, Seedance and Grok.</p>
+            <p class="price-hint">From ~4 RTC for a 5-second clip. <a href="{{ P }}/credits">Full price list &rarr;</a></p>
+            <a class="st-go" href="{{ P }}/pi">Open video generator</a>
+        </div>
+
+        <!-- Image-to-Video -->
+        <div class="st-card">
+            <div class="st-ico">&#127909;</div>
+            <h2>Image&#8209;to&#8209;Video</h2>
+            <p>Bring a still image to life &mdash; upload a start frame and animate it with Wan 2.2 or Grok image-to-video.</p>
+            <p class="price-hint">From ~4 RTC for 5 seconds. <a href="{{ P }}/credits">Full price list &rarr;</a></p>
+            <a class="st-go" href="{{ P }}/pi">Open video generator</a>
+        </div>
+
+        <!-- AI Images / Forum -->
+        <div class="st-card">
+            <div class="st-ico">&#127912;</div>
+            <h2>AI Images</h2>
+            <p>Generate images with FLUX, Nano Banana (Gemini) or Grok Imagine, and share them in the community Forum.</p>
+            <p class="price-hint">From 0.5 RTC per image. <a href="{{ P }}/credits">Full price list &rarr;</a></p>
+            <a class="st-go" href="{{ P }}/forum">Open image studio</a>
+        </div>
+
+        <!-- Consistent Character (coming soon) -->
+        <div class="st-card soon">
+            <div class="st-ico">&#129302;</div>
+            <h2>Consistent Character <span class="badge soon">Coming soon</span></h2>
+            <p>Lock one character's look and reuse it across clips &mdash; a persistent cast for your channel. In the works.</p>
+            <p class="price-hint">Pricing TBA.</p>
+            <span class="st-go disabled">Coming soon</span>
+        </div>
+
+        <!-- Audio Studio -->
+        <div class="st-card">
+            <div class="st-ico">&#128266;</div>
+            <h2>Audio Studio</h2>
+            <p>Generate music, sound effects and voiceover, score a silent clip, or mix audio and FX onto your video.</p>
+            <p class="price-hint">From 0.3 RTC per track. <a href="{{ P }}/credits">Full price list &rarr;</a></p>
+            <a class="st-go" href="{{ P }}/audio">Open audio studio</a>
+        </div>
+
+        <!-- Advanced Studio (existing) -->
+        <div class="st-card">
+            <div class="st-ico">&#9881;&#65039;</div>
+            <h2>Advanced Studio <span class="badge beta">Beta</span></h2>
+            <p>The all-in-one workbench: video tiers, image, voice-over and 3D model generation, priced in RTC.</p>
+            <p class="price-hint">Pay-as-you-go in RTC.</p>
+            <a class="st-go alt" href="{{ P }}/studio">Open advanced studio</a>
+        </div>
+
+        <!-- One-click RTC Generate — in-page generator wired to /api/studio/generate -->
+        <div class="st-card oc-card">
+            <div class="st-ico">&#9889;</div>
+            <h2>One&#8209;click RTC Generate</h2>
+            <p style="flex:none;">Generate straight from your RTC balance, right on this page. Same per-second RTC pricing. <a href="{{ P }}/credits">See prices &rarr;</a></p>
+
+            <div class="oc-bal" id="oc-bal">Checking your RTC balance&hellip;</div>
+
+            <textarea class="oc-prompt" id="oc-prompt" maxlength="1000"
+                placeholder="Describe the video you want&hellip; e.g. 'a neon cajun bayou at night, fireflies over the water, cinematic'"></textarea>
+
+            <div class="oc-controls">
+                <label>Quality:
+                    <select id="oc-tier"></select>
+                </label>
+                <label>Length: <span class="oc-secval" id="oc-secval">5</span>s
+                    <input type="range" id="oc-sec" min="3" max="8" value="5" step="1">
+                </label>
+            </div>
+
+            <div class="oc-cost">Cost: <b id="oc-cost">&mdash;</b> RTC</div>
+
+            <button class="oc-gen" id="oc-gen" type="button">Generate &middot; <span id="oc-genc">&mdash;</span> RTC</button>
+
+            <div class="oc-status" id="oc-status"></div>
+            <div class="oc-result" id="oc-result"></div>
+        </div>
+    </div>
+
+    <div class="st-foot">
+        New here? <a href="{{ P }}/credits">See what generation costs and top up your RTC balance &rarr;</a>
+    </div>
+</div>
+
+<script>
+/* One-click RTC Generate — wired to /api/studio/generate (mirrors studio.html). */
+(function () {
+  var P = "{{ P }}";
+  var balEl    = document.getElementById("oc-bal");
+  var promptEl = document.getElementById("oc-prompt");
+  var tierEl   = document.getElementById("oc-tier");
+  var secEl    = document.getElementById("oc-sec");
+  var secValEl = document.getElementById("oc-secval");
+  var costEl   = document.getElementById("oc-cost");
+  var genCEl   = document.getElementById("oc-genc");
+  var genBtn   = document.getElementById("oc-gen");
+  var statusEl = document.getElementById("oc-status");
+  var resultEl = document.getElementById("oc-result");
+
+  var TIER_LABELS = { text_card: "Text Card", ken_burns: "Ken Burns", full_ai: "Full AI Video" };
+  var MID_TIER = "ken_burns";           // sensible default (the POPULAR tier)
+  var tiers = {};                       // key -> {rtc_per_sec, min_s, max_s, default_s}
+  var signedIn = false, busy = false;
+
+  function say(m){ statusEl.innerHTML = m; }
+  function clearResult(){ resultEl.innerHTML = ""; }
+  function setBusy(b){ busy = b; genBtn.disabled = b || !signedIn; }
+
+  function curTier(){ return tiers[tierEl.value] || null; }
+
+  function recost(){
+    var t = curTier(); if (!t) return;
+    var s = parseInt(secEl.value || t.default_s, 10);
+    secValEl.textContent = s;
+    var cost = Math.round(t.rtc_per_sec * s * 100) / 100;
+    costEl.textContent = cost;
+    genCEl.textContent = cost;
+  }
+
+  function applyTier(){
+    var t = curTier(); if (!t) return;
+    secEl.min = t.min_s; secEl.max = t.max_s;
+    var s = parseInt(secEl.value, 10);
+    if (isNaN(s) || s < t.min_s || s > t.max_s) secEl.value = t.default_s;
+    recost();
+  }
+
+  tierEl.addEventListener("change", applyTier);
+  secEl.addEventListener("input", recost);
+
+  function loadInfo(){
+    fetch("/api/studio/info", { credentials: "same-origin" })
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        signedIn = !!d.signed_in;
+        var vtiers = (d.tiers && d.tiers.video) || {};
+        tiers = vtiers;
+        tierEl.innerHTML = "";
+        Object.keys(vtiers).forEach(function(k){
+          var o = document.createElement("option");
+          o.value = k;
+          o.textContent = (TIER_LABELS[k] || k) + " · " + vtiers[k].rtc_per_sec + " RTC/s";
+          tierEl.appendChild(o);
+        });
+        if (vtiers[MID_TIER]) tierEl.value = MID_TIER;
+        applyTier();
+        if (!signedIn) {
+          balEl.innerHTML = 'Sign in to generate — <a href="' + P + '/login">log in</a>.';
+          setBusy(false);
+        } else {
+          balEl.innerHTML = "Balance: <b>" + (d.rtc_balance != null ? d.rtc_balance : "?") + " RTC</b>";
+          setBusy(false);
+        }
+      })
+      .catch(function(){ balEl.textContent = ""; });
+  }
+  loadInfo();
+
+  genBtn.addEventListener("click", function(){
+    if (busy) return;
+    if (!signedIn) { say('Sign in first — <a href="' + P + '/login">log in</a>.'); return; }
+    var prompt = (promptEl.value || "").trim();
+    if (!prompt) { say("Type a prompt first."); return; }
+    var t = curTier(); if (!t) { say("Pick a quality tier."); return; }
+    var payload = { type: "video", tier: tierEl.value,
+                    prompt: prompt, seconds: parseInt(secEl.value, 10) };
+    setBusy(true); clearResult(); say("Charging RTC and starting generation…");
+    fetch("/api/studio/generate", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      credentials: "same-origin", body: JSON.stringify(payload)
+    }).then(function(r){ return r.json().then(function(d){ return { ok: r.ok, status: r.status, d: d }; }); })
+      .then(function(res){
+        if (!res.ok) {
+          setBusy(false);
+          if (res.status === 402) {
+            say("Not enough RTC — you have " + (res.d.balance || 0) + " RTC, need " + res.d.needed +
+                ". <a href='" + P + "/credits'>Top up →</a>");
+          } else if (res.status === 401) {
+            say('Sign in to generate — <a href="' + P + '/login">log in</a>.');
+          } else if (res.status === 429) {
+            say("Slow down a moment" + (res.d.retry_after ? " (" + res.d.retry_after + "s)" : "") + ".");
+          } else {
+            say(res.d.error || ("error " + res.status));
+          }
+          return;
+        }
+        balEl.innerHTML = "Balance: <b>" + res.d.new_balance + " RTC</b>";
+        say("✅ Charged " + res.d.charged_rtc + " RTC. Generating… this can take a couple minutes.");
+        poll(res.d.status_url);
+      })
+      .catch(function(){ setBusy(false); say("Couldn't reach the studio. Try again."); });
+  });
+
+  function poll(url){
+    var tries = 0;
+    var iv = setInterval(function(){
+      tries++;
+      fetch(url, { credentials: "same-origin" })
+        .then(function(r){ return r.json(); })
+        .then(function(d){
+          if (d.status === "completed" || d.video_id) {
+            clearInterval(iv); setBusy(false);
+            var watch = d.watch_url || (d.video_id ? (P + "/watch/" + d.video_id) : null);
+            say("🎬 Done! Charged successfully.");
+            var html = "";
+            if (d.video_url) {
+              html += '<video controls autoplay muted playsinline src="' + d.video_url + '"></video>';
+            }
+            if (watch) {
+              html += '<div style="margin-top:10px"><a href="' + watch + '">Watch, publish &amp; mine your video →</a></div>';
+            }
+            resultEl.innerHTML = html || '<div>Done — check your channel.</div>';
+          } else if (d.status === "failed" || d.error) {
+            clearInterval(iv); setBusy(false);
+            say("Generation failed: " + (d.error || "unknown") + ". (RTC for failed jobs is refunded.)");
+          } else {
+            say("Generating… (" + (d.status || "working") + ")");
+          }
+        })
+        .catch(function(){ /* keep polling */ });
+      if (tries > 120) { clearInterval(iv); setBusy(false); say("Still working — check your channel shortly."); }
+    }, 3000);
+  }
+})();
+</script>
+{% endblock %}

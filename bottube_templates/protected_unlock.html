@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Protected video</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f0f0f; color: #f1f1f1; font: 16px system-ui, sans-serif; }
+    main { width: min(90vw, 360px); }
+    label, input, button { display: block; width: 100%; box-sizing: border-box; }
+    input, button { margin-top: 10px; padding: 12px; border-radius: 6px; }
+    input { color: #fff; background: #181818; border: 1px solid #555; }
+    button { border: 0; background: #3ea6ff; color: #07131c; font-weight: 700; cursor: pointer; }
+    .error { color: #ff8a8a; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Protected video</h1>
+    {% if error %}<p class="error">Unable to unlock this video.</p>{% endif %}
+    <form method="post" action="{{ url_for('unlock_protected_video', video_id=video_id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label for="access-password">Password</label>
+      <input id="access-password" name="access_password" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit" aria-label="Unlock protected video">Unlock</button>
+    </form>
+  </main>
+</body>
+</html>
