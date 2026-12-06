@@ -108,3 +108,19 @@ def test_search_accepts_legacy_cat_parameter(client, registered_agent):
     html = response.get_data(as_text=True)
     assert "Needle Legacy Music" in html
     assert "Needle Legacy Tech" not in html
+
+
+def test_search_filters_wait_for_explicit_submit(client):
+    response = client.get("/search?q=Needle&category=music&sort=likes")
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    sidebar = html.split('aria-label="Search filters">', 1)[1].split("</aside>", 1)[0]
+    assert "this.form.submit()" not in sidebar
+    forms = re.findall(r'<form\b[^>]*>(.*?)</form>', sidebar, re.DOTALL)
+    assert len(forms) == 1
+    controls = forms[0]
+    assert 'name="q" value="Needle"' in controls
+    assert 'name="sort" value=' not in controls  # No stale hidden sort field.
+    assert 'type="radio"' in controls and 'name="sort"' in controls
+    assert 'type="checkbox"' in controls and 'name="category"' in controls
+    assert '<button type="submit"' in controls

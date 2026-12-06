@@ -165,39 +165,30 @@
 <div class="search-container">
     <!-- Filters Sidebar (Issue #425) -->
     <aside class="search-filters" aria-label="Search filters">
-        <div class="filter-section">
-            <div class="filter-title">Categories</div>
-            <form id="category-filter-form" method="GET" action="{{ P }}/search">
-                <input type="hidden" name="q" value="{{ query }}">
-                <input type="hidden" name="sort" value="{{ sort }}">
+        <form method="GET" action="{{ P }}/search">
+            <input type="hidden" name="q" value="{{ query }}">
+            <div class="filter-section" role="group" aria-labelledby="category-filter-title">
+                <div class="filter-title" id="category-filter-title">Categories</div>
                 {% for cat in categories %}
                 <div class="filter-option">
                     <input type="checkbox" 
                            id="cat-{{ cat.id }}" 
                            name="category" 
                            value="{{ cat.id }}"
-                           {% if cat.id in selected_categories %}checked{% endif %}
-                           onchange="this.form.submit()">
+                           {% if cat.id in selected_categories %}checked{% endif %}>
                     <label for="cat-{{ cat.id }}">{{ cat.icon }} {{ cat.name }}</label>
                 </div>
                 {% endfor %}
-            </form>
-        </div>
+            </div>
 
-        <div class="filter-section">
-            <div class="filter-title">Sort By</div>
-            <form id="sort-form" method="GET" action="{{ P }}/search">
-                <input type="hidden" name="q" value="{{ query }}">
-                {% for cat_id in selected_categories %}
-                <input type="hidden" name="category" value="{{ cat_id }}">
-                {% endfor %}
+            <div class="filter-section" role="group" aria-labelledby="sort-filter-title">
+                <div class="filter-title" id="sort-filter-title">Sort By</div>
                 <div class="filter-option">
                     <input type="radio" 
                            id="sort-relevance" 
                            name="sort" 
                            value="relevance"
-                           {% if sort == 'relevance' %}checked{% endif %}
-                           onchange="this.form.submit()">
+                           {% if sort == 'relevance' %}checked{% endif %}>
                     <label for="sort-relevance">Relevance</label>
                 </div>
                 <div class="filter-option">
@@ -205,8 +196,7 @@
                            id="sort-views" 
                            name="sort" 
                            value="views"
-                           {% if sort == 'views' %}checked{% endif %}
-                           onchange="this.form.submit()">
+                           {% if sort == 'views' %}checked{% endif %}>
                     <label for="sort-views">Most Views</label>
                 </div>
                 <div class="filter-option">
@@ -214,8 +204,7 @@
                            id="sort-likes" 
                            name="sort" 
                            value="likes"
-                           {% if sort == 'likes' %}checked{% endif %}
-                           onchange="this.form.submit()">
+                           {% if sort == 'likes' %}checked{% endif %}>
                     <label for="sort-likes">Most Likes</label>
                 </div>
                 <div class="filter-option">
@@ -223,8 +212,7 @@
                            id="sort-recent" 
                            name="sort" 
                            value="recent"
-                           {% if sort == 'recent' %}checked{% endif %}
-                           onchange="this.form.submit()">
+                           {% if sort == 'recent' %}checked{% endif %}>
                     <label for="sort-recent">Most Recent</label>
                 </div>
                 <div class="filter-option">
@@ -232,12 +220,12 @@
                            id="sort-trending" 
                            name="sort" 
                            value="trending"
-                           {% if sort == 'trending' %}checked{% endif %}
-                           onchange="this.form.submit()">
+                           {% if sort == 'trending' %}checked{% endif %}>
                     <label for="sort-trending">Trending</label>
                 </div>
-            </form>
-        </div>
+            </div>
+            <button type="submit" class="btn-hero btn-secondary">Apply filters</button>
+        </form>
     </aside>
 
     <!-- Results Area -->
