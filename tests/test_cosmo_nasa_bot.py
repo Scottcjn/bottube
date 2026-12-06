@@ -134,3 +134,26 @@ def test_check_draft_accepts_plain_roundings() -> None:
     assert cosmo_nasa_bot.check_draft(ok, facts) == ""
     wrong = dict(ok, description=ok["description"].replace("47 million", "4.7 million"))
     assert "4.7" in cosmo_nasa_bot.check_draft(wrong, facts)
+
+
+def test_nasa_key_never_in_request_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: List[str] = []
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> Any:
+            return []
+
+    def fake_get(url: str, **kwargs: Any) -> Resp:
+        seen.append(url + str(kwargs.get("params", "")))
+        assert kwargs["headers"]["X-Api-Key"] == "SECRET123"
+        return Resp()
+
+    monkeypatch.setattr(cosmo_nasa_bot, "NASA_API_KEY", "SECRET123")
+    monkeypatch.setattr(cosmo_nasa_bot.requests, "get", fake_get)
+    cosmo_nasa_bot.fetch_epic()
+    assert seen and not any("SECRET123" in u for u in seen)

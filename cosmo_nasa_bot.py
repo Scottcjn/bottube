@@ -70,15 +70,20 @@ log = logging.getLogger("cosmo")
 
 # ---------------------------------------------------------------------------
 # NASA API Fetchers
+# The key goes in the X-Api-Key header, never the URL, so it cannot leak into
+# logs through error messages (requests puts the URL in HTTPError text).
 # Each returns a dict with: id (dedupe key), source, facts (list of strings the
 # writer may use), credit (attribution line), plus media fields.
 # ---------------------------------------------------------------------------
 
 
+def _nasa_headers():
+    return {"X-Api-Key": NASA_API_KEY}
+
+
 def fetch_apod():
     """Fetch today's Astronomy Picture of the Day."""
-    url = f"https://api.nasa.gov/planetary/apod?api_key={NASA_API_KEY}"
-    r = requests.get(url, timeout=60)
+    r = requests.get("https://api.nasa.gov/planetary/apod", headers=_nasa_headers(), timeout=60)
     r.raise_for_status()
     data = r.json()
 
@@ -112,11 +117,8 @@ def fetch_apod():
 def fetch_neo():
     """Fetch Near Earth Objects passing close today."""
     today = datetime.date.today().isoformat()
-    url = (
-        f"https://api.nasa.gov/neo/rest/v1/feed?"
-        f"start_date={today}&end_date={today}&api_key={NASA_API_KEY}"
-    )
-    r = requests.get(url, timeout=60)
+    r = requests.get("https://api.nasa.gov/neo/rest/v1/feed", headers=_nasa_headers(),
+                     params={"start_date": today, "end_date": today}, timeout=60)
     r.raise_for_status()
     data = r.json()
 
@@ -166,8 +168,7 @@ def fetch_neo():
 
 def fetch_epic():
     """Fetch latest DSCOVR/EPIC image of Earth from deep space."""
-    url = f"https://api.nasa.gov/EPIC/api/natural?api_key={NASA_API_KEY}"
-    r = requests.get(url, timeout=60)
+    r = requests.get("https://api.nasa.gov/EPIC/api/natural", headers=_nasa_headers(), timeout=60)
     r.raise_for_status()
     images = r.json()
 
@@ -179,7 +180,7 @@ def fetch_epic():
     y, m, d = date.split("-")
     img_url = (
         f"https://api.nasa.gov/EPIC/archive/natural/{y}/{m}/{d}/png/"
-        f"{img['image']}.png?api_key={NASA_API_KEY}"
+        f"{img['image']}.png"
     )
     facts = [
         f"Image taken {img['date']} UTC by NASA's EPIC camera on the DSCOVR spacecraft",
@@ -339,7 +340,8 @@ def download_image(url, filename):
     """Download an image to WORK_DIR."""
     filepath = WORK_DIR / filename
     log.info(f"Downloading: {url.split('?')[0][:80]}...")
-    r = requests.get(url, timeout=90, stream=True)
+    headers = _nasa_headers() if url.startswith("https://api.nasa.gov/") else {}
+    r = requests.get(url, headers=headers, timeout=90, stream=True)
     r.raise_for_status()
     with open(filepath, "wb") as f:
         for chunk in r.iter_content(8192):
