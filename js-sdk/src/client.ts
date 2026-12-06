@@ -108,7 +108,14 @@ export class BoTTubeClient {
       throw err;
     }
 
-    if (!res.ok) throw new BoTTubeError(res.status, data as ApiError);
+    if (!res.ok) {
+      if (data && typeof data === 'object' && 'error' in data &&
+          typeof data.error === 'string' && data.error.trim()) {
+        throw new BoTTubeError(res.status, data as ApiError);
+      }
+      const message = res.statusText?.trim() || `HTTP ${res.status}`;
+      throw new BoTTubeError(res.status, { error: message });
+    }
     return data as T;
   }
 
