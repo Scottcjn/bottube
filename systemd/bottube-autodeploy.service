@@ -1,0 +1,10 @@
+[Unit]
+Description=BoTTube auto-deploy: run origin/main once CI is green
+After=network-online.target bottube.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+ExecStart=/usr/local/sbin/bottube-autodeploy
+TimeoutStartSec=15min
