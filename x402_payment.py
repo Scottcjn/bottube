@@ -14,14 +14,17 @@ How it works:
 3. Agent sends on-chain USDC payment
 4. Agent retries with X-PAYMENT header (tx hash)
 5. Server verifies, serves premium content
+
+Nano (XNO) can be offered as an extra network; see _nano_config().
 """
 
 import json
 import math
 import os
 import re
+import threading
 import time
-from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN, localcontext
 from functools import wraps
 
 import requests as http_requests
@@ -80,6 +83,21 @@ PRICING = {
 
 _payment_cache = {}
 CACHE_TTL = 3600
+
+# -- Optional Nano (XNO) network --
+# Off unless NANO_RPC (node RPC URL), BOTTUBE_NANO_ADDRESS (payee account)
+# and NANO_USD_RATE (USD per 1 XNO) are all set. Read per request so the
+# rail can be switched on or off without a code change.
+NANO_NETWORK = "nano"
+NANO_ASSET = "XNO"
+NANO_RAW_PER_XNO = Decimal(10) ** 30
+NANO_RPC_TIMEOUT = 10
+_NANO_ACCOUNT_RE = re.compile(r"^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$")
+_NANO_HASH_RE = re.compile(r"^[0-9A-F]{64}$")
+# Block hashes already accepted (upper-case). A Nano payment is single-use:
+# unlike the USDC cache, entries never expire while the process runs.
+_nano_used_hashes = set()
+_nano_lock = threading.Lock()
 
 
 def _normalize_network(network):
@@ -242,6 +260,157 @@ def _verify_evm_usdc_transfer(tx_hash, network, recipient):
         return None, f"verification_error:{str(exc)[:80]}"
 
 
+def _normalize_nano_account(account):
+    """Lower-case a Nano account and map the legacy xrb_ prefix to nano_."""
+    name = str(account or "").strip().lower()
+    if name.startswith("xrb_"):
+        name = "nano_" + name[4:]
+    return name
+
+
+def _nano_config():
+    """Return the Nano rail settings, or None when Nano is not fully configured."""
+    rpc_url = os.environ.get("NANO_RPC", "").strip()
+    payee = os.environ.get("BOTTUBE_NANO_ADDRESS", "").strip()
+    rate_text = os.environ.get("NANO_USD_RATE", "").strip()
+    if not (rpc_url and payee and rate_text):
+        return None
+    if not _NANO_ACCOUNT_RE.match(payee.lower()):
+        return None
+    try:
+        usd_rate = Decimal(rate_text)
+    except InvalidOperation:
+        return None
+    if not usd_rate.is_finite() or usd_rate <= 0:
+        return None
+    return {
+        "rpc_url": rpc_url,
+        "payee": _normalize_nano_account(payee),
+        "usd_rate": usd_rate,
+    }
+
+
+def _nano_quote_raw(usd_price, usd_rate) -> int:
+    """Quote a USD price in Nano raw (1 XNO = 10**30 raw), rounded up to whole raw."""
+    with localcontext() as ctx:
+        # Enough precision for the whole raw amount, and the division rounds
+        # up, so the ceiling below is never below the exact quote.
+        ctx.prec = 80
+        ctx.rounding = ROUND_CEILING
+        raw = Decimal(str(usd_price)) * NANO_RAW_PER_XNO / Decimal(usd_rate)
+        return int(raw.to_integral_value(rounding=ROUND_CEILING))
+
+
+def _nano_accept_entry(price, price_key):
+    """Return the Nano entry for a 402 answer, or None when Nano is off."""
+    config = _nano_config()
+    if config is None:
+        return None
+    return {
+        "scheme": "exact",
+        "network": NANO_NETWORK,
+        "asset": NANO_ASSET,
+        "amount_raw": str(_nano_quote_raw(price, config["usd_rate"])),
+        "recipient": config["payee"],
+        "description": "BoTTube API access: " + price_key,
+        "header_format": {
+            "tx_hash": "<64-hex hash of the send block>",
+            "network": NANO_NETWORK,
+            "recipient": config["payee"],
+        },
+    }
+
+
+def _nano_rpc(rpc_url, action, params, *, timeout=NANO_RPC_TIMEOUT):
+    """Issue an action to a Nano node RPC and return the JSON body, raising on error."""
+    payload = dict(params)
+    payload["action"] = action
+    resp = http_requests.post(rpc_url, json=payload, timeout=timeout)
+    if not resp.ok:
+        raise RuntimeError(f"rpc_http_{resp.status_code}")
+    body = resp.json()
+    if not isinstance(body, dict):
+        raise RuntimeError("rpc_bad_response")
+    if body.get("error"):
+        raise RuntimeError(str(body["error"]))
+    return body
+
+
+def _verify_nano_send(block_hash, payee, rpc_url):
+    """Verify a confirmed Nano send block to payee; returns (send, error)."""
+    if not _NANO_HASH_RE.match(block_hash or ""):
+        return None, "invalid_block_hash"
+
+    try:
+        info = _nano_rpc(rpc_url, "block_info", {"hash": block_hash, "json_block": "true"})
+        if str(info.get("confirmed", "")).lower() != "true":
+            return None, "block_not_confirmed"
+        if info.get("subtype") != "send":
+            return None, "block_not_send"
+        contents = info.get("contents")
+        if not isinstance(contents, dict):
+            return None, "block_contents_missing"
+        if _normalize_nano_account(contents.get("link_as_account")) != payee:
+            return None, "recipient_transfer_not_found"
+        amount_raw = int(str(info.get("amount", "")), 10)
+        return {
+            "tx_hash": block_hash,
+            "network": NANO_NETWORK,
+            "recipient": payee,
+            "from_addresses": [_normalize_nano_account(info.get("block_account"))],
+            "amount_raw": amount_raw,
+        }, None
+    except Exception as exc:
+        return None, f"verification_error:{str(exc)[:80]}"
+
+
+def _verify_nano_payment(receipt, expected_amount, config, *, request_fingerprint):
+    """Verify a Nano receipt: a single-use send block hash paying the quoted raw."""
+    block_hash = receipt["tx_hash"].upper()
+    if not _NANO_HASH_RE.match(block_hash):
+        return False, "invalid_block_hash", None
+
+    payee = config["payee"]
+    claimed_recipient = _normalize_nano_account(receipt["recipient"]) or payee
+    if claimed_recipient != payee:
+        return False, "recipient_mismatch", None
+
+    expected_raw = _nano_quote_raw(expected_amount, config["usd_rate"])
+
+    # Reserve the hash before calling the node so two concurrent requests
+    # cannot both spend the same block; released again if verification fails.
+    with _nano_lock:
+        if block_hash in _nano_used_hashes:
+            return False, "payment_already_consumed", None
+        _nano_used_hashes.add(block_hash)
+
+    try:
+        send, err = _verify_nano_send(block_hash, payee, config["rpc_url"])
+        if not err and send["amount_raw"] < expected_raw:
+            err = "insufficient_amount"
+    except Exception as exc:
+        send, err = None, f"verification_error:{str(exc)[:80]}"
+    if err:
+        with _nano_lock:
+            _nano_used_hashes.discard(block_hash)
+        return False, err, None
+
+    payment = {
+        "tx_hash": block_hash,
+        "network": NANO_NETWORK,
+        "currency": NANO_ASSET,
+        "recipient": payee,
+        "fingerprint": request_fingerprint,
+        "time": time.time(),
+        "amount_raw": send["amount_raw"],
+    }
+    print(
+        "[x402] Payment verified: %s... (%d raw %s on %s)"
+        % (block_hash[:16], payment["amount_raw"], NANO_ASSET, NANO_NETWORK)
+    )
+    return True, "verified", payment
+
+
 # -- Payment middleware --
 
 def require_payment(price_key):
@@ -261,7 +430,7 @@ def require_payment(price_key):
             )
 
             if not payment_header:
-                return jsonify({
+                body = {
                     "error": "payment_required",
                     "protocol": "x402",
                     "version": "1.0",
@@ -281,7 +450,20 @@ def require_payment(price_key):
                     },
                     "docs": "https://bottube.ai/x402",
                     "free_tier": "Use /api/* for free access (rate-limited)",
-                }), 402
+                }
+                nano_entry = _nano_accept_entry(price, price_key)
+                if nano_entry is not None:
+                    body["payment"]["accepts"] = [
+                        {
+                            "scheme": "exact",
+                            "network": network,
+                            "asset": PAYMENT_ASSET,
+                            "amount": str(price),
+                            "recipient": USDC_RECEIVING_ADDRESS,
+                        }
+                        for network in _supported_networks()
+                    ] + [nano_entry]
+                return jsonify(body), 402
 
             verified, reason, payment = _verify_payment(
                 payment_header,
@@ -303,7 +485,7 @@ def require_payment(price_key):
             if hasattr(resp, "headers"):
                 resp.headers["X-Payment-Verified"] = "true"
                 resp.headers["X-Payment-Amount"] = str(price)
-                resp.headers["X-Payment-Currency"] = PAYMENT_ASSET
+                resp.headers["X-Payment-Currency"] = payment.get("currency", PAYMENT_ASSET)
                 resp.headers["X-Payment-Network"] = payment["network"]
             return resp
         return wrapper
@@ -317,6 +499,16 @@ def _verify_payment(payment_data, expected_amount, *, request_fingerprint):
         receipt = _parse_payment_receipt(payment_data)
         tx_hash = receipt["tx_hash"]
         network = receipt["network"]
+
+        if network == NANO_NETWORK:
+            nano_config = _nano_config()
+            if nano_config is not None:
+                return _verify_nano_payment(
+                    receipt,
+                    expected_amount,
+                    nano_config,
+                    request_fingerprint=request_fingerprint,
+                )
 
         if network not in _supported_networks():
             return False, "unsupported_network:" + network, None
