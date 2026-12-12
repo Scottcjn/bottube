@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{ title }}</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b0d12; }
+    main { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 2vh 2vw; box-sizing: border-box; }
+    video { width: 100%; max-width: 1600px; max-height: 92vh; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; outline: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <video controls playsinline preload="metadata" aria-label="{{ title }}" src="{{ url_for('stream_video', video_id=video_id) }}"></video>
+  </main>
+</body>
+</html>

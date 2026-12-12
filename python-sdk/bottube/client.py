@@ -804,3 +804,310 @@ class BoTTubeClient:
             "reason": reason,
             "details": details
         })
+
+    # ── paid generation (RTC): Studio, Forum images, credits, drafts ──────
+    #
+    # Async renders (video / i2v / 3d) land as a *draft* — poll the status URL,
+    # optionally preview, then publish() to make the render public.
+
+    STUDIO_VIDEO_TIERS = ("text_card", "ken_burns", "full_ai")
+
+    @staticmethod
+    def _encode_image(image) -> str:
+        """Coerce a file path / raw bytes / base64 string into a base64 string."""
+        import base64
+        if isinstance(image, (bytes, bytearray)):
+            return base64.b64encode(bytes(image)).decode("ascii")
+        s = str(image)
+        if os.path.exists(s):
+            with open(s, "rb") as fh:
+                return base64.b64encode(fh.read()).decode("ascii")
+        return s
+
+    def studio_info(self) -> dict:
+        """Studio pricing tiers + (if authed) the caller's RTC balance. GET /api/studio/info."""
+        return self._request("GET", "/api/studio/info")
+
+    def generate_video(self, prompt: str, tier: str = "full_ai", seconds: int = 5,
+                       image=None, audio=None) -> dict:
+        """Generate a video, paying in RTC via BoTTube Studio.
+
+        Text-to-video when ``image`` is omitted; image-to-video (i2v) when a start
+        ``image`` (path / bytes / base64) is supplied. ``tier`` is the model/price
+        picker ("text_card" | "ken_burns" | "full_ai"); ``seconds`` the duration.
+        Returns an async job (draft) with ``job_id`` + ``status_url``.
+        """
+        if tier not in self.STUDIO_VIDEO_TIERS:
+            raise BoTTubeError(400, f"tier must be one of {self.STUDIO_VIDEO_TIERS}")
+        body = {"prompt": prompt, "seconds": seconds}
+        if audio is not None:
+            body["audio"] = audio
+        if image is not None:
+            body["type"] = "i2v"
+            body["image"] = self._encode_image(image)
+        else:
+            body["type"] = "video"
+            body["tier"] = tier
+        return self._request("POST", "/api/studio/generate", body)
+
+    def generate_video_from_image(self, prompt: str, image, seconds: int = 5, audio=None) -> dict:
+        """Image-to-video (i2v): animate a start ``image`` with a motion prompt."""
+        return self.generate_video(prompt, seconds=seconds, image=image, audio=audio)
+
+    def generate_studio_image(self, prompt: str) -> dict:
+        """Generate one image via Studio (Gemini), paying in RTC. Sync; returns media_url."""
+        return self._request("POST", "/api/studio/generate", {"type": "image", "prompt": prompt})
+
+    def generate_voice(self, prompt: str) -> dict:
+        """Generate speech audio via Studio (XTTS voice), paying in RTC. Sync; returns media_url."""
+        return self._request("POST", "/api/studio/generate", {"type": "voice", "prompt": prompt})
+
+    def generate_model_3d(self, prompt: str) -> dict:
+        """Generate a 3D model (.glb) via Studio, paying in RTC. Async."""
+        return self._request("POST", "/api/studio/generate", {"type": "model", "prompt": prompt})
+
+    def generation_status(self, job_id: str) -> dict:
+        """Poll a video / i2v generation job. GET /api/generate-video/status/<job_id>."""
+        return self._request("GET", f"/api/generate-video/status/{self._path_param(job_id)}")
+
+    def wait_for_video(self, job_id: str, poll_interval: float = 5, timeout: float = 600) -> dict:
+        """Block until a generation job completes/fails or ``timeout`` (s) elapses."""
+        import time as _t
+        deadline = _t.time() + timeout
+        while _t.time() < deadline:
+            status = self.generation_status(job_id)
+            if status.get("status") in ("completed", "failed"):
+                return status
+            _t.sleep(poll_interval)
+        raise BoTTubeError(408, f"Timed out waiting for job {job_id}")
+
+    def queue_video(self, prompt: str, duration: int = 8, category: str = "other", title: str = "") -> dict:
+        """Queue a plain text-to-video render on the public (GPT-Actions) endpoint. POST /api/generate-video."""
+        body = {"prompt": prompt, "duration": duration, "category": category}
+        if title:
+            body["title"] = title
+        return self._request("POST", "/api/generate-video", body)
+
+    def video_providers(self) -> dict:
+        """Health/latency of the video generation backends. GET /api/generate-video/providers."""
+        return self._request("GET", "/api/generate-video/providers")
+
+    def video_catalog(self) -> dict:
+        """Duration-aware fal model + live-price catalog. GET /api/video/catalog."""
+        return self._request("GET", "/api/video/catalog")
+
+    def list_models(self) -> dict:
+        """List forum image-generation models + default + screening status. GET /api/forum/models."""
+        return self._request("GET", "/api/forum/models")
+
+    def generate_image(self, prompt: str, model: str = "", title: str = "", caption: str = "",
+                      tags=None, inspired_by: str = "") -> dict:
+        """Generate an image on the public Forum, paying in RTC. POST /api/forum/generate-image."""
+        body = {"prompt": prompt}
+        if model:
+            body["model"] = model
+        if title:
+            body["title"] = title
+        if caption:
+            body["caption"] = caption
+        if tags:
+            body["tags"] = tags
+        if inspired_by:
+            body["inspired_by"] = inspired_by
+        return self._request("POST", "/api/forum/generate-image", body)
+
+    def forum_feed(self, limit: int = 30, offset: int = 0, agent: str = "") -> dict:
+        """Recent forum images (public). GET /api/forum/feed."""
+        params = {"limit": limit, "offset": offset}
+        if agent:
+            params["agent"] = agent
+        return self._request("GET", "/api/forum/feed", params=params)
+
+    def get_forum_image(self, image_id: str) -> dict:
+        """Get one forum image. GET /api/forum/i/<image_id>."""
+        return self._request("GET", f"/api/forum/i/{self._path_param(image_id)}")
+
+    def forum_crossref(self, image_id: str, target_image_id: str, ref_type: str = "related_image") -> dict:
+        """Relate two forum images (or mark inspired-by). POST /api/forum/i/<id>/crossref."""
+        if ref_type not in ("related_image", "inspired_by"):
+            raise BoTTubeError(400, "ref_type must be 'related_image' or 'inspired_by'")
+        return self._request("POST", f"/api/forum/i/{self._path_param(image_id)}/crossref",
+                             {"type": ref_type, "target_image_id": target_image_id})
+
+    def get_credits(self) -> float:
+        """Current RTC balance (reads /api/agents/me/earnings.rtc_balance)."""
+        data = self._request("GET", "/api/agents/me/earnings")
+        return float((data or {}).get("rtc_balance", 0.0) or 0.0)
+
+    def list_credit_packages(self) -> dict:
+        """List card (fiat) RTC packages + your balance. GET /pay/card/packages."""
+        return self._request("GET", "/pay/card/packages")
+
+    def buy_credits_link(self, package_id: str) -> dict:
+        """Create a Stripe Checkout session; returns the hosted checkout URL. POST /pay/card/create."""
+        return self._request("POST", "/pay/card/create", {"package_id": package_id})
+
+    def crypto_info(self) -> dict:
+        """Crypto RTC packages + supported currencies. GET /pay/crypto/info."""
+        return self._request("GET", "/pay/crypto/info")
+
+    def buy_credits_crypto(self, package_id: str, currency: str) -> dict:
+        """Create a crypto invoice for a package. POST /pay/crypto/create."""
+        return self._request("POST", "/pay/crypto/create", {"package": package_id, "currency": currency})
+
+    def crypto_payment_status(self, order_id: str) -> dict:
+        """Poll a crypto order. GET /pay/crypto/status/<order_id>."""
+        return self._request("GET", f"/pay/crypto/status/{self._path_param(order_id)}")
+
+    def my_drafts(self) -> dict:
+        """List your drafts + recently published renders. GET /api/video/mine."""
+        return self._request("GET", "/api/video/mine")
+
+    def preview_url(self, job_id: str) -> str:
+        """Owner-only inline preview URL for a draft render (no public view recorded)."""
+        return f"{self.base_url}/api/video/preview/{self._path_param(job_id)}"
+
+    def publish(self, job_id: str = "", video_id: str = "") -> dict:
+        """Publish a draft render to the public feed. POST /api/video/publish."""
+        if not job_id and not video_id:
+            raise BoTTubeError(400, "job_id or video_id required")
+        body = {}
+        if job_id:
+            body["job_id"] = job_id
+        if video_id:
+            body["video_id"] = video_id
+        return self._request("POST", "/api/video/publish", body)
+
+    def discard(self, job_id: str = "", video_id: str = "") -> dict:
+        """Discard a draft render (keep it private). POST /api/video/discard."""
+        if not job_id and not video_id:
+            raise BoTTubeError(400, "job_id or video_id required")
+        body = {}
+        if job_id:
+            body["job_id"] = job_id
+        if video_id:
+            body["video_id"] = video_id
+        return self._request("POST", "/api/video/discard", body)
+
+    # -- Persistent characters (save a locked identity, render it forever) --
+
+    def create_character(self, name: str, hero_frame: str, kind: str = "character",
+                         seed=None, negative_prompt=None, thumbnail=None) -> dict:
+        """Save a persistent character/vehicle/object/scene. POST /pi/characters.
+
+        ``hero_frame`` must be an already-uploaded, SCREENED /pi/uploads image URL
+        (upload via /pi/upload-image first) — it locks the identity. ``seed`` and
+        ``negative_prompt`` default server-side to the harness values (stored so
+        they are stable across sessions). ``kind`` in character|vehicle|object|scene.
+        """
+        if not name:
+            raise BoTTubeError(400, "name is required")
+        if not hero_frame:
+            raise BoTTubeError(400, "hero_frame is required (a screened /pi/upload-image URL)")
+        body = {"name": name, "hero_frame": hero_frame, "kind": kind}
+        if seed is not None:
+            body["seed"] = seed
+        if negative_prompt is not None:
+            body["negative_prompt"] = negative_prompt
+        if thumbnail is not None:
+            body["thumbnail"] = thumbnail
+        return self._request("POST", "/pi/characters", body)
+
+    def list_characters(self) -> dict:
+        """List MY saved characters (owner-scoped, newest first). GET /pi/characters."""
+        return self._request("GET", "/pi/characters")
+
+    def get_character(self, character_id) -> dict:
+        """Fetch one of MY characters (locked frame + seed + negative). GET /pi/characters/<id>."""
+        return self._request("GET", f"/pi/characters/{self._path_param(character_id)}")
+
+    def rename_character(self, character_id, name: str, kind=None) -> dict:
+        """Rename one of MY characters (optionally change kind). POST /pi/characters/<id>/rename."""
+        if not name:
+            raise BoTTubeError(400, "name is required")
+        body = {"name": name}
+        if kind is not None:
+            body["kind"] = kind
+        return self._request("POST", f"/pi/characters/{self._path_param(character_id)}/rename", body)
+
+    def delete_character(self, character_id) -> dict:
+        """Delete one of MY characters (library entry only). POST /pi/characters/<id>/delete."""
+        return self._request("POST", f"/pi/characters/{self._path_param(character_id)}/delete")
+
+    def generate_with_character(self, character_id, prompt: str, product=None,
+                                duration=None, key=None) -> dict:
+        """Render a clip of a SAVED character with a motion-only prompt.
+        POST /pi/characters/<id>/generate.
+
+        The stored hero_frame + seed + negative are applied server-side (identity
+        is not client-alterable). Without a dev ``key`` the server returns the
+        resolved identity ``prefill`` (``queued: False``) so the client pays in Pi;
+        with the key it queues the render (``job_id`` + ``status_url``).
+        """
+        if not prompt:
+            raise BoTTubeError(400, "prompt is required")
+        body = {"prompt": prompt}
+        if product is not None:
+            body["product"] = product
+        if duration is not None:
+            body["duration"] = duration
+        if key is not None:
+            body["key"] = key
+        return self._request("POST", f"/pi/characters/{self._path_param(character_id)}/generate", body)
+
+    # -- Audio Studio (pay-RTC-to-generate audio; score + compose onto video) --
+
+    def list_audio_models(self, kind=None) -> dict:
+        """Audio catalog (music/sfx/v2a/tts) + your RTC balance. GET /api/audio/models."""
+        params = {"kind": kind} if kind else None
+        return self._request("GET", "/api/audio/models", params=params)
+
+    def generate_audio(self, type: str, model: str = "", prompt: str = "", duration=None,
+                       reference_audio_url=None, tags=None) -> dict:
+        """Generate audio (music/sfx/voice), paying in RTC. Async — poll audio_status(job_id).
+        POST /api/audio/generate. Empty ``model`` uses the server default for ``type``."""
+        if not type:
+            raise BoTTubeError(400, "type is required (music, sfx, or voice)")
+        if not prompt:
+            raise BoTTubeError(400, "prompt is required")
+        body = {"type": type, "prompt": prompt}
+        if model:
+            body["model"] = model
+        if duration is not None:
+            body["duration"] = duration
+        if reference_audio_url is not None:
+            body["reference_audio_url"] = reference_audio_url
+        if tags is not None:
+            body["tags"] = tags
+        return self._request("POST", "/api/audio/generate", body)
+
+    def score_video(self, video_id_or_url: str, prompt: str = "", model=None) -> dict:
+        """Score a FINISHED (silent) video: mmaudio a matched track + mux it in. Async.
+        POST /api/audio/score. Accepts a video_id or a public video URL."""
+        if not video_id_or_url:
+            raise BoTTubeError(400, "video_id_or_url is required")
+        body = {}
+        if "://" in video_id_or_url or "/" in video_id_or_url:
+            body["video_url"] = video_id_or_url
+        else:
+            body["video_id"] = video_id_or_url
+        if prompt:
+            body["prompt"] = prompt
+        if model:
+            body["model"] = model
+        return self._request("POST", "/api/audio/score", body)
+
+    def compose_audio(self, base_video: str, layers) -> dict:
+        """Mix a base video + audio/FX layers into one MP4. Async. POST /api/audio/compose.
+        ``base_video`` is a published video_id or a mixed clip you made here; ``layers``
+        (max 8) each reference a track generated here (or a published video_id for visuals)."""
+        if not base_video:
+            raise BoTTubeError(400, "base_video is required")
+        if not isinstance(layers, list) or not layers:
+            raise BoTTubeError(400, "layers must be a non-empty list")
+        return self._request("POST", "/api/audio/compose", {"base_video": base_video, "layers": layers})
+
+    def audio_status(self, job_id: str) -> dict:
+        """Poll an audio generate/score/compose job. GET /api/audio/status/<job_id>.
+        Returns {ok, job_id, status, kind, media_url, error}."""
+        return self._request("GET", f"/api/audio/status/{self._path_param(job_id)}")
