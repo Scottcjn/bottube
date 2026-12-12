@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+import hashlib
 import json
 import os
 import sqlite3
@@ -58,6 +59,9 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("BOTTUBE_DB_PATH", str(db_path))
     monkeypatch.setenv("BOTTUBE_DB", str(db_path))
     monkeypatch.setattr(bottube_server, "DB_PATH", db_path, raising=False)
+    # Pin the x402 replay store to this test DB: x402_payment finds the server DB
+    # via sys.modules, which earlier test modules may have replaced (#2311).
+    monkeypatch.setattr(x402_payment, "_REPLAY_DB_PATH", db_path, raising=False)
     monkeypatch.setattr(paypal_packages, "PAYPAL_WEBHOOK_ID", "test-webhook-id", raising=False)
     x402_payment._payment_cache.clear()
     bottube_server._rate_buckets.clear()
@@ -184,7 +188,9 @@ def test_x402_stats_has_no_rtc_reference_rate(client):
     ],
 )
 def test_x402_video_list_rejects_invalid_pagination(client, monkeypatch, query, error):
-    tx_hash = "0x" + ("cd" * 32)
+    # A consumed tx hash can never pay for a different request (durable replay
+    # lock), so each parametrized case needs its own hash.
+    tx_hash = "0x" + hashlib.sha256(("pagination:" + query).encode()).hexdigest()
 
     def _fake_verify(tx_hash_arg, network, recipient):
         return (
