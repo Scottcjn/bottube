@@ -159,13 +159,14 @@ def chapters_to_jsonld(video_id: str, chapters: list[dict], base_url: str = "htt
     watch_url = f"{base_url}/watch/{video_id}"
     parts = []
     for ch in chapters:
-        if ch.get("end_sec") is None:
+        end_sec = ch.get("end_sec")
+        if end_sec is None:
             continue
         parts.append({
             "@type": "Clip",
             "name": ch["title"],
             "startOffset": int(ch["start_sec"]),
-            "endOffset": int(ch["end_sec"]),
+            "endOffset": end_sec,
             "url": f"{watch_url}?t={int(ch['start_sec'])}",
         })
     return parts

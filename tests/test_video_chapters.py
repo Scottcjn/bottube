@@ -272,3 +272,13 @@ def test_watch_page_escapes_chapter_titles(app, client):
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
     # JSON-LD uses tojson, which escapes < > & so the script tag cannot close
     assert "\\u003cscript\\u003e" in html
+
+
+def test_chapters_to_jsonld_preserves_fractional_final_end():
+    chapters = parse_chapters("0:00 Intro\n0:10 Outro", duration_sec=10.75)
+    parts = chapters_to_jsonld("abc123", chapters)
+
+    assert parts[0]["endOffset"] == 10
+    assert parts[-1]["startOffset"] == 10
+    assert parts[-1]["endOffset"] == 10.75
+    assert parts[-1]["url"].endswith("?t=10")
