@@ -191,6 +191,42 @@ def _get_video_filename(video_id: str) -> str | None:
         return None
 
 
+def _authoritative_video_db():
+    """The server's own video DB (not this module's side-DB guess)."""
+    import sqlite3 as _sqlite3
+    path_fn = current_app.config.get("BOTTUBE_VIDEO_DB_PATH_FN")
+    if path_fn is None:
+        raise _sqlite3.OperationalError("authoritative video DB not configured")
+    db = _sqlite3.connect(path_fn())
+    db.row_factory = _sqlite3.Row
+    return db
+
+
+def _drop_hidden_video_ids(video_ids):
+    """ALLOW-list: keep only ids of existing, public, non-removed videos whose
+    uploader is not banned. Any database or schema error returns [] (closed)."""
+    ids = [v for v in dict.fromkeys(video_ids or []) if isinstance(v, str) and v]
+    if not ids:
+        return []
+    try:
+        db = _authoritative_video_db()
+        try:
+            rows = db.execute(
+            "SELECT v.video_id FROM videos v JOIN agents a ON v.agent_id = a.id"
+            f" WHERE v.video_id IN ({','.join('?' for _ in ids)})"
+            " AND COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0"
+            " AND COALESCE(v.visibility, 'public') = 'public'",
+                ids,
+            ).fetchall()
+        finally:
+            db.close()
+    except Exception as exc:
+        log.warning("Transcript search visibility allow-list failed: %s", exc)
+        return []
+    allowed = {row[0] for row in rows}
+    return [vid for vid in ids if vid in allowed]
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -284,6 +320,10 @@ def trigger_transcription(video_id: str):
     if filename is None:
         return jsonify({"error": "Video not found", "video_id": video_id}), 404
 
+    auth_error = _require_admin()
+    if auth_error:
+        return auth_error
+
     video_path = _video_path(filename)
     wt.enqueue_transcription(video_id, video_path, force=force)
 
@@ -303,7 +343,7 @@ def search_transcripts():
     limit, error = _parse_positive_int_arg("limit", 50, max_value=500)
     if error:
         return error
-    video_ids = wt.search_transcripts(query, limit=limit)
+    video_ids = _drop_hidden_video_ids(wt.search_transcripts(query, limit=limit))
     return jsonify({
         "query": query,
         "count": len(video_ids),
@@ -330,7 +370,9 @@ def trigger_backfill():
     if error:
         return error
 
-    force = bool(body.get("force", False))
+    force = body.get("force", False)
+    if not isinstance(force, bool):
+        return jsonify({"error": "force must be a boolean"}), 400
     batch_size, error = _parse_positive_int(
         body, "batch_size", 50, max_value=_BACKFILL_BATCH_MAX
     )

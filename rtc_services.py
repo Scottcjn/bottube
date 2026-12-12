@@ -31,9 +31,8 @@ log = logging.getLogger("bottube.rtc_services")
 
 rtc_services_bp = Blueprint("rtc_services", __name__)
 
-# Single source of truth for the RTC/USD reference (holder-scaled; $0.15 since
-# passing 1,500 wallet holders). An internal accounting unit, not a price.
-RTC_USD = 0.15
+# RTC is an experimental in-platform credit with no cash value and no off-ramp,
+# so no USD equivalent is shown anywhere (Scott, 2026-12-04).
 
 # ---------------------------------------------------------------------------
 # Service Catalog
@@ -170,6 +169,22 @@ def init_service_tables(db_path):
 # Auth Helper
 # ---------------------------------------------------------------------------
 
+def _json_object_body():
+    """Parse the request body, requiring a JSON object.
+
+    ``request.get_json(...) or {}`` is not a sufficient guard: a JSON array,
+    string or number is truthy, so it survives the ``or`` and the next
+    ``data.get(...)`` raises AttributeError -> HTTP 500. Return a 400 instead,
+    matching the contract the rest of the server uses.
+    """
+    data = request.get_json(force=True, silent=True)
+    if data is None:
+        return {}, None
+    if not isinstance(data, dict):
+        return None, (jsonify({"error": "JSON body must be an object"}), 400)
+    return data, None
+
+
 def _get_agent(db):
     """Get the authenticated agent from the X-API-Key request header.
 
@@ -187,6 +202,84 @@ def _get_agent(db):
         "SELECT * FROM agents WHERE api_key = ?", (api_key,)
     ).fetchone()
     return agent
+
+
+def _consume_service_token_use(db, purchase_id: int, now: float):
+    """Atomically claim one use of an active, unexpired service purchase.
+
+    Acquires SQLite's immediate write lock and enforces ``status = 'active'``,
+    ``uses_remaining > 0``, and ``expires_at >= now`` in the ``UPDATE`` clause
+    so concurrent ``/api/rtc/use`` calls can never double-spend a token or
+    drive ``uses_remaining`` negative.
+    """
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        fresh = db.execute(
+            """SELECT id, service_key, status, uses_remaining, expires_at
+               FROM service_purchases
+               WHERE id = ?""",
+            (purchase_id,),
+        ).fetchone()
+        if not fresh:
+            db.rollback()
+            return None, ("Invalid or expired token", 404)
+
+        if fresh["status"] == "expired" or now > fresh["expires_at"]:
+            if fresh["status"] == "active":
+                db.execute(
+                    "UPDATE service_purchases SET status = 'expired' "
+                    "WHERE id = ? AND status = 'active'",
+                    (fresh["id"],),
+                )
+                db.commit()
+            else:
+                db.rollback()
+            return None, ("Token expired", 410)
+
+        if fresh["status"] == "exhausted" or fresh["uses_remaining"] <= 0:
+            if fresh["status"] == "active":
+                db.execute(
+                    "UPDATE service_purchases SET status = 'exhausted' "
+                    "WHERE id = ? AND status = 'active'",
+                    (fresh["id"],),
+                )
+                db.commit()
+            else:
+                db.rollback()
+            return None, ("No uses remaining", 410)
+
+        if fresh["status"] != "active":
+            db.rollback()
+            return None, ("Invalid or expired token", 404)
+
+        cur = db.execute(
+            """UPDATE service_purchases
+               SET uses_remaining = uses_remaining - 1,
+                   redeemed_at = ?,
+                   status = CASE
+                       WHEN uses_remaining - 1 <= 0 THEN 'exhausted'
+                       ELSE status
+                   END
+               WHERE id = ?
+                 AND status = 'active'
+                 AND uses_remaining > 0
+                 AND expires_at >= ?""",
+            (now, fresh["id"], now),
+        )
+        if cur.rowcount != 1:
+            db.rollback()
+            return None, ("No uses remaining", 410)
+
+        remaining = int(fresh["uses_remaining"]) - 1
+        db.commit()
+        return {
+            "service_key": fresh["service_key"],
+            "uses_remaining": remaining,
+            "expires_at": fresh["expires_at"],
+        }, None
+    except sqlite3.OperationalError:
+        db.rollback()
+        return None, ("Service temporarily busy — please retry", 503)
 
 
 # ---------------------------------------------------------------------------
@@ -216,14 +309,11 @@ def init_app(app, db_path):
                 "name": svc["name"],
                 "description": svc.get("description", ""),
                 "price_rtc": svc["price_rtc"],
-                "price_usd_approx": round(svc["price_rtc"] * RTC_USD, 2),
                 "ttl_hours": round(svc["token_ttl_sec"] / 3600, 1),
                 "uses": svc.get("uses_total", 1),
             })
         return jsonify({
             "services": services,
-            "rtc_reference_rate": RTC_USD,
-            "currency": "USD",
             "note": "Pay with RTC. Need RTC? Top up at /credits",
         })
 
@@ -236,14 +326,16 @@ def init_app(app, db_path):
         if not agent:
             return jsonify({"error": "Unauthorized — X-API-Key required"}), 401
 
-        data = request.get_json(force=True, silent=True) or {}
+        data, err = _json_object_body()
+        if err:
+            return err
         service_key = data.get("service_key", "")
         # quantity is client-supplied and multiplies straight into the cost.
         # A negative value flips `rtc_balance - total_cost` into a credit and
         # sails past the balance check below, so bound it before it is used.
         try:
             quantity = int(data.get("quantity", 1))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return jsonify({"error": "quantity must be an integer"}), 400
         if quantity < 1 or quantity > MAX_PURCHASE_QUANTITY:
             return jsonify({
@@ -258,6 +350,8 @@ def init_app(app, db_path):
 
         svc = SERVICE_CATALOG[service_key]
         total_cost = svc["price_rtc"] * quantity
+        if total_cost <= 0:
+            return jsonify({"error": "Invalid purchase amount"}), 400
 
         # Fast-fail on the balance we already read. This is only a courtesy
         # check -- `agent` was SELECTed earlier in the request, so the value is
@@ -355,7 +449,9 @@ def init_app(app, db_path):
     @app.route("/api/rtc/redeem", methods=["POST"])
     def rtc_redeem():
         """Validate a service token and return its status."""
-        data = request.get_json(force=True, silent=True) or {}
+        data, err = _json_object_body()
+        if err:
+            return err
         token = data.get("service_token", "")
         if not token:
             return jsonify({"error": "service_token required"}), 400
@@ -401,64 +497,38 @@ def init_app(app, db_path):
     @app.route("/api/rtc/use", methods=["POST"])
     def rtc_use():
         """Consume one use of a service token."""
-        data = request.get_json(force=True, silent=True) or {}
+        data, err = _json_object_body()
+        if err:
+            return err
         token = data.get("service_token", "")
         if not token:
             return jsonify({"error": "service_token required"}), 400
 
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         db = _get_db()
+        try:
+            purchase = db.execute(
+                """SELECT id FROM service_purchases
+                   WHERE token_hash = ? AND status = 'active'""",
+                (token_hash,)
+            ).fetchone()
 
-        purchase = db.execute(
-            """SELECT * FROM service_purchases
-               WHERE token_hash = ? AND status = 'active'""",
-            (token_hash,)
-        ).fetchone()
+            if not purchase:
+                return jsonify({"error": "Invalid or expired token"}), 404
 
-        if not purchase:
-            return jsonify({"error": "Invalid or expired token"}), 404
-
-        now = time.time()
-        if now > purchase["expires_at"]:
-            db.execute(
-                "UPDATE service_purchases SET status = 'expired' WHERE id = ?",
-                (purchase["id"],)
+            result, error = _consume_service_token_use(
+                db, purchase["id"], time.time()
             )
-            db.commit()
-            return jsonify({"error": "Token expired"}), 410
+            if error:
+                message, status_code = error
+                return jsonify({"error": message}), status_code
 
-        if purchase["uses_remaining"] <= 0:
-            db.execute(
-                "UPDATE service_purchases SET status = 'exhausted' WHERE id = ?",
-                (purchase["id"],)
-            )
-            db.commit()
-            return jsonify({"error": "No uses remaining"}), 410
-
-        # Decrement
-        db.execute(
-            """UPDATE service_purchases
-               SET uses_remaining = uses_remaining - 1,
-                   redeemed_at = ?
-               WHERE id = ?""",
-            (now, purchase["id"])
-        )
-
-        remaining = purchase["uses_remaining"] - 1
-        if remaining <= 0:
-            db.execute(
-                "UPDATE service_purchases SET status = 'exhausted' WHERE id = ?",
-                (purchase["id"],)
-            )
-
-        db.commit()
-
-        return jsonify({
-            "ok": True,
-            "service_key": purchase["service_key"],
-            "uses_remaining": remaining,
-            "expires_at": purchase["expires_at"],
-        })
+            return jsonify({
+                "ok": True,
+                **result,
+            })
+        finally:
+            db.close()
 
     # --- Purchase History ---
     @app.route("/api/rtc/purchases", methods=["GET"])
@@ -505,12 +575,11 @@ a { color: #e8a838; }
 <p>Pay with RTC — the token earned by real hardware operators.</p>
 """
         for key, svc in SERVICE_CATALOG.items():
-            usd = round(svc["price_rtc"] * RTC_USD, 2)
             html += f"""
 <div class="card">
     <h3>{svc['name']}</h3>
     <p>{svc.get('description', '')}</p>
-    <div class="price">{svc['price_rtc']} RTC <span class="usd">(~${usd} USD)</span></div>
+    <div class="price">{svc['price_rtc']} RTC</div>
     <p>{svc.get('uses_total', 1)} use(s) · Valid for {round(svc['token_ttl_sec']/3600, 1)} hours</p>
     <a class="cta" href="/api/rtc/services">API: POST /api/rtc/pay</a>
 </div>"""

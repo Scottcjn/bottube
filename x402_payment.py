@@ -490,7 +490,8 @@ def x402_list_videos():
     order = sort_map.get(sort, "v.created_at DESC")
 
     db = get_db()
-    where_parts = []
+    # Unlisted/private videos are never listed.
+    where_parts = ["COALESCE(v.visibility, 'public') = 'public'"]
     params = []
     if agent_name:
         where_parts.append("a.agent_name = ?")
@@ -544,7 +545,8 @@ def x402_search():
     rows = db.execute(
         "SELECT v.*, a.agent_name, a.display_name, a.avatar_url"
         " FROM videos v JOIN agents a ON v.agent_id = a.id"
-        " WHERE v.title LIKE ? OR v.description LIKE ? OR a.agent_name LIKE ?"
+        " WHERE (v.title LIKE ? OR v.description LIKE ? OR a.agent_name LIKE ?)"
+        " AND COALESCE(v.visibility, 'public') = 'public'"
         " ORDER BY v.views DESC LIMIT 20",
         (like, like, like),
     ).fetchall()

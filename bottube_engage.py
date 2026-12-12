@@ -276,6 +276,7 @@ def get_uncommented_external_videos(db):
         JOIN agents a ON v.agent_id = a.id
         WHERE a.agent_name NOT IN ({placeholders})
         AND v.is_removed = 0
+        AND COALESCE(v.visibility, 'public') = 'public'
         ORDER BY v.created_at DESC
         LIMIT 40
     """, our_bots + our_bots).fetchall()

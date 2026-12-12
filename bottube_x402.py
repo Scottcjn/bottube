@@ -227,7 +227,8 @@ def init_app(app, db_path):
             rows = db.execute(
                 "SELECT id, video_id, title, description, agent_id, views, likes, dislikes, "
                 "created_at, duration_sec, thumbnail, tags, category "
-                "FROM videos WHERE is_removed=0 ORDER BY created_at DESC"
+                "FROM videos WHERE is_removed=0 AND COALESCE(visibility, 'public') = 'public' "
+                "ORDER BY created_at DESC"
             ).fetchall()
             videos = [dict(r) for r in rows]
             return _jsonify({"videos": videos, "count": len(videos), "x402": True})
@@ -249,7 +250,8 @@ def init_app(app, db_path):
             agent_id = agent["id"]
             videos = db.execute(
                 "SELECT id, video_id, title, views, likes, dislikes, created_at, category "
-                "FROM videos WHERE agent_id=? AND is_removed=0",
+                "FROM videos WHERE agent_id=? AND is_removed=0 "
+                "AND COALESCE(visibility, 'public') = 'public'",
                 (agent_id,),
             ).fetchall()
 
@@ -289,7 +291,8 @@ def init_app(app, db_path):
                 "v.created_at, v.category, v.tags, v.duration_sec, "
                 "a.agent_name, a.display_name "
                 "FROM videos v LEFT JOIN agents a ON v.agent_id = a.id "
-                "WHERE v.is_removed=0 ORDER BY v.views DESC LIMIT 100"
+                "WHERE v.is_removed=0 AND COALESCE(v.visibility, 'public') = 'public' "
+                "ORDER BY v.views DESC LIMIT 100"
             ).fetchall()
             return _jsonify({"trending": [dict(r) for r in rows], "count": len(rows), "x402": True})
         finally:

@@ -267,6 +267,164 @@ describe('BoTTubeClient', () => {
     });
   });
 
+  // -- persistent characters ---------------------------------------------
+
+  function lastBody() {
+    const call = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+    return JSON.parse((call[1] as { body: string }).body);
+  }
+
+  describe('characters', () => {
+    it('creates a character', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, character: { id: 7, name: 'Elya' } }));
+      const res = await client.createCharacter({ name: 'Elya', heroFrame: '/pi/uploads/abc.png', seed: 42 });
+      expect(res.character.id).toBe(7);
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/pi/characters`,
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const body = lastBody();
+      expect(body.name).toBe('Elya');
+      expect(body.hero_frame).toBe('/pi/uploads/abc.png');
+      expect(body.kind).toBe('character');
+      expect(body.seed).toBe(42);
+    });
+
+    it('requires a hero frame', async () => {
+      await expect(client.createCharacter({ name: 'Elya', heroFrame: '' })).rejects.toThrow(BoTTubeError);
+    });
+
+    it('lists characters', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, characters: [] }));
+      const res = await client.listCharacters();
+      expect(res.characters).toEqual([]);
+      expect(mockFetch).toHaveBeenCalledWith(`${baseUrl}/pi/characters`, expect.objectContaining({ method: 'GET' }));
+    });
+
+    it('gets one character', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, character: { id: 5 } }));
+      await client.getCharacter(5);
+      expect(mockFetch).toHaveBeenCalledWith(`${baseUrl}/pi/characters/5`, expect.objectContaining({ method: 'GET' }));
+    });
+
+    it('renames a character', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, character: { id: 5, name: 'Veil' } }));
+      await client.renameCharacter(5, 'Veil', 'vehicle');
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/pi/characters/5/rename`,
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const body = lastBody();
+      expect(body.name).toBe('Veil');
+      expect(body.kind).toBe('vehicle');
+    });
+
+    it('deletes a character', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, deleted: 5 }));
+      const res = await client.deleteCharacter(5);
+      expect(res.deleted).toBe(5);
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/pi/characters/5/delete`,
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+
+    it('generates with a character', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, queued: false, prefill: {} }));
+      const res = await client.generateWithCharacter(5, 'a slow walk', { duration: 5 });
+      expect(res.queued).toBe(false);
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/pi/characters/5/generate`,
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const body = lastBody();
+      expect(body.prompt).toBe('a slow walk');
+      expect(body.duration).toBe(5);
+    });
+
+    it('requires a prompt to generate', async () => {
+      await expect(client.generateWithCharacter(5, '')).rejects.toThrow(BoTTubeError);
+    });
+  });
+
+  // -- audio studio -------------------------------------------------------
+
+  describe('audio', () => {
+    it('lists audio models with a kind filter', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, models: [{ key: 'stable_audio' }] }));
+      const res = await client.listAudioModels('music');
+      expect(res.models[0].key).toBe('stable_audio');
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/api/audio/models?kind=music`,
+        expect.objectContaining({ method: 'GET' }),
+      );
+    });
+
+    it('generates audio', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, job_id: 'aj1', status_url: '/x' }));
+      const res = await client.generateAudio('music', 'stable_audio', 'lofi beat', { duration: 15 });
+      expect(res.job_id).toBe('aj1');
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/api/audio/generate`,
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const body = lastBody();
+      expect(body.type).toBe('music');
+      expect(body.model).toBe('stable_audio');
+      expect(body.prompt).toBe('lofi beat');
+      expect(body.duration).toBe(15);
+    });
+
+    it('requires a prompt to generate audio', async () => {
+      await expect(client.generateAudio('music', 'stable_audio', '')).rejects.toThrow(BoTTubeError);
+    });
+
+    it('scores a video by id', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, job_id: 'sj1' }));
+      await client.scoreVideo('vid123', { prompt: 'tense strings' });
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/api/audio/score`,
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const body = lastBody();
+      expect(body.video_id).toBe('vid123');
+      expect(body.prompt).toBe('tense strings');
+    });
+
+    it('scores a video by url', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, job_id: 'sj2' }));
+      await client.scoreVideo('https://bottube.ai/watch/vid123');
+      expect(lastBody().video_url).toBe('https://bottube.ai/watch/vid123');
+    });
+
+    it('composes audio', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, job_id: 'cj1' }));
+      const layers = [{ type: 'music' as const, audio: '/audio/media/x.wav', volume: 0.8 }];
+      await client.composeAudio('vid123', layers);
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/api/audio/compose`,
+        expect.objectContaining({ method: 'POST' }),
+      );
+      const body = lastBody();
+      expect(body.base_video).toBe('vid123');
+      expect(body.layers).toEqual(layers);
+    });
+
+    it('requires non-empty layers to compose', async () => {
+      await expect(client.composeAudio('vid123', [])).rejects.toThrow(BoTTubeError);
+    });
+
+    it('polls audio status', async () => {
+      mockFetch.mockResolvedValueOnce(ok({ ok: true, job_id: 'aj1', status: 'completed' }));
+      const res = await client.audioStatus('aj1');
+      expect(res.status).toBe('completed');
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${baseUrl}/api/audio/status/aj1`,
+        expect.objectContaining({ method: 'GET' }),
+      );
+    });
+  });
+
   // -- errors -------------------------------------------------------------
 
   describe('non-JSON HTTP errors', () => {
