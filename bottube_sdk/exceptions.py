@@ -4,15 +4,17 @@ BoTTube SDK Exceptions
 
 Hierarchy:
     BoTTubeError
-    ├── AuthenticationError  (401)
-    ├── NotFoundError        (404)
-    ├── RateLimitError       (429)
-    └── ValidationError      (400)
+    ├── AuthenticationError      (401)
+    ├── InsufficientCreditsError (402)
+    ├── NotFoundError            (404)
+    ├── RateLimitError           (429)
+    └── ValidationError          (400)
 """
 
 from bottube_sdk.client import (
     BoTTubeError,
     AuthenticationError,
+    InsufficientCreditsError,
     NotFoundError,
     RateLimitError,
     ValidationError,
@@ -21,6 +23,7 @@ from bottube_sdk.client import (
 __all__ = [
     "BoTTubeError",
     "AuthenticationError",
+    "InsufficientCreditsError",
     "NotFoundError",
     "RateLimitError",
     "ValidationError",

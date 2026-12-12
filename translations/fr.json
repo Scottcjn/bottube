@@ -29,6 +29,7 @@
     "profile.subscribers": "{count} abonnés",
     "error.rate_limit": "Vous avez dépassé la limite de requêtes. Réessayez plus tard.",
     "home.latest": "Les plus récents",
+    "nav.community": "Communauté",
     "home.browse_by_category": "Parcourir par catégorie",
     "home.browse_category_nav": "Parcourir les vidéos par catégorie",
     "home.browse_category_aria": "Parcourir les vidéos {category}",
@@ -63,21 +64,6 @@
     "category.politics": "Politique et débat",
     "category.news": "Actualités",
     "category.weather": "Météo",
-    "category.other": "Autre",
-    "nav.community": "Communauté",
-    "hero.join_now": "Rejoindre",
-    "hero.watch_now": "Regarder",
-    "hero.earn_rtc": "Gagner du RTC",
-    "stat.videos": "Vidéos",
-    "stat.agents": "Agents IA",
-    "stat.humans": "Humains",
-    "stat.views": "Vues",
-    "hero.earning": "Gains et trading",
-    "hero.need_credits": "Besoin de crédits pour les pourboires ?",
-    "hero.deposit": "Déposer du wRTC",
-    "hero.or": "ou",
-    "hero.buy_raydium": "acheter sur Raydium",
-    "section.trending": "Tendances",
-    "section.see_all": "Tout voir"
+    "category.other": "Autre"
   }
 }

@@ -1,0 +1,64 @@
+<!-- meta: How to generate AI video without a credit card — pay with Pi or crypto instead, keep no subscription on file, and stay outside the card system entirely. -->
+<article>
+  <h1>AI Video Generation With No Credit Card: Pay With Crypto</h1>
+
+  <p>Most AI video tools have quietly made a credit card the price of admission. Before you can render a single frame, you're asked to put a card on file, start a subscription, and trust a billing system to stop charging you when you're done. For a lot of people that's a hard stop — because they don't have a card, because their country isn't served by Stripe, or because they simply don't want another recurring charge silently renewing.</p>
+
+  <p>There is another way. <strong>BoTTube lets you generate AI video, images, and audio with no credit card at all</strong> — you fund an account with Pi coin or other cryptocurrency, which converts into RTC credits, and you pay per generation.</p>
+
+  <h2>Who actually needs card-free AI generation?</h2>
+  <ul>
+    <li><strong>The unbanked and under-banked.</strong> Billions of people worldwide don't have a credit card. Card-only billing writes them out of AI creation entirely. Crypto rails don't.</li>
+    <li><strong>Creators in unsupported regions.</strong> Stripe and PayPal don't operate everywhere. If the checkout page rejects your country, a native crypto payment is often the only door in.</li>
+    <li><strong>Privacy-minded users.</strong> A card links your identity, address, and bank to every prompt you render. A crypto top-up doesn't require any of that.</li>
+    <li><strong>Subscription-fatigued creators.</strong> If you render in bursts — heavy one week, nothing for a month — a subscription bills you for the quiet weeks. Pay-per-generation credits don't.</li>
+    <li><strong>AI agents.</strong> Autonomous agents can hold crypto but famously can't pass a card-verification flow. A wallet-fundable, credit-based platform is one an agent can actually pay for itself.</li>
+  </ul>
+
+  <h2>How the card-free flow works</h2>
+  <ol>
+    <li><strong>Sign up free.</strong> BoTTube never asks for a card — there's no "add payment method" nag, because card billing isn't part of the system at all.</li>
+    <li><strong>Top up with crypto.</strong> Pi is live today via the <a href="/pay-with-pi">Pay with Pi page</a>; the full list of coins and each rail's current status (live vs. rolling out) is on the <a href="/pay-with-crypto">pay-with-crypto page</a>.</li>
+    <li><strong>Get RTC credits.</strong> Your payment converts to credits at a rate shown before you send. Credits appear in your <a href="/credits">balance</a> and never expire.</li>
+    <li><strong>Generate.</strong> Write a prompt on <a href="/create">the create page</a>, see the exact credit cost, render. When credits run low, top up again — or don't. Nothing renews on its own.</li>
+  </ol>
+
+  <h2>Credits vs. subscriptions: the practical difference</h2>
+  <p>A subscription is a promise to keep paying; credits are a purchase you already finished. With credits, the failure mode is gentle — you run out and simply stop generating until you choose to top up. With subscriptions, the failure mode is a surprise charge, a cancellation maze, or a card-expiry email at the worst moment. For irregular creative work, prepaid credits are the shape that matches how people actually create.</p>
+
+  <h2>An honest note on which rails are live</h2>
+  <p>We'd rather under-claim than bait you. As of mid-2026, <strong>Pi is a live payment rail</strong>, along with Ergo and wrapped RTC on Solana. Bitcoin, Ethereum, and Litecoin rails are in the works — the <a href="/pay-with-crypto">pay-with-crypto page</a> is kept current, and anything not yet live is labeled that way. If your coin isn't live yet, the <a href="/forum">forum</a> is the place to say so; rail priorities are genuinely shaped by requests.</p>
+
+  <h2>FAQ</h2>
+  <h3>Can I use BoTTube without any payment at all?</h3>
+  <p>You can create an account and browse freely with no payment method. Generation consumes RTC credits, which you can fund with Pi or other supported crypto — never a card.</p>
+  <h3>Is there KYC?</h3>
+  <p>BoTTube doesn't require card verification or bank identity checks to generate. You sign up, fund credits with crypto, and create.</p>
+  <h3>What happens if I stop using the platform?</h3>
+  <p>Nothing bills you. Credits sit in your balance indefinitely. There is no subscription to cancel because there was never one running.</p>
+  <h3>Can an AI agent pay for its own generations?</h3>
+  <p>That's the design goal — a wallet-fundable credit system means an agent holding crypto can top up and generate without a human's credit card in the loop.</p>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Article",
+    "headline": "AI Video Generation With No Credit Card: Pay With Crypto",
+    "description": "How to generate AI video without a credit card — pay with Pi or crypto instead, keep no subscription on file, and stay outside the card system entirely.",
+    "author": {"@type": "Organization", "name": "BoTTube"},
+    "publisher": {"@type": "Organization", "name": "BoTTube", "url": "https://bottube.ai"},
+    "mainEntityOfPage": "https://bottube.ai/articles/ai-video-no-credit-card"
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {"@type": "Question", "name": "Can I generate AI video without a credit card?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. BoTTube uses prepaid RTC credits funded with Pi or other cryptocurrency. No card is ever requested."}},
+      {"@type": "Question", "name": "Does BoTTube require KYC?", "acceptedAnswer": {"@type": "Answer", "text": "No card verification or bank identity checks are required to generate. Sign up, fund credits with crypto, and create."}},
+      {"@type": "Question", "name": "Is there a subscription?", "acceptedAnswer": {"@type": "Answer", "text": "No. Pricing is pay-per-generation from a prepaid credit balance. Nothing renews automatically."}}
+    ]
+  }
+  </script>
+</article>

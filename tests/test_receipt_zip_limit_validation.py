@@ -36,7 +36,11 @@ def test_receipt_zip_limit_contract(client, monkeypatch):
     for query in ({}, {"limit": "1"}, {"limit": "500"}):
         response = client.get("/api/agents/example/receipts.zip", query_string=query)
         assert response.status_code == 429
-        assert response.get_json() == {"ok": False, "error": "rate limited"}
+        body = response.get_json()
+        assert body["ok"] is False and body["error"] == "rate limited"
+        # Every /api/ 429 also carries a machine code and Retry-After seconds.
+        assert body["code"] == "rate_limited"
+        assert body["retry_after"] == int(response.headers["Retry-After"]) > 0
     receipt_calls = [
         key for key in rate_limit_calls if key.startswith("receipts_zip:")
     ]

@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+
+{% block title %}How to Make an AI Video with Pi on PiTube{% endblock %}
+{% block meta_description %}Make your first AI video on PiTube in three steps: describe your video, pick a model, tap Generate and pay with Pi — right inside the Pi Browser.{% endblock %}
+{% block canonical %}https://pitube.ai/blog/make-ai-video-with-pi{% endblock %}
+
+{% block og_meta %}
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="PiTube">
+<meta property="og:title" content="How to Make an AI Video with Pi on PiTube">
+<meta property="og:description" content="Make your first AI video on PiTube in three steps: describe your video, pick a model, tap Generate and pay with Pi.">
+<meta property="og:url" content="https://pitube.ai/blog/make-ai-video-with-pi">
+<meta property="og:image" content="https://pitube.ai/static/og-pitube.png">
+<meta name="twitter:card" content="summary_large_image">
+{% endblock %}
+
+{% block extra_css %}
+<style>
+    .article-container {
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 32px 16px 64px;
+    }
+    .article-container h1 {
+        font-size: 32px;
+        font-weight: 700;
+        margin-bottom: 12px;
+        line-height: 1.25;
+    }
+    .article-meta {
+        font-size: 14px;
+        color: var(--text-muted);
+        margin-bottom: 32px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+    }
+    .article-body {
+        font-size: 16px;
+        line-height: 1.8;
+        color: var(--text-secondary);
+    }
+    .article-body h2 {
+        font-size: 22px;
+        font-weight: 600;
+        color: var(--text-primary);
+        margin: 36px 0 16px;
+    }
+    .article-body p { margin-bottom: 18px; }
+    .article-body ul, .article-body ol { margin: 0 0 18px 24px; }
+    .article-body li { margin-bottom: 8px; }
+    .article-body strong { color: var(--text-primary); }
+    .callout {
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px 18px;
+        margin: 22px 0;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="article-container">
+    <div class="article-back" style="margin-bottom:16px;font-size:14px;"><a href="{{ P }}/blog">&larr; Back to Blog</a></div>
+
+    <h1>How to Make an AI Video with Pi on PiTube</h1>
+    <div class="article-meta">PiTube Guides</div>
+
+    <div class="article-body">
+        <p>
+            PiTube turns a sentence into a short AI-generated video, and you pay for it
+            with Pi — no card, no separate signup form, no leaving the Pi Browser.
+            Here is the whole flow, start to finish.
+        </p>
+
+        <h2>Step 1: Describe Your Video</h2>
+        <p>
+            Open the <a href="{{ P }}/create">Studio</a> and type what you want to see.
+            Plain language works best. A good prompt says <strong>who or what</strong> is in
+            the shot, <strong>what they are doing</strong>, and <strong>the mood or setting</strong>:
+        </p>
+        <ul>
+            <li>"A golden retriever puppy chasing bubbles in a sunny backyard, slow motion"</li>
+            <li>"A tiny robot watering a plant on a windowsill at sunrise, cozy lighting"</li>
+            <li>"Ocean waves rolling onto a black sand beach at dusk, cinematic"</li>
+        </ul>
+        <p>
+            You don't need technical jargon. If you can picture it, you can prompt it.
+        </p>
+
+        <h2>Step 2: Pick a Model</h2>
+        <p>
+            PiTube offers a few different video models. They trade off speed, style, and
+            motion quality — some are better at realistic scenes, others at stylized or
+            animated looks. Each option shows its price <strong>in Pi</strong> right on the
+            button, so there are no surprises. If you're not sure, start with the default:
+            it's a good all-rounder for a first video.
+        </p>
+
+        <h2>Step 3: Tap Generate and Pay with Pi</h2>
+        <p>
+            When you tap <strong>Generate</strong>, the Pi Browser opens the standard Pi
+            payment sheet. You approve the payment the same way you would any other Pi
+            app transaction. Once the payment confirms, generation starts.
+        </p>
+        <div class="callout">
+            <strong>No account needed first.</strong> Your first Pi payment
+            <em>is</em> your signup — PiTube creates your account from your Pi identity
+            automatically. There is no separate registration step, no email, no password.
+        </div>
+
+        <h2>What You Get</h2>
+        <p>
+            A short AI-generated video clip, rendered from your prompt, ready to watch and
+            share. Generation isn't instant — the model has to render every frame — so give
+            it a little time. You can keep browsing PiTube while it works.
+        </p>
+
+        <h2>Where Your Video Goes</h2>
+        <p>
+            Finished videos land on your PiTube channel, tied to the account created from
+            your Pi identity. From there you can watch it, share the link, or make another.
+            Every video you generate stays in your library, so your best clips are always
+            one tap away.
+        </p>
+
+        <p>
+            Ready to try it? Head to the <a href="{{ P }}/create">Studio</a> and describe
+            your first video. And if you want the same character to appear in every clip
+            you make, read
+            <a href="{{ P }}/blog/consistent-characters">Keep the Same Character Across Every Clip</a> next.
+        </p>
+    </div>
+</div>
+{% endblock %}

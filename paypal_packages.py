@@ -22,6 +22,7 @@ Environment:
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import secrets
 import time
@@ -57,33 +58,33 @@ CANCEL_URL = f"{BASE_URL}/store?cancelled=1"
 PACKAGES = {
     "starter": {
         "name": "Starter Pack",
-        "description": "5 AI video generations + 250 RTC credits",
+        "description": "5 AI video generations + 33 RTC credits",
         "price_usd": 5.00,
-        "rtc_credits": 250,
+        "rtc_credits": 33,
         "video_generations": 5,
         "gpu_minutes": 10,
     },
     "creator": {
         "name": "Creator Pack",
-        "description": "20 AI video generations + 1000 RTC credits",
+        "description": "20 AI video generations + 100 RTC credits",
         "price_usd": 15.00,
-        "rtc_credits": 1000,
+        "rtc_credits": 100,
         "video_generations": 20,
         "gpu_minutes": 45,
     },
     "studio": {
         "name": "Studio Pack",
-        "description": "100 AI video generations + 5000 RTC credits",
+        "description": "100 AI video generations + 333 RTC credits",
         "price_usd": 50.00,
-        "rtc_credits": 5000,
+        "rtc_credits": 333,
         "video_generations": 100,
         "gpu_minutes": 200,
     },
     "enterprise": {
         "name": "Enterprise Pack",
-        "description": "500 AI video generations + 25000 RTC credits",
+        "description": "500 AI video generations + 1333 RTC credits",
         "price_usd": 200.00,
-        "rtc_credits": 25000,
+        "rtc_credits": 1333,
         "video_generations": 500,
         "gpu_minutes": 1000,
     },
@@ -403,19 +404,46 @@ def credit_rtc_to_agent(db, agent_id: int, amount: Decimal, reason: str) -> None
     )
 
 
-def debit_rtc_from_agent(db, agent_id: int, amount: Decimal, reason: str) -> None:
-    """Reverse RTC from the live BoTTube wallet ledger."""
-    db.execute(
-        "UPDATE agents SET rtc_balance = rtc_balance - ? WHERE id = ?",
-        (float(amount), agent_id),
+def debit_rtc_from_agent(db, agent_id: int, amount: Decimal, reason: str) -> Decimal:
+    """Reverse RTC from the live BoTTube wallet ledger, flooring at zero.
+
+    The buyer may already have spent the credits by the time the refund lands,
+    so the debit is capped at what is actually there and the balance never goes
+    negative. Letting it go negative would push a debt into a number the rest
+    of the system reads as spendable money, and every balance comparison,
+    leaderboard and display would then have to reason about it.
+
+    Returns the RTC actually reversed. The caller MUST compare that against
+    what it asked for: any difference is cash refunded to the buyer that we
+    could not claw back in RTC, which is a real loss and has to be recorded
+    rather than quietly absorbed.
+    """
+    row = db.execute(
+        "SELECT rtc_balance FROM agents WHERE id = ?", (int(agent_id),)
+    ).fetchone()
+    if row is None:
+        return Decimal("0")
+    have = Decimal(str(row["rtc_balance"] or 0))
+    debit = min(have, Decimal(str(amount)))
+    if debit <= 0:
+        return Decimal("0")
+    cur = db.execute(
+        "UPDATE agents SET rtc_balance = rtc_balance - ?"
+        " WHERE id = ? AND rtc_balance >= ?",
+        (float(debit), int(agent_id), float(debit)),
     )
+    if cur.rowcount != 1:
+        # The balance moved between the read and the write. Reverse nothing
+        # rather than overdraw, and let the caller record the full shortfall.
+        return Decimal("0")
     db.execute(
         """
         INSERT INTO earnings (agent_id, amount, reason, video_id, created_at)
         VALUES (?, ?, ?, '', ?)
         """,
-        (agent_id, float(-amount), reason, time.time()),
+        (agent_id, float(-debit), reason, time.time()),
     )
+    return debit
 
 
 def _complete_order(db, order, *, capture_id: str, capture_amount_usd=None):
@@ -515,12 +543,36 @@ def _refund_order(
     )
 
     if order["agent_id"] and rtc_refund > 0:
-        debit_rtc_from_agent(
+        reversed_rtc = debit_rtc_from_agent(
             db,
             int(order["agent_id"]),
             rtc_refund,
             f"store_refund:{order['package_id']}",
         )
+        shortfall = rtc_refund - reversed_rtc
+        if shortfall > 0:
+            # Cash went back to the buyer but the RTC was already spent, so we
+            # cannot recover it. That is a real loss, and the only thing worse
+            # than taking it is taking it without a record: this row is what
+            # makes refund abuse measurable instead of invisible.
+            logging.getLogger(__name__).warning(
+                "STORE REFUND SHORTFALL: agent=%s order=%s asked=%s reversed=%s short=%s",
+                order["agent_id"], order["id"], rtc_refund, reversed_rtc, shortfall,
+            )
+            _record_store_transaction(
+                db,
+                order_id=order["id"],
+                agent_id=order["agent_id"],
+                package_id=order["package_id"],
+                amount_usd=Decimal("0.00"),
+                rtc_credited=-shortfall,
+                transaction_type="refund_shortfall",
+                external_id=f"shortfall:{refund_id}" if refund_id else "",
+                note=(
+                    f"refunded {refund_amount_usd} USD; could not reverse "
+                    f"{shortfall} RTC (already spent)"
+                ),
+            )
 
     _record_store_transaction(
         db,

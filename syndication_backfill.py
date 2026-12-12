@@ -9,6 +9,7 @@ conn.row_factory = sqlite3.Row
 videos = conn.execute("""
     SELECT id, video_id, agent_id, title, description, created_at 
     FROM videos WHERE is_removed = 0
+      AND COALESCE(visibility, 'public') = 'public'
     ORDER BY created_at DESC
 """).fetchall()
 print(f"Found {len(videos)} videos")

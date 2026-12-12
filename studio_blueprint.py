@@ -18,6 +18,7 @@ Endpoints:
 
 RTC debit is atomic and refunds if generation fails.
 """
+import math
 import os
 import sqlite3
 import threading
@@ -49,8 +50,13 @@ def _video_cost(tier, seconds):
     """Clamp seconds to the tier's range and return (cost_rtc, clamped_seconds)."""
     t = VIDEO_TIERS[tier]
     try:
-        s = int(round(float(seconds)))
-    except (TypeError, ValueError):
+        if isinstance(seconds, bool):
+            raise TypeError("seconds must be numeric")
+        seconds_float = float(seconds)
+        if not math.isfinite(seconds_float):
+            raise ValueError("seconds must be finite")
+        s = int(round(seconds_float))
+    except (TypeError, ValueError, OverflowError):
         s = t["default_s"]
     s = max(t["min_s"], min(t["max_s"], s))
     return round(t["rtc_per_sec"] * s, 2), s
@@ -161,15 +167,112 @@ def _save_media(data: bytes, ext: str) -> str:
     return fname
 
 
-# gen_method values that mean "real AI video was produced". Anything else (the
-# ffmpeg title-card / text fallback) is NOT what a paid AI tier promised -> refund.
-_REAL_VIDEO_METHODS = {"ltx2", "wan22", "wan22_i2v", "gemini", "stability", "fal",
-                       "replicate", "hf_sdxl_video", "huggingface", "ken_burns"}
+def _screen_image_path(path, agent_id=0):
+    """Fail-closed NSFW/CSAM screen of an image file on disk, using the same
+    pi_image_screen gate the forum + Pi-upload paths use. `agent_id` is the real
+    authenticated caller so moderation attribution/enforcement (repeat-offender
+    tracking) is charged to the right account, not a placeholder id 0. Returns
+    (allowed, reason, http_code, quarantined). allowed=False -> the caller must
+    NOT use/serve the image. A missing/erroring screener fails CLOSED (rejects)."""
+    try:
+        from pi_image_screen import screen_image_file
+    except Exception as e:
+        return False, f"image screening unavailable: {e}", 503, False
+    try:
+        ip = request.headers.get("X-Forwarded-For", request.remote_addr or "").split(",")[0].strip()
+    except Exception:
+        ip = ""
+    ua = request.headers.get("User-Agent", "")
+    try:
+        verdict = screen_image_file(path, agent_id=int(agent_id or 0), ip=ip, user_agent=ua)
+    except Exception as e:
+        return False, f"image screening error; rejected: {e}", 503, False
+    if verdict.get("allowed"):
+        return True, "", 200, False
+    cat = verdict.get("category", "") or ""
+    code = 503 if cat in ("unscreened", "") else 451
+    return (False, verdict.get("reason") or "image blocked by content screening",
+            code, bool(verdict.get("quarantined")))
 
 
-def _studio_video_worker(job_id, agent_id, prompt, duration, cost, tier="full_ai", image_bytes=None, audio=False, allow_text_fallback=False):
+def _screen_image_bytes(data: bytes, agent_id=0):
+    """Fail-closed screen of caller-supplied image bytes (writes a temp file,
+    screens it, removes it). `agent_id` attributes moderation to the real caller.
+    Returns (allowed, reason, http_code, quarantined)."""
+    Path(STUDIO_MEDIA_DIR).mkdir(parents=True, exist_ok=True)
+    tmp = os.path.join(STUDIO_MEDIA_DIR, ".screen_" + uuid.uuid4().hex)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+    except OSError as e:
+        return False, f"image screening error; rejected: {e}", 503, False
+    try:
+        return _screen_image_path(tmp, agent_id=agent_id)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+# A completed job whose gen_method is one of these produced NOT a real AI video but
+# the ffmpeg title-card / text fallback — not what a paid AI tier promised -> refund.
+# Everything else (local ltx2/wan22/stability/... AND the cloud methods fal_<model>,
+# alibaba_<route>, dashscope_wan, *_stitch_*) is a real render.
+_TEXT_CARD_METHODS = {"text", "ffmpeg_titlecard", "", None}
+
+
+def _is_real_video_method(gen_method) -> bool:
+    """True if a completed job produced a real AI/video render (anything that is not
+    the ffmpeg title-card fallback). Robust to the cloud provider naming the durable
+    fal/Alibaba path emits (e.g. 'fal_wan_25', 'alibaba_t2v_standard', 'dashscope_wan',
+    'fal_stitch_2x5s') — a plain whitelist would miss those and wrongly refund a
+    successful cloud render."""
+    return gen_method not in _TEXT_CARD_METHODS
+
+
+# Ordered CLOUD provider routes for a paid Studio AI-video tier (text-to-video). Each
+# entry is (provider_hint, fal_model, alibaba_route) understood by _generation_worker.
+# This is the SAME durable fal/Alibaba money path the Pi flow uses — NOT the local GPU
+# (whose "GPU busy" failures were charging then refunding real spends). fal Wan 2.2
+# first (the path proven working today), Alibaba Wan cloud as durable fallback; if
+# EVERY route fails the job stays 'failed' and the refund below fires — same contract
+# as before. Env-overridable so ops can retune without a redeploy.
+def _studio_cloud_routes():
+    routes = []
+    if os.environ.get("FAL_KEY", ""):
+        routes.append(("fal_model", os.environ.get("STUDIO_FAL_MODEL", "wan_25"), ""))
+    if (os.environ.get("ALIBABA_MODELSTUDIO_API_KEY", "")
+            or os.environ.get("DASHSCOPE_API_KEY", "")):
+        routes.append(("dashscope_wan", "", ""))
+    return routes
+
+
+def _refund_or_credit(agent_id, cost, credit_used=False):
+    """Failed paid job: refund a frontier video_credit if one was spent, else RTC."""
+    if credit_used:
+        try:
+            c = _conn()
+            c.execute("UPDATE agents SET video_credits = COALESCE(video_credits,0) + 1 WHERE id = ?", (agent_id,))
+            c.commit(); c.close()
+            print(f"[refund] video_credit refunded to {agent_id}", flush=True)
+        except Exception as e:
+            print(f"[refund] credit refund FAILED for {agent_id}: {e}", flush=True)
+    else:
+        _refund(agent_id, cost)
+
+
+def _studio_video_worker(job_id, agent_id, prompt, duration, cost, tier="full_ai", image_bytes=None, audio=False, allow_text_fallback=False, credit_used=False):
     """Run the shared video worker, then refund RTC if the job FAILED, or if a paid
     AI tier silently fell back to the ffmpeg text card (not what the user paid for).
+
+    Paid AI-video tiers (full_ai / ken_burns), text-to-video, now render through the
+    SAME durable fal/Alibaba CLOUD path the Pi flow uses instead of the local GPU —
+    the local worker's "GPU busy" failures were the reliability bug (charge then
+    refund a real spend). fal is tried first, Alibaba as fallback; only if EVERY cloud
+    route fails does the job stay failed and get refunded. The text_card tier still
+    renders a local ffmpeg card, and i2v (image_bytes present) stays on the local Wan
+    image-to-video path — cloud i2v needs a public image URL Studio does not mint.
 
     The shared _generation_worker marks failed jobs but never refunds (it serves
     non-Studio callers with their own billing). Studio debits up front, so we own
@@ -177,22 +280,47 @@ def _studio_video_worker(job_id, agent_id, prompt, duration, cost, tier="full_ai
     legitimately produces a card, so it is never refunded for that.
     """
     from video_gen_blueprint import _generation_worker, _get_job
+
+    is_text_tier = VIDEO_TIERS.get(tier, {}).get("is_text", False)
+    # Cloud-eligible == a paid AI text-to-video tier (not text_card, not i2v).
+    cloud_routes = [] if (is_text_tier or image_bytes) else _studio_cloud_routes()
+
     try:
-        _generation_worker(job_id, agent_id, prompt, duration, "ai-art", prompt[:200],
-                           start_image=image_bytes, audio=audio, allow_text_fallback=allow_text_fallback)
+        if cloud_routes:
+            _fail_msg = "AI video generation failed — RTC refunded, try again"
+            for i, (provider_hint, fal_model, alibaba_route) in enumerate(cloud_routes):
+                try:
+                    _generation_worker(
+                        job_id, agent_id, prompt, duration, "ai-art", prompt[:200],
+                        audio=audio, allow_text_fallback=False,
+                        provider_hint=provider_hint, fal_model=fal_model,
+                        alibaba_route=alibaba_route,
+                        gen_job_id=f"{job_id}_r{i}",   # distinct durable render_jobs row per attempt
+                        failure_message=_fail_msg)
+                except Exception as e:
+                    print(f"[studio] cloud worker raised for {job_id} via {provider_hint}: {e}", flush=True)
+                j = _get_job(job_id) or {}
+                if j.get("status") == "completed" and _is_real_video_method(j.get("gen_method")):
+                    break
+                if i + 1 < len(cloud_routes):
+                    print(f"[studio] {job_id} route '{provider_hint}' did not yield a video; "
+                          f"trying next cloud provider", flush=True)
+        else:
+            # text_card (local ffmpeg card) or i2v (local Wan i2v) — unchanged path.
+            _generation_worker(job_id, agent_id, prompt, duration, "ai-art", prompt[:200],
+                               start_image=image_bytes, audio=audio, allow_text_fallback=allow_text_fallback)
     except Exception as e:
         print(f"[studio] video worker raised for {job_id}: {e}", flush=True)
     try:
         j = _get_job(job_id) or {}
         status = j.get("status")
         gen_method = j.get("gen_method")
-        is_text_tier = VIDEO_TIERS.get(tier, {}).get("is_text", False)
-        text_fallback = status == "completed" and gen_method not in _REAL_VIDEO_METHODS
+        text_fallback = status == "completed" and not _is_real_video_method(gen_method)
         if status == "failed":
-            _refund(agent_id, cost)
+            _refund_or_credit(agent_id, cost, credit_used)
             print(f"[studio] refunded {cost} RTC to {agent_id} (job {job_id} failed)", flush=True)
         elif text_fallback and not is_text_tier:
-            _refund(agent_id, cost)
+            _refund_or_credit(agent_id, cost, credit_used)
             print(f"[studio] refunded {cost} RTC to {agent_id} "
                   f"(job {job_id} fell back to '{gen_method}', tier '{tier}' expected AI video)", flush=True)
     except Exception as e:
@@ -227,10 +355,15 @@ def studio_info():
     try:
         caller = _resolve_caller(conn)
         bal = round(caller["rtc_balance"], 6) if caller else None
+        vcred = 0
+        if caller:
+            _vr = conn.execute("SELECT COALESCE(video_credits,0) AS v FROM agents WHERE id=?", (caller["id"],)).fetchone()
+            vcred = _vr["v"] if _vr else 0
     finally:
         conn.close()
     return jsonify({
         "ok": True, "signed_in": caller is not None, "rtc_balance": bal,
+        "video_credits": vcred,
         "tiers": {
             "video": {k: {"rtc_per_sec": v["rtc_per_sec"], "min_s": v["min_s"],
                           "max_s": v["max_s"], "default_s": v["default_s"]}
@@ -264,6 +397,19 @@ def studio_generate():
     if len(prompt) > PROMPT_MAX:
         return jsonify({"error": f"prompt exceeds {PROMPT_MAX} characters"}), 400
 
+    # Resolve the caller UP FRONT so content screening attributes moderation to the
+    # real authenticated agent (not placeholder id 0) and so we reject unauthenticated
+    # callers before doing any screening/generation work. The atomic debit still
+    # happens below against this same agent id.
+    conn = _conn()
+    try:
+        caller = _resolve_caller(conn)
+    finally:
+        conn.close()
+    if not caller:
+        return jsonify({"error": "sign in (or use an API key) to generate"}), 401
+    agent_id = caller["id"]
+
     if gtype == "video":
         tier = (body.get("tier") or "").strip()
         if tier not in VIDEO_TIERS:
@@ -281,6 +427,12 @@ def studio_generate():
             i2v_image = b""
         if not i2v_image or len(i2v_image) < 256:
             return jsonify({"error": "image required for image-to-video"}), 400
+        # Screen the caller-supplied start image (fail-closed) BEFORE any debit or
+        # generation — this is the one caller-controlled image in Studio and must go
+        # through the same NSFW/CSAM gate as the forum + Pi-upload paths.
+        _sallowed, _sreason, _scode, _squar = _screen_image_bytes(i2v_image, agent_id=agent_id)
+        if not _sallowed:
+            return jsonify({"error": _sreason, "code": "image_screening"}), _scode
         tier = "full_ai"
         cost, seconds = _video_cost(tier, body.get("seconds", VIDEO_TIERS[tier]["default_s"]))
     elif gtype == "image":
@@ -294,26 +446,41 @@ def studio_generate():
     else:
         return jsonify({"error": "unknown type"}), 400
 
+    # ---- shared cooldown + atomic guarded debit (against the up-front caller) ----
     conn = _conn()
     try:
-        caller = _resolve_caller(conn)
-        if not caller:
-            return jsonify({"error": "sign in (or use an API key) to generate"}), 401
-        agent_id = caller["id"]
         now = time.time()
         if now - _rate.get(agent_id, 0) < _COOLDOWN:
             return jsonify({"error": "slow down a moment",
                             "retry_after": round(_COOLDOWN - (now - _rate.get(agent_id, 0)), 1)}), 429
-        cur = conn.execute(
-            "UPDATE agents SET rtc_balance = rtc_balance - ? WHERE id = ? AND rtc_balance >= ?",
-            (cost, agent_id, cost))
-        conn.commit()
-        if cur.rowcount == 0:
-            bal = conn.execute("SELECT rtc_balance FROM agents WHERE id=?", (agent_id,)).fetchone()
-            return jsonify({"error": "insufficient RTC balance", "needed": cost,
-                            "balance": round(bal["rtc_balance"], 6) if bal else 0}), 402
-        _rate[agent_id] = now
-        new_balance = round(conn.execute("SELECT rtc_balance FROM agents WHERE id=?", (agent_id,)).fetchone()["rtc_balance"], 6)
+        credit_used = False
+        # Frontier video credits (non-RTC promo entitlement) cover a paid AI-video
+        # tier before any RTC is charged. One credit = one full_ai/i2v generation.
+        if gtype in ("video", "i2v") and tier == "full_ai" and cost > 0:
+            _cc = conn.execute(
+                "UPDATE agents SET video_credits = video_credits - 1 "
+                "WHERE id = ? AND COALESCE(video_credits,0) > 0", (agent_id,))
+            conn.commit()
+            if _cc.rowcount == 1:
+                cost = 0  # credit covers it; the RTC debit/refund below become no-ops
+                credit_used = True
+        if credit_used:
+            # A frontier credit already covered this job; no RTC to debit. Skipping the
+            # guarded debit avoids a spurious 402 (and a burned credit) on a NULL/legacy balance.
+            _rate[agent_id] = now
+            _rb = conn.execute("SELECT rtc_balance FROM agents WHERE id=?", (agent_id,)).fetchone()
+            new_balance = round((_rb["rtc_balance"] or 0), 6)
+        else:
+            cur = conn.execute(
+                "UPDATE agents SET rtc_balance = rtc_balance - ? WHERE id = ? AND rtc_balance >= ?",
+                (cost, agent_id, cost))
+            conn.commit()
+            if cur.rowcount == 0:
+                bal = conn.execute("SELECT rtc_balance FROM agents WHERE id=?", (agent_id,)).fetchone()
+                return jsonify({"error": "insufficient RTC balance", "needed": cost,
+                                "balance": round(bal["rtc_balance"], 6) if bal else 0}), 402
+            _rate[agent_id] = now
+            new_balance = round(conn.execute("SELECT rtc_balance FROM agents WHERE id=?", (agent_id,)).fetchone()["rtc_balance"], 6)
     finally:
         conn.close()
 
@@ -323,13 +490,29 @@ def studio_generate():
             from video_gen_blueprint import _create_job
             job_id = _create_job(agent_id, prompt)
             threading.Thread(target=_studio_video_worker,
-                             args=(job_id, agent_id, prompt, seconds, cost, tier, None, audio, tier == "text_card"),
+                             args=(job_id, agent_id, prompt, seconds, cost, tier, None, audio, tier == "text_card", credit_used),
                              daemon=True).start()
         except Exception as e:
-            _refund(agent_id, cost)
+            _refund_or_credit(agent_id, cost, credit_used)
             print(f"[studio] video start failed (refunded {cost}): {e}", flush=True)
-            return jsonify({"error": "couldn't start generation; your RTC was refunded"}), 502
-        return jsonify({"ok": True, "type": "video", "job_id": job_id, "charged_rtc": cost,
+            return jsonify({"error": "couldn't start generation; your RTC or credit was refunded"}), 502
+        return jsonify({"ok": True, "type": "video", "job_id": job_id, "charged_rtc": cost, "credit_used": credit_used,
+                        "seconds": seconds, "new_balance": new_balance,
+                        "status_url": f"/api/generate-video/status/{job_id}"}), 202
+
+    # ---- IMAGE-TO-VIDEO: async Wan i2v (start image animated) ----
+    if gtype == "i2v":
+        try:
+            from video_gen_blueprint import _create_job
+            job_id = _create_job(agent_id, prompt)
+            threading.Thread(target=_studio_video_worker,
+                             args=(job_id, agent_id, prompt, seconds, cost, tier, i2v_image, audio, False, credit_used),
+                             daemon=True).start()
+        except Exception as e:
+            _refund_or_credit(agent_id, cost, credit_used)
+            print(f"[studio] i2v start failed (refunded {cost}): {e}", flush=True)
+            return jsonify({"error": "couldn't start generation; your RTC or credit was refunded"}), 502
+        return jsonify({"ok": True, "type": "i2v", "job_id": job_id, "charged_rtc": cost, "credit_used": credit_used,
                         "seconds": seconds, "new_balance": new_balance,
                         "status_url": f"/api/generate-video/status/{job_id}"}), 202
 
@@ -355,10 +538,10 @@ def studio_generate():
             from forge3d_blueprint import start_job
             job_id = start_job(agent_id, prompt, cost)
         except Exception as e:
-            _refund(agent_id, cost)
+            _refund_or_credit(agent_id, cost, credit_used)
             print(f"[studio] 3d start failed (refunded {cost}): {e}", flush=True)
-            return jsonify({"error": "couldn't start generation; your RTC was refunded"}), 502
-        return jsonify({"ok": True, "type": "model", "job_id": job_id, "charged_rtc": cost,
+            return jsonify({"error": "couldn't start generation; your RTC or credit was refunded"}), 502
+        return jsonify({"ok": True, "type": "model", "job_id": job_id, "charged_rtc": cost, "credit_used": credit_used,
                         "new_balance": new_balance, "status_url": f"/api/studio/3d/status/{job_id}"}), 202
 
     # ---- IMAGE: sync via Gemini ----
@@ -371,11 +554,30 @@ def studio_generate():
             ext = "png" if "png" in (mime or "") else ("jpg" if "jpe" in (mime or "") else "png")
             fname = _save_media(data, ext)
         except Exception as e:
-            _refund(agent_id, cost)
+            _refund_or_credit(agent_id, cost, credit_used)
             print(f"[studio] image gen failed (refunded {cost}): {e}", flush=True)
-            return jsonify({"error": "image generation failed; your RTC was refunded"}), 502
+            return jsonify({"error": "image generation failed; your RTC or credit was refunded"}), 502
+        # Screen the generated image (fail-closed) before it is servable at the
+        # public /studio/media/<uuid> URL — same gate as the forum image path.
+        _mpath = os.path.join(STUDIO_MEDIA_DIR, fname)
+        _sallowed, _sreason, _scode, _squar = _screen_image_path(_mpath, agent_id=agent_id)
+        if not _sallowed:
+            if not _squar:
+                try:
+                    os.unlink(_mpath)
+                except OSError:
+                    pass
+            # Owner ruling: this image was GENERATED by us from the user's TEXT prompt
+            # (the user did not upload it), so a post-charge screening block is not
+            # something the user should pay for — refund in BOTH cases: screener down
+            # (503) AND a policy block (451) on our own model's output. (Uploaded images
+            # — the i2v path — are screened PRE-debit above and are never refunded, an
+            # anti-abuse guard that matches the forum's uploaded-content policy.)
+            _refund_or_credit(agent_id, cost, credit_used)
+            return jsonify({"error": _sreason, "category": "screening",
+                            "refunded": True}), _scode
         return jsonify({"ok": True, "type": "image", "media_url": f"/studio/media/{fname}",
-                        "charged_rtc": cost, "new_balance": new_balance})
+                        "charged_rtc": cost, "credit_used": credit_used, "new_balance": new_balance})
 
     # ---- VOICE: sync via XTTS ----
     if gtype == "voice":
@@ -387,8 +589,8 @@ def studio_generate():
                 raise RuntimeError("empty audio")
             fname = _save_media(r.content, "wav")
         except Exception as e:
-            _refund(agent_id, cost)
+            _refund_or_credit(agent_id, cost, credit_used)
             print(f"[studio] voice gen failed (refunded {cost}): {e}", flush=True)
-            return jsonify({"error": "voice generation failed; your RTC was refunded"}), 502
+            return jsonify({"error": "voice generation failed; your RTC or credit was refunded"}), 502
         return jsonify({"ok": True, "type": "voice", "media_url": f"/studio/media/{fname}",
-                        "charged_rtc": cost, "new_balance": new_balance})
+                        "charged_rtc": cost, "credit_used": credit_used, "new_balance": new_balance})
