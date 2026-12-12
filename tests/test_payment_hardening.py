@@ -221,6 +221,56 @@ def test_x402_video_list_rejects_invalid_pagination(client, monkeypatch, query, 
     assert resp.get_json() == {"error": error}
 
 
+def test_x402_rejected_request_does_not_consume_the_payment(client, monkeypatch):
+    """A malformed paid request gets a 400 before payment, so the same receipt
+    still pays for the corrected request."""
+    tx_hash = "0x" + ("5a" * 32)
+    verified = []
+
+    def _fake_verify(tx_hash_arg, network, recipient):
+        verified.append(tx_hash_arg)
+        return (
+            {
+                "tx_hash": tx_hash_arg,
+                "network": network,
+                "recipient": recipient,
+                "amount_raw": 100,
+                "amount_usdc": 0.0001,
+                "block_number": 123,
+            },
+            None,
+        )
+
+    monkeypatch.setattr(x402_payment, "_verify_evm_usdc_transfer", _fake_verify)
+    receipt = json.dumps(
+        {
+            "tx_hash": tx_hash,
+            "network": "base",
+            "recipient": x402_payment.USDC_RECEIVING_ADDRESS,
+            "amount": "0.000100",
+        }
+    )
+
+    bad = client.get("/x402/api/videos?page=0", headers={"X-PAYMENT": receipt})
+    assert bad.status_code == 400
+    assert verified == []  # the receipt was never looked at
+    assert x402_payment._lookup_consumed_payment(tx_hash) is None
+
+    good = client.get("/x402/api/videos?page=1", headers={"X-PAYMENT": receipt})
+    # The payment layer accepted the receipt. The listing itself is not under
+    # test: in full-suite order this module's DB bootstrap can be skipped
+    # (#2311) and the handler then fails after payment.
+    assert good.status_code not in (400, 402)
+    assert verified == [tx_hash]
+    assert x402_payment._lookup_consumed_payment(tx_hash) is not None
+
+
+def test_x402_search_without_query_is_400_even_without_payment(client):
+    resp = client.get("/x402/api/search")
+    assert resp.status_code == 400
+    assert resp.get_json() == {"error": "query parameter q required"}
+
+
 def test_store_capture_credits_agent_balance_and_earnings(client, monkeypatch):
     agent_id = _insert_agent("merchant", "bottube_sk_merchant")
 

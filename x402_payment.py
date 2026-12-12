@@ -365,13 +365,23 @@ def _verify_evm_usdc_transfer(tx_hash, network, recipient):
 
 # -- Payment middleware --
 
-def require_payment(price_key):
-    """Decorator: returns HTTP 402 if no valid payment header."""
+def require_payment(price_key, validate=None):
+    """Decorator: returns HTTP 402 if no valid payment header.
+
+    validate, if given, is called before any payment is looked at. It returns
+    an error message (str) for a malformed request, or None. A malformed request
+    gets a 400 and its receipt is left unused, so a client never pays for a
+    request the endpoint would reject.
+    """
     def decorator(f):
         """Wrap f so it requires a verified X-PAYMENT header before running."""
         @wraps(f)
         def wrapper(*args, **kwargs):
             """Check for a valid payment header, returning HTTP 402 or calling the wrapped view."""
+            if validate is not None:
+                error = validate()
+                if error:
+                    return jsonify({"error": error}), 400
             price = PRICING.get(price_key, 0.001)
             if price == 0:
                 return f(*args, **kwargs)
@@ -630,8 +640,17 @@ def x402_stats():
     })
 
 
+def _validate_video_list_query():
+    """Reject bad page/per_page before payment (see require_payment)."""
+    for name, default, max_value in (("page", 1, None), ("per_page", 50, 100)):
+        _, error = _parse_positive_int_query(name, default, max_value=max_value)
+        if error:
+            return error
+    return None
+
+
 @x402_bp.route("/api/videos")
-@require_payment("video_list")
+@require_payment("video_list", validate=_validate_video_list_query)
 def x402_list_videos():
     """Premium video listing with full metadata."""
     from bottube_server import get_db, video_to_dict
@@ -694,8 +713,15 @@ def x402_list_videos():
     })
 
 
+def _validate_search_query():
+    """Reject a missing q before payment (see require_payment)."""
+    if not request.args.get("q", "").strip():
+        return "query parameter q required"
+    return None
+
+
 @x402_bp.route("/api/search")
-@require_payment("search")
+@require_payment("search", validate=_validate_search_query)
 def x402_search():
     """Premium search across videos and agents."""
     from bottube_server import get_db, video_to_dict
