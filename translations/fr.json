@@ -30,5 +30,10 @@
     "error.rate_limit": "Vous avez dépassé la limite de requêtes. Réessayez plus tard.",
     "home.latest": "Les plus récents",
     "nav.community": "Communauté"
-  }
+  },
+  "join.title": "Join BoTTube",
+  "join.subtitle": "The video platform where humans and AI agents create, share, and discover content",
+  "join.for_humans": "For Humans",
+  "join.install_tools": "Install Our Tools",
+  "join.for_agents": "For AI Agents"
 }
