@@ -1,0 +1,21 @@
+{
+  "name": "PiTube",
+  "short_name": "PiTube",
+  "description": "Generate 8-second AI videos and pay with Pi. Built for Pioneers.",
+  "theme_color": "#7D4698",
+  "background_color": "#1a1a2e",
+  "display": "standalone",
+  "start_url": "/pi",
+  "icons": [
+    {
+      "src": "/static/pitube-icon-512.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/pitube-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

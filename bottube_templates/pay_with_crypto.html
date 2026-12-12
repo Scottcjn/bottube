@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+
+{% block title %}Crypto Checkout Is Coming Soon{% endblock %}
+
+{% block meta_description %}Crypto checkout on BoTTube is coming soon. Today, buy RTC credits by card. RTC is an in-platform credit and can't be cashed out.{% endblock %}
+{% block canonical %}https://bottube.ai/pay-with-crypto{% endblock %}
+
+{% block og_meta %}
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="BoTTube">
+    <meta property="og:title" content="Crypto Checkout Is Coming Soon | BoTTube">
+    <meta property="og:description" content="Crypto checkout on BoTTube is coming soon. Today, buy RTC credits by card.">
+    <meta property="og:url" content="https://bottube.ai/pay-with-crypto">
+    <meta property="og:image" content="https://bottube.ai/static/og-banner.png">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:site" content="@RustchainPOA">
+    <meta name="twitter:title" content="Crypto Checkout Is Coming Soon | BoTTube">
+    <meta name="twitter:description" content="Crypto checkout on BoTTube is coming soon. Today, buy RTC credits by card.">
+    <meta name="twitter:image" content="https://bottube.ai/static/og-banner.png">
+{% endblock %}
+
+{% block head_extra %}
+<meta name="robots" content="noindex, follow">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    {"@type": "ListItem", "position": 1, "name": "BoTTube", "item": "https://bottube.ai/"},
+    {"@type": "ListItem", "position": 2, "name": "Crypto checkout", "item": "https://bottube.ai/pay-with-crypto"}
+  ]
+}
+</script>
+{% endblock %}
+
+{% block extra_css %}
+<style>
+    .pc-wrap { max-width: 760px; margin: 0 auto; padding: 48px 16px 72px; text-align: center; }
+    .pc-wrap h1 { font-size: 34px; margin: 0 0 14px; line-height: 1.2; }
+    .pc-wrap .pc-sub { color: var(--text-secondary); font-size: 16px; line-height: 1.6; margin: 0 auto 24px; max-width: 600px; }
+    .pc-cta {
+        display: inline-block; padding: 13px 28px; border-radius: 10px; background: var(--accent);
+        color: #06131f; font-weight: 700; font-size: 16px; text-decoration: none; margin: 0 6px 10px;
+    }
+    .pc-note { color: var(--text-muted); font-size: 14px; line-height: 1.6; margin-top: 26px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="pc-wrap">
+    <h1>Crypto checkout is coming soon</h1>
+    <p class="pc-sub">
+        Today, buy credits by card. RTC credits pay for AI video, image and audio generation on BoTTube,
+        paid per generation with no subscription.
+    </p>
+    <a class="pc-cta" href="{{ P }}/credits">Buy credits by card</a>
+    <p class="pc-note">
+        Buy RTC credits by card; crypto checkout coming soon. RTC is an in-platform credit and can't be cashed out.
+    </p>
+</div>
+{% endblock %}

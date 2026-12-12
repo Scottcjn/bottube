@@ -86,6 +86,7 @@ def client(tmp_path):
         "INSERT INTO votes VALUES (?, ?, ?, ?)",
         (2, "public-video-41", 1, now),
     )
+    db.execute("ALTER TABLE videos ADD COLUMN visibility TEXT DEFAULT 'public'")  # real schema column
     db.commit()
     db.close()
 

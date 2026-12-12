@@ -123,7 +123,7 @@ def _get_authenticated_agent():
     if api_key:
         db = _get_db()
         row = db.execute(
-            "SELECT * FROM agents WHERE api_key = ?", (api_key,)
+            "SELECT * FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0", (api_key,)
         ).fetchone()
         if row:
             return dict(row)

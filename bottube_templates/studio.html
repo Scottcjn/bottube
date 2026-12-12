@@ -129,7 +129,7 @@
 
   <div class="st-foot">
     Generation engine is pluggable — more backends soon. RTC powers it; no gatekeepers.
-    Need RTC? <a href="/bridge/wrtc">Bridge credits</a>.
+    Need credits? <a href="/redeem">Redeem a code</a>.
   </div>
 </div>
 
@@ -267,7 +267,27 @@
         voiceEnabled = d.voice_enabled !== false;
         try { i2vRate = d.tiers.video.full_ai.rtc_per_sec || 1.0; window.stSecondsI2v && window.stSecondsI2v(); } catch (e) {}
         if (!signedIn) { setLoginPrompt(); setBusy(true); }
-        else { setBalance(d.rtc_balance); }
+        else {
+          setBalance(d.rtc_balance);
+          // Frontier credits (prod-only): premium video is free while credits last.
+          var _fc = parseInt(d.video_credits, 10) || 0;
+          var sep = document.createTextNode(" \u00a0\u00b7\u00a0 ");
+          if (_fc > 0) {
+            var fcEl = document.createElement("span");
+            fcEl.style.color = "#ffcf33"; fcEl.style.fontWeight = "700";
+            fcEl.textContent = _fc + " frontier credits";
+            var fcNote = document.createElement("span");
+            fcNote.style.color = "var(--text-secondary)"; fcNote.style.fontSize = "12px";
+            fcNote.textContent = " \u2014 premium video is free while you have credits";
+            balEl.append(sep, fcEl, " ", fcNote);
+            var _fb = document.querySelector('.tier .gen[data-tier="full_ai"]');
+            if (_fb) _fb.textContent = "Generate \u00b7 uses 1 frontier credit";
+          } else {
+            var rl = document.createElement("a");
+            rl.href = "/redeem"; rl.style.fontSize = "12px"; rl.textContent = "Redeem a code";
+            balEl.append(sep, rl);
+          }
+        }
         if (!voiceEnabled) {
           var vb = document.getElementById("voice-btn");
           if (vb) { vb.disabled = true; vb.textContent = "Voice temporarily unavailable"; }

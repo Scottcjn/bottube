@@ -61,3 +61,29 @@ export type {
   // Video Description
   VideoDescription,
 } from './types';
+
+export type {
+  StudioInfo,
+  GenerationJob,
+  GenerationStatus,
+  StudioMedia,
+  ImageModelsResponse,
+  ForumImageResponse,
+  ForumFeedResponse,
+  CreditPackagesResponse,
+  CheckoutResponse,
+  CryptoInfo,
+  CryptoInvoice,
+  MyVideosResponse,
+  // Persistent characters
+  Character,
+  CharacterResponse,
+  CharacterListResponse,
+  CharacterGenerateResponse,
+  // Audio Studio
+  AudioModel,
+  AudioModelsResponse,
+  AudioLayer,
+  AudioJob,
+  AudioStatus,
+} from './types';

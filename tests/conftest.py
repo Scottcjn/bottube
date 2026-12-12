@@ -12,6 +12,10 @@ import pytest
 
 from ci_quarantine import QUARANTINE_ISSUE, QUARANTINED
 
+# Startup reconcilers in bottube_server spawn threads that would race the
+# per-test temporary databases. Set before any test imports the server.
+os.environ.setdefault("BOTTUBE_DISABLE_STARTUP_RECOVERY", "1")
+
 # Modules that cannot be imported at all: each tests a helper that was never
 # merged to main (the test half of a squash-merged PR landed without the code
 # half). Tracked in QUARANTINE_ISSUE; delete a line here once its module
@@ -90,6 +94,12 @@ def app():
             if "banano_blueprint" in mod_name:
                 del sys.modules[mod_name]
             if "captions_blueprint" in mod_name:
+                del sys.modules[mod_name]
+            # translation_routes does `from bottube_server import get_db` at
+            # import time. If it stays cached, the freshly imported server
+            # registers a blueprint whose get_db belongs to the previous
+            # module (and the previous test's deleted temp database).
+            if "translation_routes" in mod_name:
                 del sys.modules[mod_name]
 
         sys.path.insert(0, str(server_path))

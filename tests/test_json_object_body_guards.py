@@ -26,7 +26,8 @@ def test_app(tmp_path, monkeypatch):
             sol_address TEXT,
             rtc_balance REAL DEFAULT 100.0,
             coinbase_address TEXT,
-            coinbase_wallet_created INTEGER DEFAULT 0
+            coinbase_wallet_created INTEGER DEFAULT 0,
+            is_banned INTEGER DEFAULT 0
         )
         """
     )

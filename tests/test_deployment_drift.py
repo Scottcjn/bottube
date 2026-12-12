@@ -451,7 +451,8 @@ def test_repository_configs_are_valid_offline():
 
     assert policy["status"] == "pass"
     assert policy["inventory"]["openapi_operations"] == 30
-    assert policy["inventory"]["application_operations"] == 354
+    # 354 on main + 12 prod-only routes merged by the Dec 2026 prod reconcile.
+    assert policy["inventory"]["application_operations"] == 366
     assert len(policy["drift"]["missing_in_code"]) == 23
     assert canary["status"] == "pass"
     assert canary["inventory"]["canary_operations"] == 14
