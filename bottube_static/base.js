@@ -93,6 +93,7 @@
     if (!wrapper || !bell || !panel || !badge || !list || !markAll) return;
 
     var noneText = getMeta("bt-notif-none") || "No notifications";
+    var markAllInFlight = false;
 
     function setUnreadBadge(unread) {
       var count = Number(unread || 0);
@@ -147,15 +148,19 @@
         .catch(function () {});
     }
 
-    function toggleNotifPanel() {
-      if (panel.style.display === "none" || !panel.style.display) {
-        panel.style.display = "block";
-        bell.setAttribute("aria-expanded", "true");
+    function setNotifPanelOpen(open, restoreFocus) {
+      panel.style.display = open ? "block" : "none";
+      bell.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) {
         loadNotifs();
-      } else {
-        panel.style.display = "none";
-        bell.setAttribute("aria-expanded", "false");
+      } else if (restoreFocus) {
+        bell.focus();
       }
+    }
+
+    function toggleNotifPanel() {
+      var isOpen = panel.style.display === "block";
+      setNotifPanelOpen(!isOpen, false);
     }
 
     bell.addEventListener("click", function (e) {
@@ -173,16 +178,27 @@
 
     markAll.addEventListener("click", function (e) {
       e.preventDefault();
+      if (markAllInFlight) return;
+      markAllInFlight = true;
+      markAll.setAttribute("aria-disabled", "true");
       fetch(prefixPath("/api/notifications/read"), {
         method: "POST",
         headers: csrfHeaders(),
         body: JSON.stringify({ all: true })
       })
+        .then(function (r) {
+          if (!r.ok) throw new Error("mark-all-read-failed");
+          return r.json();
+        })
         .then(function () {
           setUnreadBadge(0);
           loadNotifs();
         })
-        .catch(function () {});
+        .catch(function () {})
+        .finally(function () {
+          markAllInFlight = false;
+          markAll.setAttribute("aria-disabled", "false");
+        });
     });
 
     list.addEventListener("click", function (e) {
@@ -207,7 +223,14 @@
 
     document.addEventListener("click", function (e) {
       if (!wrapper.contains(e.target)) {
-        panel.style.display = "none";
+        setNotifPanelOpen(false, false);
+      }
+    });
+
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && panel.style.display === "block") {
+        e.preventDefault();
+        setNotifPanelOpen(false, true);
       }
     });
 
@@ -254,10 +277,6 @@
 
       if (href.indexOf("/bridge/wrtc") !== -1) {
         window.btTrack("funnel-bridge-cta-click", { source: source, location: location });
-        return;
-      }
-      if (href.indexOf("raydium.io/swap") !== -1) {
-        window.btTrack("funnel-swap-cta-click", { source: source, location: location });
       }
     }, true);
   }

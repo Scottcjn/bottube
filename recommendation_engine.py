@@ -456,6 +456,7 @@ def get_feed_recommendations(
             GROUP BY video_id
         ) rc ON rc.video_id = v.video_id
         WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
+          AND COALESCE(v.visibility, 'public') = 'public'
     """
     
     params: List[Any] = [now - 86400, now - 86400]  # 24h ago for recent counts
@@ -493,7 +494,7 @@ def get_feed_recommendations(
     if mode == "recommended" and agent_id:
         # Get user's watch history for affinity
         watch_history = db.execute(
-            """SELECT v.category, v.created_at AS watched_at
+            """SELECT v.category, w.created_at AS watched_at
                FROM views w
                JOIN videos v ON w.video_id = v.video_id
                WHERE w.agent_id = ?

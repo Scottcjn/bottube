@@ -62,26 +62,52 @@ def _address_from_pub(pub_hex: str) -> str:
     return "RTC" + hashlib.sha256(bytes.fromhex(pub_hex)).hexdigest()[:40]
 
 
+def _decode_hex_bytes(value) -> bytes | None:
+    """Decode hex string input to bytes, returning None for non-strings or malformed hex."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        return None
+
+
 def verify_envelope(env: dict) -> dict:
     """Offline crypto verification. Returns {ok, checks, commitment}.
     Media-binding and on-chain checks are performed by clients (the verifier
     re-fingerprints the actual video and queries the anchor)."""
+    if not isinstance(env, dict):
+        return {
+            "ok": False,
+            "checks": {
+                "version": False,
+                "address_binding": False,
+                "commitment": False,
+                "signature": False,
+            },
+            "commitment": "",
+        }
     checks = {}
-    sender = env.get("sender", {}) or {}
-    pub = sender.get("public_key", "") or ""
-    addr = sender.get("address", "") or ""
+    sender = env.get("sender")
+    sender = sender if isinstance(sender, dict) else {}
+    pub = sender.get("public_key")
+    pub_bytes = _decode_hex_bytes(pub)
+    addr = sender.get("address")
 
     checks["version"] = env.get("avap") == AVAP_VERSION
-    checks["address_binding"] = bool(pub) and addr == _address_from_pub(pub)
+    checks["address_binding"] = bool(pub_bytes) and isinstance(addr, str) and addr == _address_from_pub(pub)
 
     core = _canonical(_signed_core(env))
     commitment = _sha256_hex(core)
-    checks["commitment"] = commitment == (env.get("anchor", {}) or {}).get("commitment")
+    anchor = env.get("anchor")
+    anchor = anchor if isinstance(anchor, dict) else {}
+    checks["commitment"] = commitment == anchor.get("commitment")
 
+    sig_bytes = _decode_hex_bytes(env.get("sig"))
     sig_ok = False
-    if pub and env.get("sig"):
+    if pub_bytes and sig_bytes:
         try:
-            VerifyKey(bytes.fromhex(pub)).verify(core, bytes.fromhex(env["sig"]))
+            VerifyKey(pub_bytes).verify(core, sig_bytes)
             sig_ok = True
         except (BadSignatureError, ValueError):
             sig_ok = False
@@ -129,34 +155,52 @@ def _conn():
     return sqlite3.connect(str(DB_PATH))
 
 
+def _json_object_body():
+    """Return a JSON object body, treating an empty body as the historical empty object."""
+    data = request.get_json(silent=True)
+    if data is None:
+        return {}, None
+    if not isinstance(data, dict):
+        return None, (jsonify({"error": "JSON body must be an object"}), 400)
+    return data, None
+
+
+def _text_field(data: dict, field_name: str):
+    """Return a request text field or a 400 response for values SQLite cannot bind safely."""
+    value = data.get(field_name, "")
+    if value is None:
+        return "", None
+    if not isinstance(value, str):
+        return None, (jsonify({"error": f"{field_name} must be a string"}), 400)
+    return value, None
+
+
 # --------------------------------------------------------------------------- #
 # anchoring
 # --------------------------------------------------------------------------- #
 @avap_bp.route("/avap/anchor", methods=["POST"])
 def avap_anchor():
     """Record a commitment hash as anchored, idempotently returning the existing tx if already anchored."""
-    data = request.get_json(silent=True)
-    if data is not None and not isinstance(data, dict):
-        return jsonify({"error": "Request body must be a JSON object"}), 400
-    data = data or {}
+    data, error = _json_object_body()
+    if error:
+        return error
 
-    raw_commitment = data.get("commitment")
-    if not isinstance(raw_commitment, str):
-        return jsonify({"error": "invalid commitment (want 64-hex sha256)"}), 400
-
-    commitment = raw_commitment.strip().lower()
+    commitment_raw, error = _text_field(data, "commitment")
+    if error:
+        return error
+    commitment = commitment_raw.strip().lower()
     if len(commitment) != 64 or any(c not in "0123456789abcdef" for c in commitment):
         return jsonify({"error": "invalid commitment (want 64-hex sha256)"}), 400
 
-    video_id = data.get("video_id", "")
-    if video_id is not None and not isinstance(video_id, str):
-        return jsonify({"error": "video_id must be a string"}), 400
-    video_id = (video_id or "").strip()
+    video_id, error = _text_field(data, "video_id")
+    if error:
+        return error
+    video_id = video_id.strip()
 
-    sender = data.get("sender", "")
-    if sender is not None and not isinstance(sender, str):
-        return jsonify({"error": "sender must be a string"}), 400
-    sender = (sender or "").strip()
+    sender, error = _text_field(data, "sender")
+    if error:
+        return error
+    sender = sender.strip()
 
     conn = _conn()
     try:
@@ -210,6 +254,13 @@ def avap_attach(video_id):
     if not result["ok"]:
         return jsonify({"error": "envelope failed verification", "checks": result["checks"]}), 422
 
+    recipient, error = _text_field(env, "recipient")
+    if error:
+        return error
+    msg_type, error = _text_field(env, "type")
+    if error:
+        return error
+
     sender = (env.get("sender") or {}).get("address", "")
     conn = _conn()
     try:
@@ -217,8 +268,8 @@ def avap_attach(video_id):
             "INSERT OR REPLACE INTO avap_envelopes "
             "(commitment, video_id, sender, recipient, msg_type, envelope, verified, created_at) "
             "VALUES (?,?,?,?,?,?,1,?)",
-            (result["commitment"], video_id, sender, env.get("recipient", ""),
-             env.get("type", ""), _canonical(env).decode("utf-8"), time.time()),
+            (result["commitment"], video_id, sender, recipient,
+             msg_type, _canonical(env).decode("utf-8"), time.time()),
         )
         conn.commit()
     finally:

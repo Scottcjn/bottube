@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -74,6 +75,43 @@ def client(monkeypatch, tmp_path):
     bottube_server.init_db()
     bottube_server.app.config["TESTING"] = True
     yield bottube_server.app.test_client()
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("page=abc", {"error": "page must be an integer", "param": "page"}),
+        ("page=0", {"error": "page must be >= 1", "param": "page"}),
+        ("page=10001", {"error": "page must be <= 10000", "param": "page"}),
+        ("per_page=bad", {"error": "per_page must be an integer", "param": "per_page"}),
+        ("per_page=0", {"error": "per_page must be >= 1", "param": "per_page"}),
+        ("per_page=101", {"error": "per_page must be <= 100", "param": "per_page"}),
+    ],
+)
+def test_admin_badges_rejects_invalid_pagination_before_db(client, monkeypatch, query, expected):
+    def unexpected_db_access():
+        raise AssertionError("invalid pagination must be rejected before database access")
+
+    monkeypatch.setattr(bottube_server, "get_db", unexpected_db_access)
+    response = client.get(
+        f"/api/admin/badges?{query}",
+        headers={"X-Admin-Key": "test-admin"},
+    )
+
+    assert response.status_code == 400
+    assert response.get_json() == expected
+
+
+@pytest.mark.parametrize(("query", "page", "per_page"), [("", 1, 25), ("?page=2&per_page=1", 2, 1)])
+def test_admin_badges_preserves_valid_pagination(client, query, page, per_page):
+    response = client.get(
+        f"/api/admin/badges{query}",
+        headers={"X-Admin-Key": "test-admin"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["page"] == page
+    assert response.get_json()["per_page"] == per_page
 
 
 def _insert_agent(agent_name: str, api_key: str, *, is_human: bool = False) -> int:
@@ -348,3 +386,15 @@ def test_badge_candidates_follow_referral_activation_and_scout_thresholds(client
     assert len(scout_badges) == 1
     assert scout_badges[0]["evidence"]["pair_count"] == 3
     assert 3 in scout_badges[0]["evidence"]["bonus_thresholds_reached"]
+
+
+def test_badges_page_verification_preview_iframe_has_an_accessible_name(client):
+    """The live "Sandboxed iframe widget" preview needs a `title` so screen
+    readers can name the frame (WCAG 4.1.2); the sample embed code below it
+    already carried one, the rendered preview did not."""
+    response = client.get("/badges")
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    preview = re.search(r'<iframe[^>]*/embed/verify/[^>]*>', html)
+    assert preview is not None, "verification preview iframe missing from /badges"
+    assert 'title="BoTTube verification preview"' in preview.group(0)

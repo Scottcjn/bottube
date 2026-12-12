@@ -146,6 +146,19 @@ def test_owner_can_still_record_own_signal(client, victim):
     assert resp.status_code == 200, resp.get_json()
 
 
+@pytest.mark.parametrize("endpoint", ["update", "signal"])
+def test_mood_writes_reject_non_object_json(client, victim, endpoint):
+    """Arrays must produce a client error instead of crashing on ``.get``."""
+    resp = client.post(
+        f"/api/v1/agents/{victim['agent_name']}/mood/{endpoint}",
+        json=["not", "an", "object"],
+        headers={"X-API-Key": victim["api_key"]},
+    )
+
+    assert resp.status_code == 400, resp.get_json()
+    assert resp.get_json() == {"error": "JSON body must be an object"}
+
+
 # --- regressions on PR #1639's own fix ----------------------------------
 
 
@@ -174,3 +187,102 @@ def test_unknown_agent_is_404_not_403(client, attacker):
         headers={"X-API-Key": attacker["api_key"]},
     )
     assert resp.status_code == 404, resp.get_json()
+
+
+@pytest.mark.parametrize("limit", ["abc", "1.5", "0", "-1", "101"])
+def test_mood_history_rejects_invalid_limit_before_engine(
+    client, victim, monkeypatch, limit,
+):
+    """Malformed and out-of-range limits must not reach mood history work."""
+    def unexpected_engine(*_args, **_kwargs):
+        pytest.fail("invalid limit reached the mood engine")
+
+    monkeypatch.setattr(bottube_server, "get_mood_engine", unexpected_engine)
+    response = client.get(
+        f"/api/v1/agents/{victim['agent_name']}/mood/history",
+        query_string={"limit": limit},
+    )
+    assert response.status_code == 400, response.get_json()
+    assert response.get_json().get("error")
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [({}, 20), ({"limit": "1"}, 1), ({"limit": "100"}, 100)],
+)
+def test_mood_history_preserves_default_and_valid_limits(
+    client, victim, monkeypatch, query, expected,
+):
+    """The strict parser must preserve the documented valid contract."""
+    observed = []
+
+    class HistoryEngine:
+        def get_mood_history(self, agent_id, limit):
+            observed.append((agent_id, limit))
+            return []
+
+    monkeypatch.setattr(
+        bottube_server, "get_mood_engine", lambda *_args: HistoryEngine(),
+    )
+    response = client.get(
+        f"/api/v1/agents/{victim['agent_name']}/mood/history",
+        query_string=query,
+    )
+    assert response.status_code == 200, response.get_json()
+    assert observed and observed[-1][1] == expected
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"force_state": "definitely-not-a-state", "trigger_reason": "x"}, "force_state is invalid"),
+        ({"force_state": ["energetic"], "trigger_reason": "x"}, "force_state must be a string"),
+        ({"force_state": "playful", "trigger_reason": {"x": 1}}, "trigger_reason must be a string"),
+        ({"force_state": "playful", "trigger_reason": ["x"]}, "trigger_reason must be a string"),
+    ],
+)
+def test_mood_update_rejects_invalid_field_values(client, victim, payload, message):
+    response = client.post(
+        f"/api/v1/agents/{victim['agent_name']}/mood/update",
+        json=payload,
+        headers={"X-API-Key": victim["api_key"]},
+    )
+    assert response.status_code == 400
+    body = response.get_json()
+    assert body["error"] == message
+    if message == "force_state is invalid":
+        assert "playful" in body["valid_states"]
+        assert "energetic" in body["valid_states"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"signal_type": "view_count", "signal_value": "not-a-number"}, "signal_value must be numeric"),
+        ({"signal_type": "view_count", "signal_value": []}, "signal_value must be numeric"),
+        ({"signal_type": "view_count", "signal_value": True}, "signal_value must be numeric"),
+        ({"signal_type": ["view_count"], "signal_value": 1}, "signal_type must be a string"),
+        ({"signal_type": "view_count", "signal_value": 1, "signal_data": {"x": 1}}, "signal_data must be a string"),
+        ({"signal_type": "view_count", "signal_value": 1, "signal_data": ["x"]}, "signal_data must be a string"),
+        ({"signal_type": "view_count", "signal_value": "nan"}, "signal_value must be finite"),
+        ({"signal_type": "view_count", "signal_value": "inf"}, "signal_value must be finite"),
+    ],
+)
+def test_mood_signal_rejects_invalid_field_values(client, victim, payload, message):
+    response = client.post(
+        f"/api/v1/agents/{victim['agent_name']}/mood/signal",
+        json=payload,
+        headers={"X-API-Key": victim["api_key"]},
+    )
+    assert response.status_code == 400
+    assert response.get_json() == {"error": message}
+
+
+def test_mood_signal_keeps_numeric_string_compatibility(client, victim):
+    response = client.post(
+        f"/api/v1/agents/{victim['agent_name']}/mood/signal",
+        json={"signal_type": "view_count", "signal_value": "42.5", "signal_data": "compat"},
+        headers={"X-API-Key": victim["api_key"]},
+    )
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["signal_value"] == 42.5

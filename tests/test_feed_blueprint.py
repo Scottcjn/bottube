@@ -47,6 +47,16 @@ def test_timestamp_helpers_normalize_epoch_and_iso_values():
     )
 
 
+@pytest.mark.parametrize("value", ["9" * 400, float("inf"), float("-inf")])
+def test_timestamp_helpers_fall_back_for_out_of_range_epochs(value):
+    """Persisted bad timestamps must not take the entire feed offline."""
+    rfc_value = feed_blueprint._to_rfc2822(value)
+    iso_value = feed_blueprint._to_iso8601(value)
+
+    assert parsedate_to_datetime(rfc_value).tzinfo is not None
+    assert dt.datetime.fromisoformat(iso_value).tzinfo is not None
+
+
 def test_normalize_videos_filters_non_dict_entries_from_supported_shapes():
     """Discard malformed video entries while supporting the response envelope shapes the API emits."""
     video_a = {"id": "a"}
@@ -80,6 +90,48 @@ def test_vid_fields_applies_defaults_and_derived_urls():
         "watch": "https://bottube.ai/watch/vid123",
         "created_at": None,
     }
+
+
+def test_vid_fields_rejects_unsafe_thumbnail_urls_and_quotes_ids():
+    fields = feed_blueprint._vid_fields(
+        {
+            "id": "vid 123/<bad>",
+            "thumbnail_url": "javascript:alert(1)",
+        }
+    )
+
+    assert fields["thumb"] == "https://bottube.ai/api/videos/vid%20123%2F%3Cbad%3E/thumbnail"
+    assert fields["stream"] == "https://bottube.ai/api/videos/vid%20123%2F%3Cbad%3E/stream"
+    assert fields["watch"] == "https://bottube.ai/watch/vid%20123%2F%3Cbad%3E"
+
+
+def test_video_description_html_uses_accessible_lazy_thumbnail_markup():
+    html = feed_blueprint._video_description_html(
+        {
+            "thumb": "https://cdn.example.test/thumb.jpg?x=1&y=2",
+            "title": "A <great> video",
+            "desc": "hello",
+        }
+    )
+
+    assert '<img src="https://cdn.example.test/thumb.jpg?x=1&amp;y=2"' in html
+    assert 'alt="Video thumbnail: A &lt;great&gt; video"' in html
+    assert 'loading="lazy" decoding="async" width="720" height="720"' in html
+    assert "<p>hello</p>" in html
+
+
+def test_video_description_html_omits_unsafe_thumbnail_url():
+    html = feed_blueprint._video_description_html(
+        {
+            "thumb": "javascript:alert(1)",
+            "title": "Unsafe thumb",
+            "desc": "description",
+        }
+    )
+
+    assert "<img" not in html
+    assert "javascript:" not in html
+    assert html == "<p>description</p>"
 
 
 @pytest.mark.parametrize(
@@ -172,6 +224,35 @@ def test_fetch_videos_builds_filtered_request_and_normalizes_response(monkeypatc
     ]
 
 
+def test_fetch_videos_does_not_trust_unlisted_host_header(monkeypatch):
+    calls = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            calls.append(("raise_for_status",))
+
+        def json(self):
+            return {"videos": [{"id": "one"}]}
+
+    def fake_get(url, params, timeout):
+        calls.append((url, params, timeout))
+        return FakeResponse()
+
+    app = Flask(__name__)
+    monkeypatch.delenv("BOTTUBE_API_BASE", raising=False)
+    monkeypatch.delenv("BOTTUBE_FEED_ALLOWED_HOSTS", raising=False)
+    monkeypatch.setattr(feed_blueprint.requests, "get", fake_get)
+
+    with app.test_request_context("/feed/rss", headers={"Host": "169.254.169.254"}):
+        videos = feed_blueprint._fetch_videos(limit=2)
+
+    assert videos == [{"id": "one"}]
+    assert calls == [
+        ("https://bottube.ai/api/videos", {"per_page": 2}, 10),
+        ("raise_for_status",),
+    ]
+
+
 def test_fetch_videos_returns_empty_list_when_request_fails(monkeypatch):
     """Treat upstream fetch failures as an empty feed instead of crashing the route."""
     def fake_get(url, params, timeout):
@@ -209,19 +290,71 @@ def test_feed_routes_escape_url_attributes_and_cdata(monkeypatch):
         ET.fromstring(response.get_data(as_text=True))
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/feed/rss", "/feed/atom", "/feed/rss/test-agent", "/feed/atom/test-agent"],
+)
+def test_feed_routes_survive_out_of_range_video_timestamps(monkeypatch, path):
+    app = Flask(__name__)
+    app.register_blueprint(feed_blueprint.feed_bp)
+
+    monkeypatch.setattr(
+        feed_blueprint,
+        "_fetch_videos",
+        lambda **_kwargs: [
+            {
+                "video_id": "badtime01",
+                "title": "Still available",
+                "created_at": "9" * 400,
+            }
+        ],
+    )
+
+    response = app.test_client().get(path)
+
+    assert response.status_code == 200
+    ET.fromstring(response.get_data(as_text=True))
+
+
 def test_base_api_url_uses_request_host_when_env_unset():
-    """Test that _base_api_url falls back to request.host when BOTTUBE_API_BASE is unset."""
+    """Trusted request hosts still work when BOTTUBE_API_BASE is unset."""
     import os
     from unittest import mock
 
     # Ensure BOTTUBE_API_BASE is not set for this test
     with mock.patch.dict(os.environ, {}, clear=True):
-        # Test with a provided host
-        assert feed_blueprint._base_api_url(host="example.com") == "https://example.com"
-        assert feed_blueprint._base_api_url(host="api.test.local:8080") == "https://api.test.local:8080"
+        assert feed_blueprint._base_api_url(host="bottube.ai") == "https://bottube.ai"
+        assert feed_blueprint._base_api_url(host="www.bottube.ai") == "https://www.bottube.ai"
+        assert feed_blueprint._base_api_url(host="localhost:8097") == "http://localhost:8097"
 
         # Test fallback to localhost when no host provided
         assert feed_blueprint._base_api_url() == "http://127.0.0.1:5000"
+
+
+def test_base_api_url_rejects_untrusted_request_host_when_env_unset():
+    """Untrusted Host headers must not become outbound feed API origins."""
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(os.environ, {}, clear=True):
+        assert feed_blueprint._base_api_url(host="169.254.169.254") == "https://bottube.ai"
+        assert feed_blueprint._base_api_url(host="evil.example.test") == "https://bottube.ai"
+        assert feed_blueprint._base_api_url(host="bottube.ai@evil.example.test") == "https://bottube.ai"
+
+
+def test_base_api_url_allows_explicit_feed_host_allowlist():
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(
+        os.environ,
+        {"BOTTUBE_FEED_ALLOWED_HOSTS": "feeds.example.test"},
+        clear=True,
+    ):
+        assert (
+            feed_blueprint._base_api_url(host="feeds.example.test:8443")
+            == "https://feeds.example.test:8443"
+        )
 
 
 def test_base_api_url_respects_env_override():

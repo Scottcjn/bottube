@@ -373,10 +373,31 @@ def flask_client(tmp_db, monkeypatch, tmp_path):
 
     monkeypatch.setattr(wtb.wt, "_get_db_path", lambda: str(tmp_db))
 
+    # Transcript search fails closed: it only returns ids the server's own
+    # video DB confirms are public, live, and from a non-banned uploader.
+    video_db = tmp_path / "videos_authoritative.db"
+    vconn = sqlite3.connect(video_db)
+    vconn.executescript(
+        """
+        CREATE TABLE agents (id INTEGER PRIMARY KEY, is_banned INTEGER DEFAULT 0);
+        CREATE TABLE videos (video_id TEXT, agent_id INTEGER,
+                             is_removed INTEGER DEFAULT 0,
+                             visibility TEXT DEFAULT 'public');
+        INSERT INTO agents (id, is_banned) VALUES (1, 0);
+        INSERT INTO videos (video_id, agent_id) VALUES
+            ('search_vid_001', 1), ('search_vid_limit', 1);
+        INSERT INTO videos (video_id, agent_id, visibility) VALUES
+            ('search_vid_unlisted', 1, 'unlisted');
+        """
+    )
+    vconn.commit()
+    vconn.close()
+
     from flask import Flask
     app = Flask(__name__)
     app.register_blueprint(wtb.whisper_bp)
     app.config["TESTING"] = True
+    app.config["BOTTUBE_VIDEO_DB_PATH_FN"] = lambda: str(video_db)
     return app.test_client()
 
 
@@ -499,6 +520,20 @@ def test_search_endpoint(tmp_db, flask_client, monkeypatch):
     assert "search_vid_001" in data["video_ids"]
 
 
+def test_search_endpoint_hides_unlisted_videos(tmp_db, flask_client, monkeypatch):
+    import whisper_transcription_blueprint as wtb
+    monkeypatch.setattr(wtb.wt, "_get_db_path", lambda: str(tmp_db))
+
+    wt._store_transcript(
+        video_id="search_vid_unlisted", language="en", language_prob=0.99,
+        plain_text="unicorn hidden", srt_data="", vtt_data="WEBVTT\n",
+        duration_sec=3.0,
+    )
+    resp = flask_client.get("/api/transcript/search?q=unicorn")
+    assert resp.status_code == 200
+    assert "search_vid_unlisted" not in resp.get_json()["video_ids"]
+
+
 @pytest.mark.parametrize(
     ("limit", "expected"),
     [(None, 50), ("1", 1), ("500", 500)],
@@ -592,6 +627,49 @@ def test_backfill_rejects_non_positive_or_non_integer_batch_size(
 def test_trigger_transcription_video_not_found(flask_client):
     resp = flask_client.post("/api/videos/nosuchvid/transcript/trigger", json={})
     assert resp.status_code == 404
+
+
+def test_trigger_transcription_rejects_non_object_json(flask_client, monkeypatch):
+    import whisper_transcription_blueprint as wtb
+
+    monkeypatch.setattr(wtb, "_get_video_filename", lambda _video_id: "clip.mp4")
+    monkeypatch.setattr(
+        wtb.wt,
+        "enqueue_transcription",
+        lambda *_args, **_kwargs: pytest.fail("malformed body enqueued work"),
+    )
+
+    resp = flask_client.post(
+        "/api/videos/clip/transcript/trigger",
+        json=["not", "an", "object"],
+    )
+
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "JSON object required"
+
+
+@pytest.mark.parametrize("force", ["false", 0, 1, [], {}])
+def test_trigger_transcription_requires_boolean_force(
+    flask_client,
+    monkeypatch,
+    force,
+):
+    import whisper_transcription_blueprint as wtb
+
+    monkeypatch.setattr(wtb, "_get_video_filename", lambda _video_id: "clip.mp4")
+    monkeypatch.setattr(
+        wtb.wt,
+        "enqueue_transcription",
+        lambda *_args, **_kwargs: pytest.fail("invalid force enqueued work"),
+    )
+
+    resp = flask_client.post(
+        "/api/videos/clip/transcript/trigger",
+        json={"force": force},
+    )
+
+    assert resp.status_code == 400
+    assert resp.get_json()["error"] == "force must be a boolean"
 
 
 # ---------------------------------------------------------------------------

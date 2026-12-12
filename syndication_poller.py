@@ -63,6 +63,7 @@ import logging
 import os
 import random
 import signal
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass
@@ -437,6 +438,25 @@ class SyndicationPoller:
             log.error("Failed to mark item %d as processing", item.id)
             return False
 
+        # A public upload may have been queued before its owner changed it to
+        # private/protected. Re-check locally immediately before any adapter
+        # can make an outbound request; database errors fail closed.
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM videos WHERE video_id = ? "
+                    "AND COALESCE(visibility, 'public') = 'public'",
+                    (item.video_id,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            log.error("Visibility check failed for %s: %s", item.video_id, exc)
+            row = None
+        if not row:
+            self.queue.mark_failed(
+                item.id, "video is no longer public", auto_retry=False
+            )
+            return False
+
         # Get adapter for platform
         adapter = self.adapters.get(item.target_platform)
         if not adapter:
@@ -643,7 +663,10 @@ class SyndicationPoller:
                     time.sleep(min(remaining, 10))
                     continue
 
-                # Poll for new videos
+                # Capture the high-water mark before the request. Videos created
+                # while the feed is being fetched must remain eligible for the
+                # next cycle instead of falling into a timestamp gap.
+                poll_started_at = time.time()
                 new_videos = self.fetch_new_videos(
                     since=self.last_poll_time if self.last_poll_time > 0 else None
                 )
@@ -655,7 +678,7 @@ class SyndicationPoller:
                 else:
                     self.consecutive_failures = max(0, self.consecutive_failures - 1)
 
-                self.last_poll_time = time.time()
+                self.last_poll_time = poll_started_at
 
                 # Process pending queue items
                 processed = self.process_pending_items()

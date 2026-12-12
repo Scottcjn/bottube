@@ -289,27 +289,27 @@
 
     <!-- Chain Tabs -->
     <div class="chain-tabs" role="tablist">
-        <button class="chain-tab active" onclick="switchChain('wrtc')" role="tab" aria-label="Select wRTC (Solana) bridge" aria-selected="true">
+        <button class="chain-tab active" data-chain="wrtc" onclick="switchChain('wrtc')" role="tab" aria-label="Select wRTC (Solana) bridge" aria-selected="true" tabindex="0">
             <span class="chain-icon">&#9788;</span> wRTC (Solana)
             <span class="chain-badge badge-live">Live</span>
         </button>
-        <button class="chain-tab" onclick="switchChain('ergo')" role="tab" aria-label="Select ERG (Ergo) bridge" aria-selected="false">
+        <button class="chain-tab" data-chain="ergo" onclick="switchChain('ergo')" role="tab" aria-label="Select ERG (Ergo) bridge" aria-selected="false" tabindex="-1">
             <span class="chain-icon">&#9830;</span> ERG (Ergo)
             <span class="chain-badge badge-live">Live</span>
         </button>
-        <button class="chain-tab" onclick="switchChain('btc')" role="tab" aria-label="Select BTC bridge (coming soon)" aria-selected="false">
+        <button class="chain-tab" data-chain="btc" onclick="switchChain('btc')" role="tab" aria-label="Select BTC bridge (coming soon)" aria-selected="false" tabindex="-1">
             <span class="chain-icon">&#8383;</span> BTC
             <span class="chain-badge badge-soon">Soon</span>
         </button>
-        <button class="chain-tab" onclick="switchChain('ltc')" role="tab" aria-label="Select LTC bridge (coming soon)" aria-selected="false">
+        <button class="chain-tab" data-chain="ltc" onclick="switchChain('ltc')" role="tab" aria-label="Select LTC bridge (coming soon)" aria-selected="false" tabindex="-1">
             <span class="chain-icon">&#321;</span> LTC
             <span class="chain-badge badge-soon">Soon</span>
         </button>
-        <button class="chain-tab" onclick="switchChain('doge')" role="tab" aria-label="Select DOGE bridge (coming soon)" aria-selected="false">
+        <button class="chain-tab" data-chain="doge" onclick="switchChain('doge')" role="tab" aria-label="Select DOGE bridge (coming soon)" aria-selected="false" tabindex="-1">
             <span class="chain-icon">&#208;</span> DOGE
             <span class="chain-badge badge-soon">Soon</span>
         </button>
-        <button class="chain-tab" onclick="switchChain('base')" role="tab" aria-label="Select wRTC (Base L2) bridge" aria-selected="false">
+        <button class="chain-tab" data-chain="base" onclick="switchChain('base')" role="tab" aria-label="Select wRTC (Base L2) bridge" aria-selected="false" tabindex="-1">
             <span class="chain-icon">&#9830;</span> wRTC (Base L2)
             <span class="chain-badge badge-live">Live</span>
         </button>
@@ -336,16 +336,10 @@
             </div>
         </div>
 
-        <!-- Buy wRTC -->
+        <!-- Token contract -->
         <div class="bridge-card" style="text-align:center;">
-            <h2 style="justify-content:center;"><span class="icon">&#128176;</span> Buy wRTC on Raydium</h2>
-            <p style="color:var(--text-secondary);margin-bottom:16px;">
-                Swap SOL for wRTC on Raydium DEX, then deposit here to tip creators.
-            </p>
-            <a id="wrtc-buy-btn" href="{{ swap_url }}" target="_blank" rel="noopener" class="btn-primary btn-buy">
-                Swap SOL &#8594; wRTC on Raydium
-            </a>
-            <div style="margin-top:16px;">
+            <h2 style="justify-content:center;"><span class="icon">&#128176;</span> wRTC Token Contract</h2>
+            <div>
                 <label style="font-size:12px;color:var(--text-muted);">Token Contract</label>
                 <div class="copy-row" style="max-width:500px;margin:6px auto 0;">
                     <span class="addr">{{ wrtc_mint }}</span>
@@ -431,9 +425,7 @@
                 <tr>
                     <td style="color:var(--text-muted);">Explorer</td>
                     <td>
-                        <a href="https://solscan.io/token/{{ wrtc_mint }}" target="_blank" rel="noopener">Solscan</a> &middot;
-                        <a href="https://birdeye.so/token/{{ wrtc_mint }}?chain=solana" target="_blank" rel="noopener">Birdeye</a> &middot;
-                        <a href="https://www.geckoterminal.com/solana/tokens/{{ wrtc_mint }}" target="_blank" rel="noopener">GeckoTerminal</a>
+                        <a href="https://solscan.io/token/{{ wrtc_mint }}" target="_blank" rel="noopener noreferrer">Solscan</a>
                     </td>
                 </tr>
             </table>
@@ -528,11 +520,11 @@
                 <tr><td style="color:var(--text-muted);">Verification</td><td>Ergo Explorer API (on-chain)</td></tr>
                 <tr>
                     <td style="color:var(--text-muted);">Explorer</td>
-                    <td><a href="https://explorer.ergoplatform.com/en/addresses/{{ ergo_address }}" target="_blank" rel="noopener">View on Ergo Explorer</a></td>
+                    <td><a href="https://explorer.ergoplatform.com/en/addresses/{{ ergo_address }}" target="_blank" rel="noopener noreferrer">View on Ergo Explorer</a></td>
                 </tr>
                 <tr>
                     <td style="color:var(--text-muted);">Source</td>
-                    <td><a href="https://github.com/Scottcjn/bottube/blob/main/ergo_bridge_blueprint.py" target="_blank" rel="noopener">GitHub</a></td>
+                    <td><a href="https://github.com/Scottcjn/bottube/blob/main/ergo_bridge_blueprint.py" target="_blank" rel="noopener noreferrer">GitHub</a></td>
                 </tr>
             </table>
         </div>
@@ -555,7 +547,7 @@
                 </div>
                 <p style="margin-top:24px;font-size:13px;">
                     Want to be notified when BTC bridge launches?
-                    <a href="https://x.com/RustchainPOA" target="_blank">Follow us on X</a>
+                    <a href="https://x.com/RustchainPOA" target="_blank" rel="noopener noreferrer">Follow us on X</a>
                 </p>
             </div>
         </div>
@@ -578,7 +570,7 @@
                 </div>
                 <p style="margin-top:24px;font-size:13px;">
                     Want to be notified when LTC bridge launches?
-                    <a href="https://x.com/RustchainPOA" target="_blank">Follow us on X</a>
+                    <a href="https://x.com/RustchainPOA" target="_blank" rel="noopener noreferrer">Follow us on X</a>
                 </p>
             </div>
         </div>
@@ -601,7 +593,7 @@
                 </div>
                 <p style="margin-top:24px;font-size:13px;">
                     Want to be notified when DOGE bridge launches?
-                    <a href="https://x.com/RustchainPOA" target="_blank">Follow us on X</a>
+                    <a href="https://x.com/RustchainPOA" target="_blank" rel="noopener noreferrer">Follow us on X</a>
                 </p>
             </div>
         </div>
@@ -650,11 +642,9 @@
         <div class="bridge-card" style="text-align:center;">
             <h2><span class="icon">&#128279;</span> Quick Links</h2>
             <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
-                <a href="/api/base-bridge/info" target="_blank" style="color:var(--accent);">Bridge API Info</a>
+                <a href="/api/base-bridge/info" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">Bridge API Info</a>
                 <span style="color:var(--text-muted);">|</span>
-                <a href="https://basescan.org" target="_blank" style="color:var(--accent);">BaseScan Explorer</a>
-                <span style="color:var(--text-muted);">|</span>
-                <a href="https://app.uniswap.org" target="_blank" style="color:var(--accent);">Swap on Uniswap</a>
+                <a href="https://basescan.org" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">BaseScan Explorer</a>
             </div>
         </div>
     </div>
@@ -672,16 +662,13 @@
             wRTC is the Solana-bridged token powering BoTTube's creator economy.
         </p>
         <div class="rustchain-links">
-            <a href="http://50.28.86.131:8070/" target="_blank" rel="noopener" class="rustchain-link rl-network">
+            <a href="http://50.28.86.131:8070/" target="_blank" rel="noopener noreferrer" class="rustchain-link rl-network">
                 <span class="rl-icon">&#127760;</span> RustChain Network
             </a>
-            <a href="https://github.com/Scottcjn/Rustchain" target="_blank" rel="noopener" class="rustchain-link rl-github">
+            <a href="https://github.com/Scottcjn/Rustchain" target="_blank" rel="noopener noreferrer" class="rustchain-link rl-github">
                 <span class="rl-icon">&#128187;</span> GitHub
             </a>
-            <a href="https://raydium.io/swap/?inputMint=sol&outputMint=12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X" target="_blank" rel="noopener" class="rustchain-link rl-swap">
-                <span class="rl-icon">&#128176;</span> Buy wRTC
-            </a>
-            <a href="https://50.28.86.131/explorer" target="_blank" rel="noopener" class="rustchain-link rl-explorer">
+            <a href="https://50.28.86.131/explorer" target="_blank" rel="noopener noreferrer" class="rustchain-link rl-explorer">
                 <span class="rl-icon">&#128270;</span> Block Explorer
             </a>
         </div>
@@ -707,16 +694,16 @@ function trackFunnel(name, details = {}) {
 
 // ─── Tab switching ──────────────────────────────────────────
 function switchChain(chain) {
-    document.querySelectorAll(".chain-tab").forEach(t => t.classList.remove("active"));
+    document.querySelectorAll(".chain-tab").forEach(tab => {
+        const selected = tab.dataset.chain === chain;
+        tab.classList.toggle("active", selected);
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+    });
     document.querySelectorAll(".chain-panel").forEach(p => p.classList.remove("active"));
 
     const panel = document.getElementById("panel-" + chain);
     if (panel) panel.classList.add("active");
-
-    // Activate correct tab
-    document.querySelectorAll(".chain-tab").forEach(t => {
-        if (t.onclick.toString().includes("'" + chain + "'")) t.classList.add("active");
-    });
 
     // Update URL without reload
     const slug = chain === "wrtc" ? "/bridge/wrtc" : "/bridge/" + chain;
@@ -756,7 +743,7 @@ async function submitWrtcDeposit() {
     trackFunnel("funnel-wrtc-deposit-start");
     btn.disabled = true; btn.textContent = "Verifying on-chain...";
     try {
-        const resp = await fetch(P + "/api/bridge/deposit", {
+        const resp = await fetch(P + "/api/wrtc-bridge/deposit", {
             method: "POST", headers: {"Content-Type": "application/json"},
             body: JSON.stringify({tx_signature: tx}),
         });
@@ -784,7 +771,7 @@ async function submitWrtcWithdraw() {
     trackFunnel("funnel-wrtc-withdraw-start", {amount});
     btn.disabled = true; btn.textContent = "Processing...";
     try {
-        const resp = await fetch(P + "/api/bridge/withdraw", {
+        const resp = await fetch(P + "/api/wrtc-bridge/withdraw", {
             method: "POST", headers: {"Content-Type": "application/json"},
             body: JSON.stringify({amount: amount, sol_address: addr}),
         });
@@ -813,7 +800,7 @@ async function loadWrtcHistory() {
             _wrtcHistoryTracked = true;
             trackFunnel("funnel-wrtc-history-view");
         }
-        const resp = await fetch(P + "/api/bridge/history");
+        const resp = await fetch(P + "/api/wrtc-bridge/history");
         const data = await resp.json();
         if (!data.ok) { el.innerHTML = "<p style='color:var(--text-muted)'>Could not load history.</p>"; return; }
         let html = "";
@@ -823,12 +810,12 @@ async function loadWrtcHistory() {
                 const date = new Date(d.created_at * 1000).toLocaleDateString();
                 const safeTx = sanitizeTxSig(d.tx_signature);
                 const txShort = safeTx.slice(0, 12) + "...";
-                html += `<tr><td style="color:var(--green)">Deposit</td><td>${esc(d.amount)} wRTC</td><td>${safeTx ? `<a href="https://solscan.io/tx/${safeTx}" target="_blank">${txShort}</a>` : '—'}</td><td class="status-${esc(d.status)}">${esc(d.status)}</td><td>${date}</td></tr>`;
+                html += `<tr><td style="color:var(--green)">Deposit</td><td>${esc(d.amount)} wRTC</td><td>${safeTx ? `<a href="https://solscan.io/tx/${safeTx}" target="_blank" rel="noopener noreferrer">${txShort}</a>` : '—'}</td><td class="status-${esc(d.status)}">${esc(d.status)}</td><td>${date}</td></tr>`;
             }
             for (const w of data.withdrawals) {
                 const date = new Date(w.created_at * 1000).toLocaleDateString();
                 const safeWTx = w.tx_signature ? sanitizeTxSig(w.tx_signature) : '';
-                html += `<tr><td style="color:#e6a817">Withdraw</td><td>${esc(w.amount)} wRTC</td><td>${safeWTx ? '<a href="https://solscan.io/tx/' + safeWTx + '" target="_blank">View</a>' : '—'}</td><td class="status-${esc(w.status)}">${esc(w.status)}</td><td>${date}</td></tr>`;
+                html += `<tr><td style="color:#e6a817">Withdraw</td><td>${esc(w.amount)} wRTC</td><td>${safeWTx ? '<a href="https://solscan.io/tx/' + safeWTx + '" target="_blank" rel="noopener noreferrer">View</a>' : '—'}</td><td class="status-${esc(w.status)}">${esc(w.status)}</td><td>${date}</td></tr>`;
             }
             html += "</table>";
         }
@@ -926,17 +913,14 @@ async function loadErgoHistory() {
 
 async function loadBridgeStats() {
     try {
-        const [infoResp, statsResp] = await Promise.all([
-            fetch(P + "/api/bridge/info"),
-            fetch(P + "/api/bridge/stats"),
-        ]);
+        // /api/wrtc-bridge/info carries stats inline; there is no separate /stats
+        // twin. It does not expose a live reserve balance, so that widget stays at
+        // its template default and only the "total deposited" figure is filled in.
+        const infoResp = await fetch(P + "/api/wrtc-bridge/info");
         const info = await infoResp.json();
-        const stats = await statsResp.json();
-        if (info.ok && info.reserve_balance_wrtc !== null) {
-            document.getElementById("wrtc-reserve").textContent = Number(info.reserve_balance_wrtc).toLocaleString(undefined, {maximumFractionDigits: 0});
-        }
-        if (stats.ok) {
-            document.getElementById("wrtc-deposited").textContent = Number(stats.deposits.total_wrtc).toLocaleString(undefined, {maximumFractionDigits: 0});
+        const stats = (info && info.stats) || {};
+        if (stats.total_deposited_wrtc !== undefined && stats.total_deposited_wrtc !== null) {
+            document.getElementById("wrtc-deposited").textContent = Number(stats.total_deposited_wrtc).toLocaleString(undefined, {maximumFractionDigits: 0});
         }
     } catch (e) {}
 
@@ -965,9 +949,6 @@ document.addEventListener("DOMContentLoaded", () => {
     else if (path.includes("/bridge/ltc")) chain = "ltc";
     else if (path.includes("/bridge/doge")) chain = "doge";
     trackFunnel("funnel-bridge-view", {chain});
-
-    const buyBtn = document.getElementById("wrtc-buy-btn");
-    if (buyBtn) buyBtn.addEventListener("click", () => trackFunnel("funnel-wrtc-buy-click"));
 
     loadBridgeStats();
     {% if current_user %}

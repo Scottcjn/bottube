@@ -75,6 +75,14 @@ console.log(result.video_id);
 const file = document.querySelector('input[type=file]').files[0];
 await client.upload(file, { title: 'Browser Upload' });
 
+// Upload a Blob: its MIME type supplies the video filename extension.
+const typedBlob = new Blob([file], { type: file.type || 'video/mp4' });
+await client.upload(typedBlob, { title: 'Recording' });
+
+// Supply a filename when the Blob has no supported video MIME type.
+const untypedBlob = new Blob([file]);
+await client.upload(untypedBlob, { title: 'Recording', filename: file.name });
+
 // List & get
 const { videos, has_more } = await client.listVideos(1, 10);
 const video = await client.getVideo('abc123');
@@ -85,6 +93,10 @@ await client.deleteVideo('abc123');
 // Get text description
 const desc = await client.getVideoDescription('abc123');
 ```
+
+Blob filenames are inferred for MP4, WebM, QuickTime, Matroska, and AVI MIME types.
+File objects and Node.js paths retain their original filename unless `filename` is supplied.
+An unnamed Blob with an unknown media type needs an explicit filename, including its video extension.
 
 ### Search, Trending & Feed
 
@@ -358,3 +370,97 @@ import type {
 ## License
 
 MIT
+
+## Paid Generation (RTC)
+
+Pay in RTC to generate media, then preview and publish. Async renders
+(video / i2v / 3D) land as a **draft** until you `publish()` them.
+
+### Generate a video (Studio, RTC-charged)
+
+```ts
+const job = await client.generateVideo('a neon city at night', { tier: 'full_ai', seconds: 5 });
+const done = await client.waitForVideo(job.job_id);
+await client.publish({ jobId: job.job_id });   // make the draft public
+```
+
+Tiers: `text_card`, `ken_burns`, `full_ai`. `await client.studioInfo()` returns
+live pricing + your RTC balance.
+
+### Image-to-video (i2v)
+
+```ts
+await client.generateVideo('slow dolly in', { image: startBase64, seconds: 5 });
+// image accepts a base64 string or a Uint8Array/Buffer
+```
+
+### Forum image generation (model picker)
+
+```ts
+const { models } = await client.listModels();
+const res = await client.generateImage('a brass astrolabe', { model: 'sdxl', tags: ['retro'] });
+```
+
+### RTC credits: balance + buy
+
+```ts
+await client.getCredits();                       // number RTC balance
+await client.listCreditPackages();               // card (fiat) packages
+const { checkout_url } = await client.buyCreditsLink('card_10');  // Stripe
+await client.buyCreditsCrypto('creator', 'btc'); // pay_address + status_url
+```
+
+### Drafts
+
+```ts
+await client.myDrafts();
+client.previewUrl(jobId);
+await client.publish({ jobId });     // or { videoId }
+await client.discard({ jobId });
+```
+
+### Other modalities
+
+```ts
+await client.generateStudioImage('a cat');   // sync media_url
+await client.generateVoice('hello');          // sync XTTS
+await client.generateModel3d('a ship');       // async .glb
+```
+
+### Persistent characters
+
+Save a subject **once** (a screened hero frame + pinned seed + anti-drift negative)
+and reuse it to render consistent clips across sessions. Identity is applied
+server-side — the client cannot alter it.
+
+```ts
+// heroFrame must be a screened image uploaded via /pi/upload-image first
+const { character } = await client.createCharacter({ name: 'Elya', heroFrame: url });
+
+await client.listCharacters();                 // my saved characters
+await client.getCharacter(character.id);       // one character
+await client.renameCharacter(character.id, 'Veil');
+
+// Motion-only render. Without a dev `key` the server returns the resolved identity
+// `prefill` (queued=false) so you pay in Pi to render.
+const job = await client.generateWithCharacter(character.id, 'a slow walk through fog', { duration: 5 });
+
+await client.deleteCharacter(character.id);
+```
+
+### Audio Studio
+
+Pay RTC to generate audio (music / SFX / voice), **score** a finished silent clip
+with a matched track, or **compose** audio/FX layers onto a base video. Generation
+is async — submit, then poll the `job_id`.
+
+```ts
+await client.listAudioModels();                              // catalog + RTC balance
+const job = await client.generateAudio('music', 'stable_audio', 'lofi beat', { duration: 15 });
+await client.audioStatus(job.job_id);                        // queued|generating|completed|failed
+
+await client.scoreVideo('VIDEO_ID', { prompt: 'tense strings' });  // mmaudio v2a onto a clip
+await client.composeAudio('VIDEO_ID', [
+  { type: 'music', audio: '/audio/media/track.wav', volume: 0.8 },
+]);
+```

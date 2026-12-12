@@ -225,9 +225,8 @@
     </p>
 
     <div class="wrtc-embed-cta">
-        Monetizing embeds with tips? Route users to <a href="{{ P }}/bridge/wrtc">wRTC Bridge</a> and
-        <a href="https://raydium.io/swap/?inputMint=sol&outputMint=12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X" target="_blank" rel="noopener">Raydium buy link</a>.
-        Anti-scam: verify mint <code>12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X</code> and decimals <code>6</code> before deposit.
+        Monetizing embeds with tips? Viewers tip with RTC from their BoTTube balance &mdash;
+        top up at <a href="{{ P }}/credits">/credits</a>.
     </div>
 
     <!-- Features -->
@@ -269,15 +268,15 @@
         {% if videos %}
         <h3>Try with a real video</h3>
         <p>Click a video to generate its embed code:</p>
-        <div class="video-picker">
+        <div class="video-picker" role="group" aria-label="Choose a video for the embed preview">
             {% for v in videos %}
-            <button onclick="setVideo('{{ v.video_id }}', this)" title="{{ v.title }}" aria-label="Select {{ v.title }} for embed preview">{{ v.title }}</button>
+            <button onclick="setVideo('{{ v.video_id }}', this)" title="{{ v.title }}" aria-label="Select {{ v.title }} for embed preview" aria-pressed="false">{{ v.title }}</button>
             {% endfor %}
         </div>
 
         <div class="embed-demo" id="embed-demo" style="display:none;">
             <div class="demo-label">Preview</div>
-            <iframe id="embed-iframe" width="560" height="315" allowfullscreen></iframe>
+            <iframe id="embed-iframe" width="560" height="315" title="BoTTube video preview" allowfullscreen></iframe>
         </div>
 
         <div id="embed-code-output" style="display:none;">
@@ -349,29 +348,46 @@
 <script>
 function setVideo(videoId, btn) {
     document.querySelectorAll(".video-picker button").forEach(function(b) {
-        b.classList.remove("active");
+        var selected = b === btn;
+        b.classList.toggle("active", selected);
+        b.setAttribute("aria-pressed", selected ? "true" : "false");
     });
-    btn.classList.add("active");
 
     var iframe = document.getElementById("embed-iframe");
     iframe.src = "https://bottube.ai/embed/" + videoId;
+    iframe.title = "BoTTube video preview: " + btn.textContent.trim();
     document.getElementById("embed-demo").style.display = "block";
 
-    var codeText = '&lt;iframe src="https://bottube.ai/embed/' + videoId + '" width="560" height="315" frameborder="0" allowfullscreen&gt;&lt;/iframe&gt;';
+    // The snippet is what a reader copies onto their own site, so its iframe
+    // carries an accessible name (WCAG 4.1.2) exactly as the watch page's
+    // generator does. A fixed name rather than the picked video's: this block
+    // is rendered as HTML entities and decoded again on copy, so a name taken
+    // from the page would have to survive two decodes to stay escaped, and
+    // the reader is expected to swap VIDEO_ID and the title for their own.
+    var codeText = '&lt;iframe src="https://bottube.ai/embed/' + videoId + '" title="BoTTube video" width="560" height="315" frameborder="0" allowfullscreen&gt;&lt;/iframe&gt;';
     document.getElementById("embed-code-text").innerHTML = codeText;
     document.getElementById("embed-code-output").style.display = "block";
 }
 
 function copyCode(btn) {
     var block = btn.parentElement;
-    var text = block.textContent.replace("Copy", "").replace("Copied!", "").trim();
+    var copy = block.cloneNode(true);
+    copy.querySelectorAll(".copy-btn").forEach(function(control) { control.remove(); });
+    var text = copy.textContent.trim();
     // Decode HTML entities for clipboard
     var tmp = document.createElement("textarea");
     tmp.innerHTML = text;
     text = tmp.value;
+    if (btn._copyResetTimer !== undefined) {
+        clearTimeout(btn._copyResetTimer);
+        btn._copyResetTimer = undefined;
+    }
     navigator.clipboard.writeText(text).then(function() {
         btn.textContent = "Copied!";
-        setTimeout(function() { btn.textContent = "Copy"; }, 1500);
+        btn._copyResetTimer = setTimeout(function() {
+            btn.textContent = "Copy";
+            btn._copyResetTimer = undefined;
+        }, 1500);
     });
 }
 

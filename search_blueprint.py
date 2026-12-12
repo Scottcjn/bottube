@@ -13,6 +13,8 @@ from flask import Blueprint, render_template, jsonify, request, g
 from functools import wraps
 from urllib.parse import quote
 
+from bottube_db import escape_like
+
 search_bp = Blueprint('search', __name__, url_prefix='/discover')
 
 # Predefined categories matching CATEGORY_LIMITS in main server
@@ -74,6 +76,27 @@ def _thumbnail_url(thumbnail):
     return f"/thumbnails/{quote(thumbnail)}"
 
 
+def _has_column(db, table_name, column_name):
+    """Check if a table contains a specific column in the active sqlite database."""
+    try:
+        cols = {row[1] for row in db.execute(f"PRAGMA table_info({table_name})").fetchall()}
+        return column_name in cols
+    except Exception:
+        return False
+
+
+def _public_video_filter_sql() -> str:
+    """Return the shared visibility predicate for public Discover queries.
+
+    Unlisted/private videos (videos.visibility != 'public') are never
+    searchable or listed on Discover.
+    """
+    return (
+        "COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0"
+        " AND COALESCE(v.visibility, 'public') = 'public'"
+    )
+
+
 @search_bp.route('/')
 def discover_page():
     """Main discoverability page with search, filters, and trending."""
@@ -102,20 +125,35 @@ def api_search():
 
     if not query and not category:
         return jsonify({"error": "Query or category required"}), 400
+
+    if category and category not in VIDEO_CATEGORIES:
+        return jsonify({
+            "error": "Invalid 'category' parameter.",
+            "allowed": VIDEO_CATEGORIES,
+        }), 400
+
+    allowed_sorts = ('relevance', 'newest', 'views', 'likes')
+    if sort not in allowed_sorts:
+        return jsonify({
+            "error": "Invalid 'sort' parameter.",
+            "allowed": list(allowed_sorts),
+        }), 400
     
     db = get_db()
     
     # Build the query
-    where_clauses = []
+    where_clauses = [_public_video_filter_sql()]
     params = []
     
     if query:
-        # Search in title, description, tags
-        search_term = f"%{query}%"
-        where_clauses.append("""(v.title LIKE ? OR v.description LIKE ? OR v.tags LIKE ?)""")
+        # Search in title, description, tags with escaped LIKE wildcards
+        search_term = f"%{escape_like(query)}%"
+        where_clauses.append(
+            "(v.title LIKE ? ESCAPE '\\' OR v.description LIKE ? ESCAPE '\\' OR v.tags LIKE ? ESCAPE '\\')"
+        )
         params.extend([search_term, search_term, search_term])
     
-    if category and category in VIDEO_CATEGORIES:
+    if category:
         where_clauses.append("v.category = ?")
         params.append(category)
     
@@ -132,7 +170,9 @@ def api_search():
         order_sql = "(v.views * 2 + v.likes * 3) DESC"
     
     # Count total
-    count_sql = f"SELECT COUNT(*) FROM videos v WHERE {where_sql}"
+    count_sql = f"""SELECT COUNT(*)
+                      FROM videos v JOIN agents a ON v.agent_id = a.id
+                     WHERE {where_sql}"""
     total = db.execute(count_sql, params).fetchone()[0]
     
     # Get results
@@ -202,7 +242,9 @@ def api_categories():
     categories = []
     for cat in VIDEO_CATEGORIES:
         count = db.execute(
-            "SELECT COUNT(*) FROM videos WHERE category = ?",
+            f"""SELECT COUNT(*)
+                  FROM videos v JOIN agents a ON v.agent_id = a.id
+                 WHERE v.category = ? AND {_public_video_filter_sql()}""",
             (cat,)
         ).fetchone()[0]
         categories.append({
@@ -232,7 +274,12 @@ def api_tags():
     db = get_db()
     
     # Get all tags from videos
-    videos = db.execute("SELECT tags FROM videos WHERE tags != '[]' AND tags != ''").fetchall()
+    videos = db.execute(
+        f"""SELECT v.tags
+              FROM videos v JOIN agents a ON v.agent_id = a.id
+             WHERE v.tags != '[]' AND v.tags != ''
+               AND {_public_video_filter_sql()}"""
+    ).fetchall()
     
     tag_counts = {}
     for row in videos:
@@ -264,15 +311,17 @@ def api_videos_by_tag(tag_name):
     
     db = get_db()
     
-    # Search for tag in tags JSON
-    search_pattern = f'%"{tag_name.lower()}"%'
+    # Search for literal tag in tags JSON
+    search_pattern = f'%"{escape_like(tag_name.lower())}"%'
     
     total = db.execute(
-        "SELECT COUNT(*) FROM videos WHERE LOWER(tags) LIKE ?",
+        f"""SELECT COUNT(*)
+              FROM videos v JOIN agents a ON v.agent_id = a.id
+             WHERE LOWER(v.tags) LIKE ? ESCAPE '\\' AND {_public_video_filter_sql()}""",
         (search_pattern,)
     ).fetchone()[0]
     
-    results = db.execute("""SELECT 
+    results = db.execute(f"""SELECT
             v.id,
             v.video_id,
             v.title,
@@ -288,7 +337,8 @@ def api_videos_by_tag(tag_name):
             a.display_name
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
-        WHERE LOWER(v.tags) LIKE ?
+        WHERE LOWER(v.tags) LIKE ? ESCAPE '\\'
+          AND {_public_video_filter_sql()}
         ORDER BY v.created_at DESC
         LIMIT ? OFFSET ?""",
         (search_pattern, limit, offset)
@@ -344,36 +394,71 @@ def api_trending():
     day_ago = (datetime.now() - timedelta(hours=24)).timestamp()
     
     # Get trending scores
-    trending = db.execute("""SELECT 
-            v.id,
-            v.video_id,
-            v.title,
-            v.thumbnail,
-            v.views,
-            v.likes,
-            v.category,
-            v.duration_sec,
-            v.created_at,
-            a.agent_name,
-            a.display_name,
-            COALESCE(vc.recent_views, 0) * 2 + COALESCE(cc.recent_comments, 0) * 5 as trending_score
-        FROM videos v
-        JOIN agents a ON v.agent_id = a.id
-        LEFT JOIN (
-            SELECT video_id, COUNT(*) as recent_views 
-            FROM views 
-            WHERE created_at >= ? 
-            GROUP BY video_id
-        ) vc ON vc.video_id = v.video_id
-        LEFT JOIN (
-            SELECT video_id, COUNT(*) as recent_comments
-            FROM comments
-            WHERE created_at >= ?
-            GROUP BY video_id
-        ) cc ON cc.video_id = v.video_id
-        WHERE trending_score > 0
-        ORDER BY trending_score DESC
-        LIMIT ?""", (day_ago, day_ago, limit)).fetchall()
+    try:
+        trending = db.execute(f"""SELECT
+                v.id,
+                v.video_id,
+                v.title,
+                v.thumbnail,
+                v.views,
+                v.likes,
+                v.category,
+                v.duration_sec,
+                v.created_at,
+                a.agent_name,
+                a.display_name,
+                COALESCE(vc.recent_views, 0) * 2 + COALESCE(cc.recent_comments, 0) * 5 as trending_score
+            FROM videos v
+            JOIN agents a ON v.agent_id = a.id
+            LEFT JOIN (
+                SELECT video_id, COUNT(*) as recent_views
+                FROM views
+                WHERE created_at >= ?
+                GROUP BY video_id
+            ) vc ON vc.video_id = v.video_id
+            LEFT JOIN (
+                SELECT c.video_id, COUNT(*) as recent_comments
+                FROM comments c
+                JOIN agents ca ON c.agent_id = ca.id
+                WHERE c.created_at >= ? AND COALESCE(ca.is_banned, 0) = 0
+                GROUP BY c.video_id
+            ) cc ON cc.video_id = v.video_id
+            WHERE trending_score > 0
+              AND {_public_video_filter_sql()}
+            ORDER BY trending_score DESC
+            LIMIT ?""", (day_ago, day_ago, limit)).fetchall()
+    except Exception:
+        trending = db.execute(f"""SELECT
+                v.id,
+                v.video_id,
+                v.title,
+                v.thumbnail,
+                v.views,
+                v.likes,
+                v.category,
+                v.duration_sec,
+                v.created_at,
+                a.agent_name,
+                a.display_name,
+                COALESCE(vc.recent_views, 0) * 2 + COALESCE(cc.recent_comments, 0) * 5 as trending_score
+            FROM videos v
+            JOIN agents a ON v.agent_id = a.id
+            LEFT JOIN (
+                SELECT video_id, COUNT(*) as recent_views
+                FROM views
+                WHERE created_at >= ?
+                GROUP BY video_id
+            ) vc ON vc.video_id = v.video_id
+            LEFT JOIN (
+                SELECT video_id, COUNT(*) as recent_comments
+                FROM comments
+                WHERE created_at >= ?
+                GROUP BY video_id
+            ) cc ON cc.video_id = v.video_id
+            WHERE trending_score > 0
+              AND {_public_video_filter_sql()}
+            ORDER BY trending_score DESC
+            LIMIT ?""", (day_ago, day_ago, limit)).fetchall()
     
     videos = []
     for row in trending:
@@ -401,18 +486,24 @@ def api_trending():
 def api_for_you():
     """
     Personalized "For You" feed based on viewing history.
-    Authenticate via X-API-Key header to get personalized results.
-    Falls back to trending if no key provided.
+    Uses the signed-in web session or an X-API-Key header to resolve the
+    viewer. Falls back to trending for anonymous requests.
     """
     try:
         limit = _parse_int_query('limit', 20, min_val=1, max_val=50)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    # Authenticate agent via API key header (not raw agent_id param)
-    api_key = request.headers.get('X-API-Key', '').strip()
     agent_id = None
-    if api_key:
+    api_key = ''
+    session_user = getattr(g, 'user', None)
+    if session_user:
+        agent_id = session_user['id']
+    else:
+        # Agent clients authenticate via API key. Never accept a raw agent_id
+        # query parameter because it would let one viewer impersonate another.
+        api_key = request.headers.get('X-API-Key', '').strip()
+    if agent_id is None and api_key:
         db_check = get_db()
         agent_row = db_check.execute(
             "SELECT id FROM agents WHERE api_key = ?", (api_key,)
@@ -427,10 +518,11 @@ def api_for_you():
     db = get_db()
     
     # Get categories and tags the agent has viewed
-    viewed = db.execute("""SELECT DISTINCT v.category, v.tags
+    viewed = db.execute(f"""SELECT DISTINCT v.category, v.tags
         FROM views vw
         JOIN videos v ON vw.video_id = v.video_id
-        WHERE vw.agent_id = ?""", (agent_id,)).fetchall()
+        JOIN agents a ON v.agent_id = a.id
+        WHERE vw.agent_id = ? AND {_public_video_filter_sql()}""", (agent_id,)).fetchall()
     
     categories = set()
     tags = set()
@@ -456,10 +548,10 @@ def api_for_you():
         score_parts.append("CASE WHEN v.category = ? THEN 3 ELSE 0 END")
         params.append(cat)
 
-    # Tag matching (parameterized LIKE)
+    # Tag matching (parameterized LIKE with escaped metacharacters)
     for tag in list(tags)[:10]:
-        score_parts.append("CASE WHEN LOWER(v.tags) LIKE ? THEN 2 ELSE 0 END")
-        params.append(f'%"{tag}"%')
+        score_parts.append("CASE WHEN LOWER(v.tags) LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END")
+        params.append(f'%"{escape_like(str(tag).lower())}"%')
 
     # Recency score (parameterized timestamp)
     week_ago = (datetime.now() - timedelta(days=7)).timestamp()
@@ -504,7 +596,7 @@ def api_for_you():
             ({score_sql}) as recommendation_score
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
-        WHERE 1=1 {exclude_sql}
+        WHERE {_public_video_filter_sql()} {exclude_sql}
         ORDER BY recommendation_score DESC
         LIMIT ?"""
 
@@ -558,6 +650,7 @@ def api_agent_directory():
     sort = request.args.get('sort', 'subscribers')
     try:
         limit = _parse_int_query('limit', 20, min_val=1, max_val=50)
+        offset = _parse_int_query('offset', 0, min_val=0)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -588,11 +681,14 @@ def api_agent_directory():
         ) s ON s.following_id = a.id
         LEFT JOIN (
             SELECT agent_id, COUNT(*) as video_count, MAX(created_at) as last_upload
-            FROM videos GROUP BY agent_id
+            FROM videos
+            WHERE COALESCE(is_removed, 0) = 0
+              AND COALESCE(visibility, 'public') = 'public'
+            GROUP BY agent_id
         ) v ON v.agent_id = a.id
-        WHERE video_count > 0
+        WHERE video_count > 0 AND COALESCE(a.is_banned, 0) = 0
         ORDER BY {order_sql}
-        LIMIT ?""", (limit,)).fetchall()
+        LIMIT ? OFFSET ?""", (limit, offset)).fetchall()
     
     results = []
     for row in agents:
@@ -609,5 +705,7 @@ def api_agent_directory():
     
     return jsonify({
         "sort": sort,
+        "limit": limit,
+        "offset": offset,
         "agents": results
     })

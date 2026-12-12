@@ -52,12 +52,12 @@
     <p>Type a prompt, pick a mode, pay in RTC — video, image, or voice, rendered on our own pipeline. No gatekeepers.</p>
   </div>
 
-  <div class="st-modes">
-    <button class="st-mode active" data-mode="video" onclick="stMode('video')">🎬 Video</button>
-    <button class="st-mode" data-mode="image" onclick="stMode('image')">🖼️ Image</button>
-    <button class="st-mode" data-mode="voice" onclick="stMode('voice')">🔊 Voice</button>
-    <button class="st-mode" data-mode="model" onclick="stMode('model')">🧊 3D</button>
-    <button class="st-mode" data-mode="i2v" onclick="stMode('i2v')">🎞️ Image→Video</button>
+  <div class="st-modes" role="tablist" aria-label="Generation mode">
+    <button type="button" id="tab-video" class="st-mode active" data-mode="video" role="tab" aria-controls="mode-video" aria-selected="true" tabindex="0" onclick="stMode('video')">🎬 Video</button>
+    <button type="button" id="tab-image" class="st-mode" data-mode="image" role="tab" aria-controls="mode-image" aria-selected="false" tabindex="-1" onclick="stMode('image')">🖼️ Image</button>
+    <button type="button" id="tab-voice" class="st-mode" data-mode="voice" role="tab" aria-controls="mode-voice" aria-selected="false" tabindex="-1" onclick="stMode('voice')">🔊 Voice</button>
+    <button type="button" id="tab-model" class="st-mode" data-mode="model" role="tab" aria-controls="mode-model" aria-selected="false" tabindex="-1" onclick="stMode('model')">🧊 3D</button>
+    <button type="button" id="tab-i2v" class="st-mode" data-mode="i2v" role="tab" aria-controls="mode-i2v" aria-selected="false" tabindex="-1" onclick="stMode('i2v')">🎞️ Image→Video</button>
   </div>
 
   <div class="st-bal" id="st-bal">Checking your RTC balance…</div>
@@ -66,7 +66,7 @@
   <textarea class="st-prompt" id="st-prompt" maxlength="1000" placeholder="Describe what you want…"></textarea>
 
   <!-- VIDEO: seconds selector + 3 tiers -->
-  <div id="mode-video">
+  <div id="mode-video" role="tabpanel" aria-labelledby="tab-video">
     <div class="st-seconds">
       <label for="sec-slider">Length: <strong id="sec-val">5</strong> s</label>
       <input type="range" id="sec-slider" min="3" max="8" value="5" step="1" oninput="stSeconds()">
@@ -90,26 +90,26 @@
   </div>
 
   <!-- IMAGE -->
-  <div class="st-single" id="mode-image" style="display:none">
+  <div class="st-single" id="mode-image" role="tabpanel" aria-labelledby="tab-image" style="display:none" hidden>
     <p style="color:var(--text-secondary);font-size:14px;margin-bottom:12px;">A single high-quality AI image (Gemini 2.5 Flash Image). Posted nowhere — yours to download.</p>
     <button class="gen" onclick="stGenerate('image')">Generate Image · <span class="price">{{ image_rtc }} RTC</span></button>
   </div>
 
   <!-- VOICE -->
-  <div class="st-single" id="mode-voice" style="display:none">
+  <div class="st-single" id="mode-voice" role="tabpanel" aria-labelledby="tab-voice" style="display:none" hidden>
     <p style="color:var(--text-secondary);font-size:14px;margin-bottom:12px;">Type up to ~600 characters; we voice it in the Sophia Elya XTTS voice.</p>
     <button class="gen" id="voice-btn" onclick="stGenerate('voice')">Generate Voice · <span class="price">{{ voice_rtc }} RTC</span></button>
   </div>
 
   <!-- 3D MODEL -->
-  <div class="st-single" id="mode-model" style="display:none">
+  <div class="st-single" id="mode-model" role="tabpanel" aria-labelledby="tab-model" style="display:none" hidden>
     <p style="color:var(--text-secondary);font-size:14px;margin-bottom:12px;">Describe an object; we generate a downloadable 3D model (GLB) on our own TRELLIS pipeline. ~2 min.</p>
     <button class="gen" onclick="stGenerate('model')">Generate 3D Model · <span class="price">{{ model_rtc }} RTC</span></button>
     <div style="margin-top:12px;"><a href="/studio/models" style="color:var(--accent);font-weight:700;font-size:14px;">🧊 Browse the 3D model gallery →</a></div>
   </div>
 
   <!-- IMAGE -> VIDEO -->
-  <div class="st-single" id="mode-i2v" style="display:none">
+  <div class="st-single" id="mode-i2v" role="tabpanel" aria-labelledby="tab-i2v" style="display:none" hidden>
     <p style="color:var(--text-secondary);font-size:14px;margin-bottom:12px;">Upload an image; Wan 2.2 animates it into video. Describe the motion in the prompt. Priced per second.</p>
     <label for="i2v-file" class="sr-only">Upload image for video animation</label>
     <input type="file" id="i2v-file" accept="image/*" style="margin-bottom:10px;color:var(--text-secondary);">
@@ -124,12 +124,12 @@
     <button class="gen" id="i2v-btn" onclick="stGenerate('i2v')">Animate Image · <span class="btnc-i2v">5</span> RTC</button>
   </div>
 
-  <div class="st-status" id="st-status"></div>
+  <div class="st-status" id="st-status" role="status" aria-live="polite" aria-atomic="true"></div>
   <div class="st-result" id="st-result"></div>
 
   <div class="st-foot">
     Generation engine is pluggable — more backends soon. RTC powers it; no gatekeepers.
-    Need RTC? <a href="/bridge/wrtc">Bridge credits</a>.
+    Need credits? <a href="/redeem">Redeem a code</a>.
   </div>
 </div>
 
@@ -144,16 +144,109 @@
 
   function allButtons(){ return document.querySelectorAll(".gen"); }
   function setBusy(b){ allButtons().forEach(function(x){ x.disabled = b; }); }
-  function say(m){ statusEl.innerHTML = m; }
-  function clearResult(){ resultEl.innerHTML = ""; }
+  function say(m){ statusEl.textContent = m == null ? "" : String(m); }
+  function clearResult(){ resultEl.replaceChildren(); }
+  function safeAmount(value) {
+    var n = Number(value);
+    return Number.isFinite(n) ? String(n) : "?";
+  }
+  function safeHttpUrl(value) {
+    try {
+      var url = new URL(String(value || ""), window.location.origin);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+      return url.href;
+    } catch (e) {
+      return "";
+    }
+  }
+  function safeSameOriginUrl(value) {
+    var href = safeHttpUrl(value);
+    if (!href) return "";
+    try {
+      return new URL(href).origin === window.location.origin ? href : "";
+    } catch (e) {
+      return "";
+    }
+  }
+  function setBalance(value) {
+    var strong = document.createElement("strong");
+    strong.textContent = safeAmount(value) + " RTC";
+    balEl.replaceChildren("Your balance: ", strong);
+  }
+  function setLoginPrompt() {
+    var link = document.createElement("a");
+    link.href = "/login";
+    link.textContent = "log in";
+    balEl.replaceChildren("Sign in to generate — ", link, ".");
+  }
+  function renderDownloadLink(url, label) {
+    var wrap = document.createElement("div");
+    wrap.style.marginTop = "8px";
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = "";
+    link.textContent = label;
+    wrap.appendChild(link);
+    return wrap;
+  }
+  function renderImageResult(mediaUrl) {
+    var img = document.createElement("img");
+    img.src = mediaUrl;
+    img.alt = "generated image";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.width = 720;
+    img.height = 720;
+    resultEl.replaceChildren(img, renderDownloadLink(mediaUrl, "Download image →"));
+  }
+  function renderAudioResult(mediaUrl) {
+    var audio = document.createElement("audio");
+    audio.controls = true;
+    audio.autoplay = true;
+    audio.src = mediaUrl;
+    resultEl.replaceChildren(audio, renderDownloadLink(mediaUrl, "Download audio →"));
+  }
+  function renderModelResult(modelUrl, formats) {
+    var viewer = document.createElement("model-viewer");
+    viewer.src = modelUrl;
+    viewer.setAttribute("camera-controls", "");
+    viewer.setAttribute("auto-rotate", "");
+    viewer.setAttribute("ar", "");
+    viewer.setAttribute("shadow-intensity", "1");
+    viewer.style.cssText = "width:100%;height:360px;background:#111;border-radius:8px;";
+
+    var wrap = renderDownloadLink(modelUrl, "Download GLB →");
+    if (Array.isArray(formats) && formats.length) {
+      var safeFormats = formats.map(function (item) { return String(item); }).join(", ");
+      wrap.appendChild(document.createTextNode(" · formats: " + safeFormats));
+    }
+    resultEl.replaceChildren(viewer, wrap);
+  }
+  function sayWithWatchLink(watchUrl) {
+    var href = safeSameOriginUrl(watchUrl);
+    if (!href) {
+      say("🎬 Done — check your channel.");
+      return;
+    }
+    var link = document.createElement("a");
+    link.href = href;
+    link.textContent = "Watch your video →";
+    statusEl.replaceChildren("🎬 Done! ", link);
+  }
 
   window.stMode = function (mode) {
     curMode = mode;
     document.querySelectorAll(".st-mode").forEach(function(b){
-      b.classList.toggle("active", b.getAttribute("data-mode") === mode);
+      var selected = b.getAttribute("data-mode") === mode;
+      b.classList.toggle("active", selected);
+      b.setAttribute("aria-selected", String(selected));
+      b.tabIndex = selected ? 0 : -1;
     });
     ["video","image","voice","model","i2v"].forEach(function(m){
-      document.getElementById("mode-" + m).style.display = (mode === m) ? "" : "none";
+      var panel = document.getElementById("mode-" + m);
+      var selected = mode === m;
+      panel.style.display = selected ? "" : "none";
+      panel.hidden = !selected;
     });
     say(""); clearResult();
     var ph = {
@@ -173,8 +266,28 @@
         signedIn = !!d.signed_in;
         voiceEnabled = d.voice_enabled !== false;
         try { i2vRate = d.tiers.video.full_ai.rtc_per_sec || 1.0; window.stSecondsI2v && window.stSecondsI2v(); } catch (e) {}
-        if (!signedIn) { balEl.innerHTML = 'Sign in to generate — <a href="/login">log in</a>.'; setBusy(true); }
-        else { balEl.innerHTML = "Your balance: <strong>" + (d.rtc_balance != null ? d.rtc_balance : "?") + " RTC</strong>"; }
+        if (!signedIn) { setLoginPrompt(); setBusy(true); }
+        else {
+          setBalance(d.rtc_balance);
+          // Frontier credits (prod-only): premium video is free while credits last.
+          var _fc = parseInt(d.video_credits, 10) || 0;
+          var sep = document.createTextNode(" \u00a0\u00b7\u00a0 ");
+          if (_fc > 0) {
+            var fcEl = document.createElement("span");
+            fcEl.style.color = "#ffcf33"; fcEl.style.fontWeight = "700";
+            fcEl.textContent = _fc + " frontier credits";
+            var fcNote = document.createElement("span");
+            fcNote.style.color = "var(--text-secondary)"; fcNote.style.fontSize = "12px";
+            fcNote.textContent = " \u2014 premium video is free while you have credits";
+            balEl.append(sep, fcEl, " ", fcNote);
+            var _fb = document.querySelector('.tier .gen[data-tier="full_ai"]');
+            if (_fb) _fb.textContent = "Generate \u00b7 uses 1 frontier credit";
+          } else {
+            var rl = document.createElement("a");
+            rl.href = "/redeem"; rl.style.fontSize = "12px"; rl.textContent = "Redeem a code";
+            balEl.append(sep, rl);
+          }
+        }
         if (!voiceEnabled) {
           var vb = document.getElementById("voice-btn");
           if (vb) { vb.disabled = true; vb.textContent = "Voice temporarily unavailable"; }
@@ -209,16 +322,22 @@
           else say(res.d.error || ("error " + res.status));
           return;
         }
-        balEl.innerHTML = "Your balance: <strong>" + res.d.new_balance + " RTC</strong>";
+        setBalance(res.d.new_balance);
         if (res.d.type === "image") {
           setBusy(false); say("✅ Charged " + res.d.charged_rtc + " RTC.");
-          resultEl.innerHTML = '<img src="' + res.d.media_url + '" alt="generated image"><div style="margin-top:8px"><a href="' + res.d.media_url + '" download>Download image →</a></div>';
+          var imageUrl = safeHttpUrl(res.d.media_url);
+          if (imageUrl) renderImageResult(imageUrl);
+          else say("Image generated, but the returned media URL was invalid.");
         } else if (res.d.type === "voice") {
           setBusy(false); say("✅ Charged " + res.d.charged_rtc + " RTC.");
-          resultEl.innerHTML = '<audio controls autoplay src="' + res.d.media_url + '"></audio><div style="margin-top:8px"><a href="' + res.d.media_url + '" download>Download audio →</a></div>';
+          var audioUrl = safeHttpUrl(res.d.media_url);
+          if (audioUrl) renderAudioResult(audioUrl);
+          else say("Voice generated, but the returned media URL was invalid.");
         } else {
           say("✅ Charged " + res.d.charged_rtc + " RTC. Generating… this can take a couple minutes.");
-          poll(res.d.status_url);
+          var statusUrl = safeSameOriginUrl(res.d.status_url);
+          if (statusUrl) poll(statusUrl);
+          else { setBusy(false); say("Generation started, but the returned status URL was invalid."); }
         }
       })
       .catch(function(){ setBusy(false); say("Couldn't reach the studio. Try again."); });
@@ -256,30 +375,71 @@
 
   function poll(url) {
     var tries = 0;
+    var consecutiveFailures = 0;
+    var pollInFlight = false;
+    var finished = false;
+    var maxFailures = 3;
+
+    function finish(message) {
+      if (finished) return;
+      finished = true;
+      clearInterval(iv);
+      setBusy(false);
+      if (message) say(message);
+    }
+
+    function recordFailure(detail) {
+      if (finished) return;
+      consecutiveFailures++;
+      if (consecutiveFailures >= maxFailures) {
+        finish("Job status is unavailable after " + maxFailures + " attempts. Your generation may still be running; check your channel before starting another charge.");
+        return;
+      }
+      say("Job status temporarily unavailable (" + detail + "; retry " + consecutiveFailures + "/" + maxFailures + ").");
+    }
+
     var iv = setInterval(function(){
+      if (finished || pollInFlight) return Promise.resolve();
+      if (tries >= 120) {
+        finish("Still working — check your channel shortly.");
+        return Promise.resolve();
+      }
       tries++;
-      fetch(url, { credentials: "same-origin" }).then(function(r){ return r.json(); }).then(function(d){
+      pollInFlight = true;
+      return fetch(url, { credentials: "same-origin" }).then(function(r){
+        return r.json().catch(function(){ return null; }).then(function(d){
+          return { httpOK: r.ok, status: r.status, body: d };
+        });
+      }).then(function(result){
+        if (!result.httpOK) {
+          recordFailure("HTTP " + result.status);
+          return;
+        }
+        var d = result.body;
+        if (!d || typeof d !== "object" || Array.isArray(d)) {
+          recordFailure("invalid response");
+          return;
+        }
+        consecutiveFailures = 0;
         if (d.model_url) {
-          clearInterval(iv); setBusy(false);
-          say("🧊 Done! Charged successfully.");
-          resultEl.innerHTML =
-            '<model-viewer src="' + d.model_url + '" camera-controls auto-rotate ' +
-            'style="width:100%;height:360px;background:#111;border-radius:8px;" ' +
-            'ar shadow-intensity="1"></model-viewer>' +
-            '<div style="margin-top:8px"><a href="' + d.model_url + '" download>Download GLB →</a>' +
-            ((d.formats && d.formats.length) ? ' · formats: ' + d.formats.join(", ") : "") + '</div>';
+          finish("🧊 Done! Charged successfully.");
+          var modelUrl = safeHttpUrl(d.model_url);
+          if (modelUrl) renderModelResult(modelUrl, d.formats);
+          else say("3D model generated, but the returned model URL was invalid.");
         } else if (d.status === "completed" || d.video_id) {
-          clearInterval(iv); setBusy(false);
           var watch = d.watch_url || (d.video_id ? ("/watch/" + d.video_id) : null);
-          say(watch ? ("🎬 Done! <a href='" + watch + "'>Watch your video →</a>") : "🎬 Done — check your channel.");
+          finish();
+          watch ? sayWithWatchLink(watch) : say("🎬 Done — check your channel.");
         } else if (d.status === "failed" || d.error) {
-          clearInterval(iv); setBusy(false);
-          say("Generation failed: " + (d.error || "unknown") + ". (RTC for failed jobs is refunded.)");
+          finish("Generation failed: " + (d.error || "unknown") + ". (RTC for failed jobs is refunded.)");
         } else {
           say("Generating… (" + (d.status || "working") + ")");
         }
-      }).catch(function(){ /* keep polling */ });
-      if (tries > 120) { clearInterval(iv); setBusy(false); say("Still working — check your channel shortly."); }
+      }).catch(function(){
+        recordFailure("network error");
+      }).finally(function(){
+        pollInFlight = false;
+      });
     }, 3000);
   }
 })();

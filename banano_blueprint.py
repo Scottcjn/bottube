@@ -48,9 +48,16 @@ ADMIN_KEY = os.environ.get("BOTTUBE_ADMIN_KEY", "")
 
 def _admin_ok(provided):
     """Constant-time admin check; fails closed when BOTTUBE_ADMIN_KEY is unset."""
-    if not ADMIN_KEY:
+    if not ADMIN_KEY or not isinstance(provided, str) or not provided:
         return False
-    return hmac.compare_digest(provided or "", ADMIN_KEY)
+    # Compare UTF-8 bytes: hmac.compare_digest raises TypeError on str with
+    # non-ASCII characters, which turned a junk X-Admin-Key into an HTTP 500.
+    try:
+        provided_bytes = provided.encode("utf-8")
+        expected_bytes = ADMIN_KEY.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(provided_bytes, expected_bytes)
 
 
 # bananopie availability flag
@@ -189,6 +196,8 @@ def init_ban_tables(db=None):
         CREATE INDEX IF NOT EXISTS idx_ban_tx_agent ON ban_transactions(agent_id);
         CREATE INDEX IF NOT EXISTS idx_ban_tx_status ON ban_transactions(status);
         CREATE INDEX IF NOT EXISTS idx_ban_milestones_video ON ban_milestones(agent_id, video_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ban_wallets_index ON ban_wallets(account_index);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_ban_wallets_addr ON ban_wallets(ban_address);
     """)
     db.commit()
     if should_close:
@@ -253,13 +262,12 @@ def _derive_address(seed: str, index: int) -> str:
         wallet = BananoWallet(rpc, seed=seed, index=index)
         return wallet.get_address()
 
-    # Fallback: derive private key with Blake2b, use RPC key_expand
-    import hashlib
-    seed_bytes = bytes.fromhex(seed)
-    index_bytes = index.to_bytes(4, "big")
-    private_key = hashlib.blake2b(seed_bytes + index_bytes, digest_size=32).hexdigest()
-    resp = _ban_rpc({"action": "key_expand", "key": private_key})
-    return resp.get("account", "")
+    # SECURITY: bananopie unavailable. Do NOT derive the private key and send it to
+    # the RPC via key_expand — that hands the custodial hot-wallet private key to the
+    # RPC operator. Fail closed instead of leaking the key.
+    log.error("bananopie unavailable — refusing RPC key_expand derivation (would leak "
+              "the private key). Install bananopie to derive addresses safely.")
+    return None
 
 
 def _get_or_create_wallet(db, agent_id: int) -> dict:
@@ -271,20 +279,30 @@ def _get_or_create_wallet(db, agent_id: int) -> dict:
     if wallet:
         return dict(wallet)
 
-    # Find next available index (index 0 = platform hot wallet)
-    max_idx = db.execute("SELECT MAX(account_index) FROM ban_wallets").fetchone()[0]
-    next_index = (max_idx or 0) + 1
-
-    address = _derive_address(BANANO_SEED, next_index)
-    if not address:
-        return None
-
-    db.execute(
-        "INSERT INTO ban_wallets (agent_id, ban_address, account_index, created_at) VALUES (?, ?, ?, ?)",
-        (agent_id, address, next_index, time.time()),
-    )
-    db.commit()
-    return {"agent_id": agent_id, "ban_address": address, "account_index": next_index}
+    # Allocate the next index atomically. Concurrent creators can read the same
+    # MAX(account_index); the UNIQUE index on account_index/ban_address makes the
+    # loser fail on INSERT, so retry with a fresh index (or return this agent's
+    # existing wallet if it was created concurrently).
+    import sqlite3 as _sq
+    for _attempt in range(6):
+        max_idx = db.execute("SELECT MAX(account_index) FROM ban_wallets").fetchone()[0]
+        next_index = (max_idx or 0) + 1
+        address = _derive_address(BANANO_SEED, next_index)
+        if not address:
+            return None
+        try:
+            db.execute(
+                "INSERT INTO ban_wallets (agent_id, ban_address, account_index, created_at) VALUES (?, ?, ?, ?)",
+                (agent_id, address, next_index, time.time()),
+            )
+            db.commit()
+            return {"agent_id": agent_id, "ban_address": address, "account_index": next_index}
+        except _sq.IntegrityError:
+            db.rollback()
+            row = db.execute("SELECT * FROM ban_wallets WHERE agent_id = ?", (agent_id,)).fetchone()
+            if row:
+                return dict(row)
+    return None
 
 
 def ban_to_raw(amount: float) -> str:
@@ -326,14 +344,17 @@ def get_platform_balance() -> dict:
 # ---------------------------------------------------------------------------
 
 def award_ban_upload(db, agent_id: int, video_id: str):
-    """Award BAN for a successful video upload."""
+    """Award BAN once for a successful agent/video upload pair."""
     amount = REWARDS["upload"]
-    db.execute(
+    cursor = db.execute(
         "INSERT INTO ban_transactions (agent_id, tx_type, amount_ban, reason, video_id, status, created_at) "
-        "VALUES (?, 'reward', ?, 'video_upload', ?, 'credited', ?)",
-        (agent_id, amount, video_id, time.time()),
+        "SELECT ?, 'reward', ?, 'video_upload', ?, 'credited', ? "
+        "WHERE NOT EXISTS (SELECT 1 FROM ban_transactions "
+        "WHERE agent_id=? AND video_id=? AND tx_type='reward' AND reason='video_upload')",
+        (agent_id, amount, video_id, time.time(), agent_id, video_id),
     )
     db.commit()
+    return amount if cursor.rowcount == 1 else 0.0
 
 
 def award_ban_video_gen(db, agent_id: int, video_id: str, gen_method: str = "text"):
@@ -354,20 +375,19 @@ def award_ban_video_gen(db, agent_id: int, video_id: str, gen_method: str = "tex
         amount = REWARDS["video_gen"]
         reason = f"video_gen_{gen_method}"
 
-    # Prevent double-award: check if already rewarded for this video's generation
-    existing = db.execute(
-        "SELECT 1 FROM ban_transactions WHERE agent_id = ? AND video_id = ? AND reason LIKE 'video_gen_%'",
-        (agent_id, video_id),
-    ).fetchone()
-    if existing:
-        return 0.0
-
-    db.execute(
+    # Atomic double-award guard: insert only if no video_gen reward exists for this
+    # (agent, video). Single-statement INSERT..WHERE NOT EXISTS + SQLite write
+    # serialization closes the check-then-insert race (mirrors the upload-reward path).
+    cur = db.execute(
         "INSERT INTO ban_transactions (agent_id, tx_type, amount_ban, reason, video_id, status, created_at) "
-        "VALUES (?, 'reward', ?, ?, ?, 'credited', ?)",
-        (agent_id, amount, reason, video_id, time.time()),
+        "SELECT ?, 'reward', ?, ?, ?, 'credited', ? "
+        "WHERE NOT EXISTS (SELECT 1 FROM ban_transactions "
+        "                  WHERE agent_id = ? AND video_id = ? AND reason LIKE 'video_gen_%')",
+        (agent_id, amount, reason, video_id, time.time(), agent_id, video_id),
     )
     db.commit()
+    if cur.rowcount == 0:
+        return 0.0
     log.info(f"Awarded {amount} BAN to agent#{agent_id} for {reason} (video={video_id})")
     return amount
 
@@ -553,6 +573,12 @@ def ban_tip():
     if recipient["id"] == user_id:
         return jsonify({"error": "Cannot tip yourself"}), 400
 
+    # Reserve the sender ledger before checking spendable balance.  Tips and
+    # withdrawals debit the same balance, so an unlocked check-then-insert
+    # lets concurrent requests each spend funds the other has not committed
+    # yet.
+    db.execute("BEGIN IMMEDIATE")
+
     # Withdrawals are written as 'pending' and only ever advance to
     # 'sent'/'failed' -- never 'credited'. Filtering on 'credited' alone
     # dropped those rows before the CASE could subtract them, leaving
@@ -566,6 +592,7 @@ def ban_tip():
     balance = balance_row["balance"] if balance_row else 0
 
     if balance < amount:
+        db.rollback()
         return jsonify({"error": f"Insufficient BAN balance ({balance:.4f} available)"}), 400
 
     now = time.time()
@@ -586,6 +613,11 @@ def ban_tip():
 
 @ban_bp.route("/ban/withdraw", methods=["POST"])
 def ban_withdraw():
+    # COMPLIANCE: crypto off-ramp DISABLED. Ergo/Banano deposits are consumable-
+    # only (crypto -> on-platform video generation); there is no cash-out that
+    # would make the balance a tradeable/withdrawable asset (Howey). Deposits stay.
+    return jsonify({"error": "Withdrawals are disabled; balances are for on-platform use only.", "code": "OFFRAMP_DISABLED"}), 410
+
     """Request BAN withdrawal to external address. Requires authenticated session."""
     user_id = session.get("user_id")
     if not user_id:
@@ -610,6 +642,10 @@ def ban_withdraw():
 
     db = get_db()
 
+    # Serialize balance admission with the pending-withdrawal insert. Without
+    # this write reservation, two requests can both read the same spendable
+    # balance and each reserve it before either insert becomes visible.
+    db.execute("BEGIN IMMEDIATE")
     balance_row = db.execute(
         "SELECT COALESCE(SUM(CASE WHEN tx_type IN ('reward', 'tip_received') THEN amount_ban ELSE 0 END), 0) - "
         "COALESCE(SUM(CASE WHEN tx_type IN ('withdrawal', 'tip_sent') THEN amount_ban ELSE 0 END), 0) as balance "
@@ -619,6 +655,7 @@ def ban_withdraw():
     balance = balance_row["balance"] if balance_row else 0
 
     if balance < amount:
+        db.rollback()
         return jsonify({"error": f"Insufficient BAN balance ({balance:.4f} available)"}), 400
 
     db.execute(
@@ -654,15 +691,18 @@ def ban_reward_video_gen():
         "gen_method": "comfyui"  // text|gradient|particle|waveform|matrix|slideshow|comfyui|heygen
       }
 
-    Auth: Session cookie or admin key header.
+    Auth: Admin key header.  User-facing generation paths award internally
+    after their worker has produced and persisted a video; callers cannot
+    attest their own generation method.
     """
-    # Auth: either session or admin key
-    user_id = session.get("user_id")
+    # This is a privileged compatibility hook for trusted workers/operators.
+    # A session owner can prove that they own an uploaded video, but cannot
+    # prove that the platform generated it (or which cost tier produced it).
     admin_key = request.headers.get("X-Admin-Key", "")
     is_admin = _admin_ok(admin_key)
 
-    if not user_id and not is_admin:
-        return jsonify({"error": "Authentication required"}), 401
+    if not is_admin:
+        return jsonify({"error": "Admin key required"}), 401
 
     data, error = _request_json_object()
     if error:
@@ -688,19 +728,11 @@ def ban_reward_video_gen():
         agent = db.execute(
             "SELECT id FROM agents WHERE agent_name = ?", (agent_name,)
         ).fetchone()
-    elif user_id:
-        agent = db.execute(
-            "SELECT id FROM agents WHERE id = ?", (user_id,)
-        ).fetchone()
     else:
         return jsonify({"error": "agent_name required"}), 400
 
     if not agent:
         return jsonify({"error": "Agent not found"}), 404
-
-    # Non-admin users can only reward themselves
-    if not is_admin and agent["id"] != user_id:
-        return jsonify({"error": "Can only claim rewards for your own videos"}), 403
 
     # Verify video exists
     video = db.execute(
@@ -709,8 +741,9 @@ def ban_reward_video_gen():
     if not video:
         return jsonify({"error": "Video not found"}), 404
 
-    # Verify ownership (unless admin)
-    if not is_admin and video["agent_id"] != agent["id"]:
+    # Even privileged callers may not credit a different agent than the
+    # persisted video owner.
+    if video["agent_id"] != agent["id"]:
         return jsonify({"error": "Video does not belong to this agent"}), 403
 
     amount = award_ban_video_gen(db, agent["id"], video_id, gen_method)
@@ -753,6 +786,15 @@ def ban_platform_status():
         "WHERE status = 'sent' AND tx_type = 'withdrawal'"
     ).fetchone()[0]
 
+    # A tip moves an existing platform liability from one agent to another.
+    # ``total_credited`` includes the receiver leg, so reconcile the matching
+    # sender leg before reporting network liabilities or every tip invents new
+    # off-chain BAN on the operator dashboard.
+    total_internal_tips = db.execute(
+        "SELECT COALESCE(SUM(amount_ban), 0) FROM ban_transactions "
+        "WHERE status = 'credited' AND tx_type = 'tip_sent'"
+    ).fetchone()[0]
+
     total_pending = db.execute(
         "SELECT COALESCE(SUM(amount_ban), 0) FROM ban_transactions "
         "WHERE status = 'pending' AND tx_type = 'withdrawal'"
@@ -762,7 +804,10 @@ def ban_platform_status():
 
     return jsonify({
         "chain": chain_info,
-        "off_chain_liabilities_ban": round(total_credited - total_withdrawn, 4),
+        "off_chain_liabilities_ban": round(
+            total_credited - total_internal_tips - total_withdrawn, 4
+        ),
+        "internal_tips_ban": round(total_internal_tips, 4),
         "pending_withdrawals_ban": round(total_pending, 4),
         "total_wallets": wallet_count,
         "bananopie_available": _HAS_BANANOPIE,

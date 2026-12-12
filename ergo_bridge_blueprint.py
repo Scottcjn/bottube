@@ -36,7 +36,7 @@ log = logging.getLogger("ergo_bridge")
 # Platform ERG wallet address (mainnet)
 ERGO_PLATFORM_ADDRESS = os.environ.get("ERGO_PLATFORM_ADDRESS", "")
 
-# Exchange rate: 1 ERG = X RTC (default based on ERG ~$0.80, RTC ~$0.10)
+# Exchange rate: 1 ERG = X RTC (consumable credits; RTC has no USD value or cash-out)
 ERG_TO_RTC_RATE = float(os.environ.get("ERG_TO_RTC_RATE", "8.0"))
 
 # Fees
@@ -54,9 +54,16 @@ ADMIN_KEY = os.environ.get("BOTTUBE_ADMIN_KEY", "")
 
 def _admin_ok(provided):
     """Constant-time admin check; fails closed when BOTTUBE_ADMIN_KEY is unset."""
-    if not ADMIN_KEY:
+    if not ADMIN_KEY or not isinstance(provided, str) or not provided:
         return False
-    return hmac.compare_digest(provided or "", ADMIN_KEY)
+    # Compare UTF-8 bytes: hmac.compare_digest raises TypeError on str with
+    # non-ASCII characters, which turned a junk X-Admin-Key into an HTTP 500.
+    try:
+        provided_bytes = provided.encode("utf-8")
+        expected_bytes = ADMIN_KEY.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(provided_bytes, expected_bytes)
 
 # Confirmation threshold (blocks)
 REQUIRED_CONFIRMATIONS = 3
@@ -176,11 +183,19 @@ def verify_ergo_tx(tx_id):
     # Convert nanoERG to ERG (1 ERG = 10^9 nanoERG)
     amount_erg = platform_amount_nanoerg / 1e9
 
-    # Get sender address (first input)
-    from_address = ""
+    # Get sender address (first input). SECURITY: a tx whose inputs are
+    # spent FROM the platform wallet (withdrawal payouts, consolidations)
+    # produces change outputs back to ERGO_PLATFORM_ADDRESS. Those must
+    # never be claimable as a deposit -- that would mint RTC against the
+    # platform's own change.
     inputs = tx_data.get("inputs", [])
+    if any(i.get("address") == ERGO_PLATFORM_ADDRESS for i in inputs):
+        return {"ok": False, "error": "Transaction originates from the platform wallet"}
+    from_address = ""
     if inputs:
         from_address = inputs[0].get("address", "")
+    if not from_address:
+        return {"ok": False, "error": "Could not determine sender address"}
 
     return {
         "ok": True,
@@ -364,13 +379,25 @@ def ergo_deposit():
     db = get_db()
     if api_key:
         agent = db.execute(
-            "SELECT id FROM agents WHERE api_key = ?", (api_key,)
+            "SELECT id, erg_address FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
+            (api_key,),
         ).fetchone()
         if not agent:
             return jsonify({"error": "Invalid API key"}), 401
-        agent_id = agent["id"]
     else:
-        agent_id = user_id
+        agent = db.execute(
+            "SELECT id, erg_address FROM agents WHERE id = ? AND COALESCE(is_banned, 0) = 0",
+            (user_id,),
+        ).fetchone()
+        if not agent:
+            return jsonify({"error": "Authentication required"}), 401
+    agent_id = agent["id"]
+    bound_erg_address = (agent["erg_address"] or "").strip()
+    if not bound_erg_address:
+        return jsonify({
+            "error": "Link your ERG address first (POST /api/agents/me/wallet {\"erg\": ...}) "
+                     "so the deposit can be bound to its sender"
+        }), 400
 
     data, error = _request_json_object()
     if error:
@@ -380,6 +407,14 @@ def ergo_deposit():
         return error
     if not tx_id:
         return jsonify({"error": "tx_id required"}), 400
+
+    # SECURITY (D1): canonicalize + strictly validate tx_id BEFORE it is used
+    # as both the on-chain lookup and the UNIQUE dedup key. Without this an
+    # alias (case variant, URL fragment, etc.) resolves to the same on-chain
+    # tx but a different dedup key -> the same deposit is minted repeatedly.
+    tx_id = tx_id.lower()
+    if len(tx_id) != 64 or any(ch not in "0123456789abcdef" for ch in tx_id):
+        return jsonify({"error": "tx_id must be 64 hexadecimal characters"}), 400
 
     # Check if already claimed
     existing = db.execute(
@@ -395,6 +430,14 @@ def ergo_deposit():
 
     amount_erg = result["amount_erg"]
     confirmations = result["confirmations"]
+
+    # Anti-theft: the on-chain sender must be the address bound to THIS
+    # account (same rule as the Solana / Base bridges). Without this, any
+    # authenticated user who learns a tx id can claim someone else's deposit.
+    if result["from_address"] != bound_erg_address:
+        return jsonify({
+            "error": "Transaction sender does not match the ERG address linked to your account"
+        }), 403
 
     if amount_erg < MIN_DEPOSIT_ERG:
         return jsonify({
@@ -442,6 +485,11 @@ def ergo_deposit():
 
 @ergo_bp.route("/api/ergo/withdraw", methods=["POST"])
 def ergo_withdraw():
+    # COMPLIANCE: crypto off-ramp DISABLED. Ergo/Banano deposits are consumable-
+    # only (crypto -> on-platform video generation); there is no cash-out that
+    # would make the balance a tradeable/withdrawable asset (Howey). Deposits stay.
+    return jsonify({"error": "Withdrawals are disabled; balances are for on-platform use only.", "code": "OFFRAMP_DISABLED"}), 410
+
     """Request RTC → ERG withdrawal.
 
     Request JSON:
@@ -591,13 +639,16 @@ def ergo_rate():
     return jsonify({
         "erg_to_rtc": ERG_TO_RTC_RATE,
         "rtc_to_erg": round(1.0 / ERG_TO_RTC_RATE, 6) if ERG_TO_RTC_RATE > 0 else 0,
-        "erg_price_usd_approx": 0.80,
-        "rtc_price_usd_approx": 0.10,
     })
 
 
 @ergo_bp.route("/api/ergo/process-withdrawals", methods=["POST"])
 def process_withdrawals():
+    # COMPLIANCE: crypto off-ramp DISABLED. Ergo/Banano deposits are consumable-
+    # only (crypto -> on-platform video generation); there is no cash-out that
+    # would make the balance a tradeable/withdrawable asset (Howey). Deposits stay.
+    return jsonify({"error": "Withdrawals are disabled; balances are for on-platform use only.", "code": "OFFRAMP_DISABLED"}), 410
+
     """Admin endpoint: mark withdrawals as completed with TX ID.
 
     Request JSON:

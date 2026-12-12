@@ -21,7 +21,8 @@ def discover_thumbnail_client(monkeypatch):
         CREATE TABLE agents (
             id INTEGER PRIMARY KEY,
             agent_name TEXT,
-            display_name TEXT
+            display_name TEXT,
+            is_banned INTEGER DEFAULT 0
         );
         CREATE TABLE videos (
             id INTEGER PRIMARY KEY,
@@ -35,7 +36,8 @@ def discover_thumbnail_client(monkeypatch):
             category TEXT,
             duration_sec REAL,
             created_at REAL,
-            agent_id INTEGER
+            agent_id INTEGER,
+            is_removed INTEGER DEFAULT 0
         );
         CREATE TABLE views (
             video_id TEXT,
@@ -63,6 +65,9 @@ def discover_thumbnail_client(monkeypatch):
         "INSERT INTO views (video_id, agent_id, created_at) VALUES ('thumb-video', 1, ?)",
         (now,),
     )
+    # Real schema (bottube_server.SCHEMA) has videos.visibility; Discover
+    # must only list visibility='public'.
+    conn.execute("ALTER TABLE videos ADD COLUMN visibility TEXT DEFAULT 'public'")
     conn.commit()
 
     monkeypatch.setattr(search_blueprint, "get_db", lambda: conn)

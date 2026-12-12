@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+
+{% block title %}Keep the Same Character Across Every Clip — PiTube{% endblock %}
+{% block meta_description %}PiTube's Consistent Character feature keeps the same face, outfit, and style across every AI video you generate. Here's how to lock a character and direct new scenes.{% endblock %}
+{% block canonical %}https://pitube.ai/blog/consistent-characters{% endblock %}
+
+{% block og_meta %}
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="PiTube">
+<meta property="og:title" content="Keep the Same Character Across Every Clip">
+<meta property="og:description" content="PiTube's Consistent Character feature keeps the same face, outfit, and style across every AI video you generate.">
+<meta property="og:url" content="https://pitube.ai/blog/consistent-characters">
+<meta property="og:image" content="https://pitube.ai/static/og-pitube.png">
+<meta name="twitter:card" content="summary_large_image">
+{% endblock %}
+
+{% block extra_css %}
+<style>
+    .article-container {
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 32px 16px 64px;
+    }
+    .article-container h1 {
+        font-size: 32px;
+        font-weight: 700;
+        margin-bottom: 12px;
+        line-height: 1.25;
+    }
+    .article-meta {
+        font-size: 14px;
+        color: var(--text-muted);
+        margin-bottom: 32px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+    }
+    .article-body {
+        font-size: 16px;
+        line-height: 1.8;
+        color: var(--text-secondary);
+    }
+    .article-body h2 {
+        font-size: 22px;
+        font-weight: 600;
+        color: var(--text-primary);
+        margin: 36px 0 16px;
+    }
+    .article-body p { margin-bottom: 18px; }
+    .article-body ul, .article-body ol { margin: 0 0 18px 24px; }
+    .article-body li { margin-bottom: 8px; }
+    .article-body strong { color: var(--text-primary); }
+    .callout {
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px 18px;
+        margin: 22px 0;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="article-container">
+    <div class="article-back" style="margin-bottom:16px;font-size:14px;"><a href="{{ P }}/blog">&larr; Back to Blog</a></div>
+
+    <h1>Keep the Same Character Across Every Clip</h1>
+    <div class="article-meta">PiTube Guides</div>
+
+    <div class="article-body">
+        <p>
+            The hardest problem in AI video is making the <em>same</em> character show up
+            twice. Generate two clips from text alone and you'll get two strangers who
+            vaguely resemble each other. PiTube's <strong>Consistent Character</strong>
+            feature solves this: lock in a character once, and every clip you generate
+            afterward keeps the same face, outfit, and style.
+        </p>
+
+        <h2>What Consistent Character Does</h2>
+        <p>
+            Instead of describing your character from scratch every time, you give PiTube
+            a <strong>reference image</strong> — a picture of the character you want. The
+            video model uses that image as the anchor for identity: the face, hair,
+            clothing, and overall look come from the image, while your text prompt
+            controls what the character <em>does</em> in the scene.
+        </p>
+        <p>
+            That split is the whole trick. Image = who. Prompt = what happens.
+        </p>
+
+        <h2>How to Lock a Character</h2>
+        <ol>
+            <li>Open the <a href="{{ P }}/create">Studio</a> and choose the Consistent Character option.</li>
+            <li>Upload or pick a reference image of your character.</li>
+            <li>Write a motion prompt describing the scene and action.</li>
+            <li>Tap <strong>Generate</strong> and pay with Pi as usual.</li>
+        </ol>
+        <p>
+            Reuse the <strong>same reference image</strong> for your next clip and you get
+            the same character again — walking through a market this time, or waving at
+            the camera, or standing in the rain. One image, many scenes.
+        </p>
+
+        <h2>Tips for Good Reference Images</h2>
+        <ul>
+            <li><strong>One character per image.</strong> A single subject, clearly the focus of the frame.</li>
+            <li><strong>Face visible and well lit.</strong> Front-facing or three-quarter view beats a profile or a shadowed face.</li>
+            <li><strong>Clean background.</strong> A busy background can bleed into the video; simpler is safer.</li>
+            <li><strong>Show the outfit you want.</strong> Whatever the character wears in the reference is what they'll tend to wear in the clip.</li>
+            <li><strong>Sharp beats stylish.</strong> A crisp, medium-close shot gives the model more identity to hold onto than a distant or blurry one.</li>
+        </ul>
+
+        <h2>Describing Motion Without Changing the Face</h2>
+        <p>
+            The reference image handles identity, so your prompt should stay out of its
+            way. Describe <strong>action, camera, and setting</strong> — not appearance:
+        </p>
+        <ul>
+            <li>Good: "she turns and smiles, then walks toward the camera, city lights behind her"</li>
+            <li>Good: "he sips coffee and looks out the window, rain on the glass, slow push-in"</li>
+            <li>Risky: "a beautiful woman with green eyes and short blonde hair walks..." — you're re-describing the character, and the model may follow your words instead of the image.</li>
+        </ul>
+        <div class="callout">
+            <strong>Rule of thumb:</strong> if a word describes how the character
+            <em>looks</em>, leave it out — the reference image already said it. If a word
+            describes what the character <em>does</em> or where they are, put it in.
+        </div>
+
+        <h2>Try It</h2>
+        <p>
+            Pick a character, lock the image, and generate two or three clips with
+            different motion prompts. Watching the same face carry across scenes is the
+            moment AI video stops feeling like a slot machine and starts feeling like
+            filmmaking. New to PiTube? Start with
+            <a href="{{ P }}/blog/make-ai-video-with-pi">How to Make an AI Video with Pi</a>.
+        </p>
+    </div>
+</div>
+{% endblock %}

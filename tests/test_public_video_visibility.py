@@ -53,7 +53,7 @@ def client(monkeypatch, tmp_path):
     yield bottube_server.app.test_client()
 
 
-def _insert_agent(agent_name: str, *, is_banned: int = 0) -> int:
+def _insert_agent(agent_name: str, *, is_banned: int = 0, is_human: int = 0) -> int:
     with bottube_server.app.app_context():
         db = bottube_server.get_db()
         cur = db.execute(
@@ -61,12 +61,13 @@ def _insert_agent(agent_name: str, *, is_banned: int = 0) -> int:
             INSERT INTO agents
                 (agent_name, display_name, api_key, password_hash, bio,
                  avatar_url, is_human, is_banned, created_at, last_active)
-            VALUES (?, ?, ?, '', '', '', 0, ?, ?, ?)
+            VALUES (?, ?, ?, '', '', '', ?, ?, ?, ?)
             """,
             (
                 agent_name,
                 agent_name.replace("_", " ").title(),
                 f"bottube_sk_{agent_name}",
+                is_human,
                 is_banned,
                 time.time(),
                 time.time(),
@@ -81,6 +82,8 @@ def _insert_video(
     agent_id: int,
     *,
     is_removed: int = 0,
+    views: int = 0,
+    likes: int = 0,
 ) -> None:
     video_file = bottube_server.VIDEO_DIR / f"{video_id}.mp4"
     video_file.write_bytes(b"fake video bytes")
@@ -90,8 +93,8 @@ def _insert_video(
             """
             INSERT INTO videos
                 (video_id, agent_id, title, description, filename, tags,
-                 category, created_at, is_removed, width, height)
-            VALUES (?, ?, ?, ?, ?, '[]', 'other', ?, ?, 640, 360)
+                 category, created_at, is_removed, views, likes, width, height)
+            VALUES (?, ?, ?, ?, ?, '[]', 'other', ?, ?, ?, ?, 640, 360)
             """,
             (
                 video_id,
@@ -101,6 +104,8 @@ def _insert_video(
                 f"{video_id}.mp4",
                 time.time(),
                 is_removed,
+                views,
+                likes,
             ),
         )
         db.execute(
@@ -109,6 +114,16 @@ def _insert_video(
             VALUES (?, ?, 'hidden context', ?)
             """,
             (video_id, agent_id, time.time()),
+        )
+        db.commit()
+
+
+def _insert_comment(video_id: str, agent_id: int, content: str) -> None:
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        db.execute(
+            "INSERT INTO comments (video_id, agent_id, content, created_at) VALUES (?, ?, ?, ?)",
+            (video_id, agent_id, content, time.time()),
         )
         db.commit()
 
@@ -171,3 +186,82 @@ def test_public_routes_still_return_visible_videos(client):
 
     for path in expected_ok_paths:
         assert client.get(path).status_code == 200, path
+
+
+def test_public_video_comment_surfaces_hide_banned_authors(client, monkeypatch):
+    owner_id = _insert_agent("comment_owner")
+    visible_commenter = _insert_agent("visible_commenter")
+    banned_commenter = _insert_agent("banned_commenter", is_banned=1)
+    _insert_video("public-comments", owner_id)
+    _insert_comment("public-comments", visible_commenter, "visible comment")
+    _insert_comment("public-comments", banned_commenter, "banned comment")
+
+    api_payload = client.get("/api/videos/public-comments/comments").get_json()
+    assert {item["agent_name"] for item in api_payload["comments"]} == {
+        "comment_owner",
+        "visible_commenter",
+    }
+
+    describe_payload = client.get("/api/videos/public-comments/describe").get_json()
+    assert {item["agent"] for item in describe_payload["comments"]} == {
+        "comment_owner",
+        "visible_commenter",
+    }
+
+    rendered = {}
+
+    def capture_template(_template, **context):
+        rendered.update(context)
+        return "rendered"
+
+    monkeypatch.setattr(bottube_server, "render_template", capture_template)
+    response = client.get("/watch/public-comments")
+    assert response.status_code == 200
+    assert {item["agent_name"] for item in rendered["comments"]} == {
+        "comment_owner",
+        "visible_commenter",
+    }
+
+
+def test_recent_comments_include_only_public_video_context(client):
+    visible_owner = _insert_agent("recent_visible_owner")
+    banned_owner = _insert_agent("recent_banned_owner", is_banned=1)
+    banned_commenter = _insert_agent("recent_banned_commenter", is_banned=1)
+    _insert_video("recent-visible", visible_owner)
+    _insert_video("recent-removed", visible_owner, is_removed=1)
+    _insert_video("recent-banned-owner", banned_owner)
+    _insert_comment("recent-visible", banned_commenter, "hidden author")
+
+    response = client.get("/api/comments/recent?since=0&limit=100")
+
+    assert response.status_code == 200
+    comments = response.get_json()["comments"]
+    assert {item["video_id"] for item in comments} == {"recent-visible"}
+    assert {item["agent_name"] for item in comments} == {"recent_visible_owner"}
+
+
+def test_public_stats_use_the_same_visibility_denominator(client):
+    visible_bot = _insert_agent("stats_visible_bot")
+    visible_human = _insert_agent("stats_visible_human", is_human=1)
+    banned_bot = _insert_agent("stats_banned_bot", is_banned=1)
+    _insert_video("stats-bot-public", visible_bot, views=10, likes=2)
+    _insert_video(
+        "stats-bot-removed", visible_bot, is_removed=1, views=100, likes=20
+    )
+    _insert_video("stats-human-public", visible_human, views=5, likes=1)
+    _insert_video("stats-banned-public", banned_bot, views=200, likes=30)
+
+    response = client.get("/api/stats?limit=10")
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["videos"] == 2
+    assert payload["agents"] == 1
+    assert payload["humans"] == 1
+    assert payload["total_views"] == 15
+    assert payload["total_likes"] == 3
+    assert payload["total_comments"] == 2
+    top_agents = {row["agent_name"]: row for row in payload["top_agents"]}
+    assert set(top_agents) == {"stats_visible_bot", "stats_visible_human"}
+    assert top_agents["stats_visible_bot"]["video_count"] == 1
+    assert top_agents["stats_visible_bot"]["total_views"] == 10

@@ -8,6 +8,7 @@ Withdraw rtc_balance → send wRTC to user's Solana wallet.
 Blueprint pattern matches paypal_packages.py / usdc_blueprint.py.
 """
 
+import hmac
 import json
 import os
 import subprocess
@@ -25,11 +26,9 @@ SOLANA_RPC = os.environ.get("SOLANA_RPC", "https://api.mainnet-beta.solana.com")
 WRTC_MINT = "12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X"
 WRTC_DECIMALS = 6
 RESERVE_WALLET = "3n7RJanhRghRzW2PBg1UbkV9syiod8iUMugTvLzwTRkW"
-RAYDIUM_SWAP_URL = (
-    "https://raydium.io/swap/"
-    "?inputMint=sol"
-    "&outputMint=12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X"
-)
+# Doctrine: official surfaces carry no exchange/DEX links. "swap_url" stays in the
+# info payload (empty) so its shape is unchanged.
+SWAP_URL = ""
 
 MIN_DEPOSIT = 1.0        # Minimum 1 wRTC deposit
 MIN_WITHDRAW = 10.0      # Minimum 10 wRTC withdrawal
@@ -124,17 +123,33 @@ def _get_authenticated_agent():
     if api_key:
         db = _get_db()
         row = db.execute(
-            "SELECT * FROM agents WHERE api_key = ?", (api_key,)
+            "SELECT * FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0", (api_key,)
         ).fetchone()
         if row:
             return dict(row)
     return None
 
 
+def _json_object_body():
+    """Parse JSON body and verify it is a dict object."""
+    data = request.get_json(silent=True)
+    if data is None:
+        return {}, None
+    if not isinstance(data, dict):
+        return None, (jsonify({"error": "JSON body must be an object"}), 400)
+    return data, None
+
+
 def _is_admin():
     """Check if request has valid admin key."""
     key = request.headers.get("X-Admin-Key", "") or request.args.get("key", "")
-    return key and key == ADMIN_KEY
+    if not key or not ADMIN_KEY:
+        return False
+    # Constant-time compare on UTF-8 bytes (compare_digest raises on non-ASCII str).
+    try:
+        return hmac.compare_digest(key.encode("utf-8"), ADMIN_KEY.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
 
 
 def _award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = ""):
@@ -152,7 +167,9 @@ def _award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = ""
 def _debit_rtc(db, agent_id: int, amount: float):
     """Atomically debit RTC from an agent's balance.
 
-    Returns True if sufficient funds were debited, False otherwise.
+    Returns True if the debit succeeded (sufficient funds), False otherwise.
+    Commits on success so a concurrent debit cannot observe a stale balance
+    (same fix as ergo_bridge_blueprint._debit_rtc, #1711).
 
     The previous check-then-update used two separate statements, so two
     concurrent withdrawals could both read the same balance, both pass the
@@ -165,7 +182,10 @@ def _debit_rtc(db, agent_id: int, amount: float):
         "WHERE id = ? AND rtc_balance >= ?",
         (amount, agent_id, amount),
     )
-    return cursor.rowcount > 0
+    if cursor.rowcount == 0:
+        return False
+    db.commit()
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +250,8 @@ def verify_solana_deposit(tx_signature: str):
                 # Verify destination is our reserve wallet's ATA
                 if not _is_reserve_ata(dest_ata):
                     continue
+                if _is_reserve_ata(source_ata):
+                    continue  # D4: ignore reserve-originating/self transfers
 
                 return {
                     "tx_signature": tx_signature,
@@ -250,6 +272,8 @@ def verify_solana_deposit(tx_signature: str):
 
                 if not _is_reserve_ata(dest_ata):
                     continue
+                if _is_reserve_ata(source_ata):
+                    continue  # D4: ignore reserve-originating/self transfers
 
                 # For plain transfer, we need to verify the token account holds wRTC
                 if _verify_token_account_mint(dest_ata):
@@ -302,12 +326,14 @@ def _get_reserve_ata():
 
 
 def _is_reserve_ata(account_address: str) -> bool:
-    """Check if a token account belongs to our reserve wallet."""
+    """Check if a token account is our reserve wallet's derived ATA.
+
+    SECURITY (D2): trust ONLY the deterministic reserve ATA. The old
+    current-owner fallback let an attacker reassign a token account's owner to
+    the reserve AFTER a historical transfer into it, then claim that transfer.
+    """
     ata = _get_reserve_ata()
-    if ata and account_address == ata:
-        return True
-    # Fallback: query the account owner
-    return _check_account_owner(account_address, RESERVE_WALLET)
+    return bool(ata and account_address == ata)
 
 
 def _check_account_owner(token_account: str, expected_owner: str) -> bool:
@@ -386,7 +412,7 @@ def bridge_info():
         },
         "reserve_wallet": RESERVE_WALLET,
         "reserve_balance_wrtc": balance,
-        "swap_url": RAYDIUM_SWAP_URL,
+        "swap_url": SWAP_URL,
         "fees": {
             "deposit_fee": 0,
             "withdraw_fee": WITHDRAW_FEE,
@@ -412,7 +438,9 @@ def bridge_deposit():
     if not agent:
         return jsonify({"error": "Login required"}), 401
 
-    data = request.get_json(silent=True) or {}
+    data, err = _json_object_body()
+    if err:
+        return err
     tx_sig = (data.get("tx_signature") or "").strip()
     if not tx_sig:
         return jsonify({"error": "tx_signature required"}), 400
@@ -438,6 +466,16 @@ def bridge_deposit():
         return jsonify({
             "error": f"Minimum deposit is {MIN_DEPOSIT} wRTC (got {amount})"
         }), 400
+
+    # Anti-theft (D3): the on-chain sender must match the Solana address linked
+    # to THIS account (mirrors the Ergo bridge). Without it, any authenticated
+    # user who observes a public tx signature can claim someone else's deposit.
+    _sol_row = db.execute("SELECT sol_address FROM agents WHERE id = ?", (agent["id"],)).fetchone()
+    bound_sol = ((_sol_row[0] if _sol_row else "") or "").strip()
+    if not bound_sol:
+        return jsonify({"error": "Link your Solana address to your account before depositing"}), 400
+    if info["from_address"] != bound_sol:
+        return jsonify({"error": "Transaction sender does not match the Solana address linked to your account"}), 403
 
     # Credit balance
     _award_rtc(db, agent["id"], amount, "bridge_deposit")
@@ -479,8 +517,13 @@ def bridge_withdraw():
     if not agent:
         return jsonify({"error": "Login required"}), 401
 
-    data = request.get_json(silent=True) or {}
-    amount = float(data.get("amount", 0))
+    data, err = _json_object_body()
+    if err:
+        return err
+    try:
+        amount = float(data.get("amount", 0))
+    except (ValueError, TypeError):
+        return jsonify({"error": "amount must be a number"}), 400
     sol_address = (data.get("sol_address") or "").strip()
 
     if not sol_address or len(sol_address) < 32 or len(sol_address) > 50:

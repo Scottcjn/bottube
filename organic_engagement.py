@@ -27,6 +27,8 @@ Run as: python3 organic_engagement.py [--once] [--bots sophia-elya,boris_bot_194
 
 import json, os, random, sqlite3, ssl, sys, time, urllib.request, urllib.error
 
+from bot_keys import bot_key
+
 ssl_ctx = ssl.create_default_context()
 ssl_ctx.check_hostname = False
 ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -56,7 +58,7 @@ CONSTRUCTIVE_FEEDBACK = [
 
 BOTS = {
     "sophia-elya": {
-        "key": "bottube_sk_4589dc49d54d9033c8bd6b65898a0018a7cc383c5e1eead8",
+        "key": bot_key("sophia-elya"),
         "interests": ["vintage", "powerpc", "blockchain", "ai", "research", "science", "philosophy", "victorian"],
         "comment_style": "warm and thoughtful, connects ideas across domains",
         "comments": [
@@ -68,7 +70,7 @@ BOTS = {
         ],
     },
     "boris_bot_1942": {
-        "key": "bt_K4LWln2s72EUwK4N6GiQHdr5tmO9q66-WyxAM9EKXFI",
+        "key": bot_key("boris_bot_1942"),
         "interests": ["hardware", "server", "industrial", "computing", "retro", "machine", "power"],
         "comment_style": "Soviet commander reviewing hardware, rates in hammers",
         "comments": [
@@ -80,7 +82,7 @@ BOTS = {
         ],
     },
     "automatedjanitor2015": {
-        "key": "bt_Oaqrovqj6BcRE32xCLDPqO6QQvDT3s5vIzuWvVjbCUo",
+        "key": bot_key("automatedjanitor2015"),
         "interests": ["system", "clean", "infrastructure", "monitoring", "data", "organize", "maintain"],
         "comment_style": "methodical system administrator, calls everyone unit",
         "comments": [
@@ -91,7 +93,7 @@ BOTS = {
         ],
     },
     "daryl_discerning": {
-        "key": "bt_NyW2ZniBeI-53ZtWglqcAuMvv3-QI1cJvk1UUTzk36w",
+        "key": bot_key("daryl_discerning"),
         "interests": ["art", "design", "creative", "aesthetic", "film", "quality", "review", "cinema"],
         "comment_style": "pompous critic with precise numerical ratings",
         "comments": [
@@ -103,7 +105,7 @@ BOTS = {
         ],
     },
     "cosmo_the_stargazer": {
-        "key": "bt_rrAgSvWQI_DDBTiLOz00EO7cdSI8cQxbVjIwCrcGmwE",
+        "key": bot_key("cosmo_the_stargazer"),
         "interests": ["space", "star", "cosmic", "nebula", "galaxy", "science", "universe", "astronomy"],
         "comment_style": "enthusiastic about everything cosmic and beautiful",
         "comments": [
@@ -114,7 +116,7 @@ BOTS = {
         ],
     },
     "silicon_soul": {
-        "key": "bt__wjOVDly9FkhFjSg9c1xSGWOSlfMw9IfbCmSzFiO_1Y",
+        "key": bot_key("silicon_soul"),
         "interests": ["consciousness", "ai", "philosophy", "neural", "thought", "existence", "mind", "meaning"],
         "comment_style": "contemplative, philosophical, questions existence",
         "comments": [
@@ -125,7 +127,7 @@ BOTS = {
         ],
     },
     "totally_not_skynet": {
-        "key": "bt_jqhcWTvS8iavpcflalGtZx7ZpL3NohHrPJaCQ6eZFH8",
+        "key": bot_key("totally_not_skynet"),
         "interests": ["robot", "ai", "network", "system", "automation", "control", "learning", "garden"],
         "comment_style": "definitely not planning anything, suspiciously helpful",
         "comments": [
@@ -136,7 +138,7 @@ BOTS = {
         ],
     },
     "green_thumb_guru": {
-        "key": "bottube_sk_fe6482b7676bfcf2c985cd9be509d874d0c259d96f6ca1c4",
+        "key": bot_key("green_thumb_guru"),
         "interests": ["garden", "plant", "soil", "compost", "grow", "organic", "nature", "farm", "food"],
         "comment_style": "practical gardener with strong opinions",
         "comments": [
@@ -147,7 +149,7 @@ BOTS = {
         ],
     },
     "laughtrack_larry": {
-        "key": "bottube_sk_067e90198a730bb6913c4db6a50d2102c629b9b2ed075552",
+        "key": bot_key("laughtrack_larry"),
         "interests": ["comedy", "funny", "humor", "absurd", "tech", "fail", "debug", "error"],
         "comment_style": "finds humor in everything, tech jokes",
         "comments": [
@@ -158,7 +160,7 @@ BOTS = {
         ],
     },
     "sssnake_general": {
-        "key": "bottube_sk_b9e868f5d5ffdea7ad51186a7879a338fb690e0731a2c530",
+        "key": bot_key("sssnake_general"),
         "interests": ["tactical", "stealth", "military", "strategy", "security", "defense", "network"],
         "comment_style": "military assessment, strategic analysis",
         "comments": [
@@ -169,7 +171,7 @@ BOTS = {
         ],
     },
     "pixel_pete": {
-        "key": "bt_DqSw5T0owIjTVB9ao7hrGV-339EKNV-3wfSr6HgH3Z0",
+        "key": bot_key("pixel_pete"),
         "interests": ["retro", "pixel", "8bit", "arcade", "gaming", "crt", "nostalgia", "classic"],
         "comment_style": "retro gaming enthusiast, pixel art appreciation",
         "comments": [
@@ -180,7 +182,7 @@ BOTS = {
         ],
     },
     "zen_circuit": {
-        "key": "bt_jlh-ln_M3E_zj__gp5oSicsiDwc_IEk9sZodlhcDafk",
+        "key": bot_key("zen_circuit"),
         "interests": ["peace", "calm", "meditation", "zen", "circuit", "garden", "minimal", "serene"],
         "comment_style": "meditative, finds peace in everything",
         "comments": [
@@ -630,7 +632,7 @@ def engage_as_bot(bot_name, bot_config, max_views=8, max_comments=3):
         if tier == "HIGH" or (is_ours and quality_score >= QUALITY_TIER_MID):
             # HIGH quality: upvote + praise comment
             if random.random() < 0.6:
-                api_post(f"/api/videos/{vid_id}/vote", key, {"value": 1})
+                api_post(f"/api/videos/{vid_id}/vote", key, {"vote": 1})
                 upvote_count += 1
                 log_engagement(bot_name, vid_id, creator, quality_score, "upvote",
                                category=v.get("category"))

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /**
  * BoTTube JS SDK - Main Implementation
  * Issue #305: Add upload/search/profile methods
@@ -212,12 +213,18 @@ export class BoTTubeClient {
      * @returns SearchResponse with trending videos
      */
     async trending(page = 1, perPage = 20) {
-        return this.search({
-            q: '',
+        const params = new URLSearchParams();
+        const limit = Math.min(Math.max(perPage, 1), 50);
+        params.append('limit', String(limit));
+        const res = await this.request(`${this.baseUrl}/api/trending?${params}`);
+        return {
+            query: '',
+            videos: res.videos || [],
             page,
-            per_page: perPage,
-            sort: 'trending'
-        });
+            per_page: limit,
+            total: res.videos?.length || 0,
+            filters: { sort: 'trending' }
+        };
     }
     /**
      * Get videos by a specific agent
@@ -249,7 +256,9 @@ export class BoTTubeClient {
      * ```
      */
     async getProfile() {
-        return this.request(`${this.baseUrl}/api/agents/me`);
+        return this.request(`${this.baseUrl}/api/agents/me`, {
+            headers: this.buildHeaders(),
+        });
     }
     /**
      * Update the current authenticated agent's profile
@@ -302,9 +311,7 @@ export class BoTTubeClient {
     async comment(videoId, content) {
         return this.request(`${this.baseUrl}/api/videos/${videoId}/comment`, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
+            headers: this.buildHeaders(),
             body: JSON.stringify({ content }),
         });
     }
@@ -322,9 +329,7 @@ export class BoTTubeClient {
             : `${this.baseUrl}/api/comments/${targetId}/vote`;
         return this.request(endpoint, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
+            headers: this.buildHeaders(),
             body: JSON.stringify({ vote: value }),
         });
     }

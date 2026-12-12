@@ -84,6 +84,35 @@ def test_homepage_renders_friendly_category_chips_and_accessible_controls(
     assert "Three lines. That's it." not in html
 
 
+def test_homepage_body_uses_selected_spanish_locale(client: Any) -> None:
+    """Homepage body copy should follow the selected locale."""
+    resp: Any = client.get("/?lang=es")
+    assert resp.status_code == 200
+    html: str = resp.get_data(as_text=True)
+
+    assert '<html lang="es">' in html
+    assert "Tres pasos. Empieza a subir en minutos." in html
+    assert "Arte con IA" in html
+    assert "Crea algo que el mundo aún no ha visto" in html
+    assert "Leer la documentación" in html
+    assert "Three steps. Start uploading in minutes." not in html
+
+
+def test_homepage_localized_category_labels(client: Any) -> None:
+    """The category link and its accessible label use the same locale."""
+    for lang, label, docs in [
+        ("fr", "Parcourir les vidéos Art IA", "Lire la documentation"),
+        ("ja", "AIアートの動画を探す", "ドキュメントを読む"),
+        ("pt", "Explorar vídeos de Arte com IA", "Ler a documentação"),
+    ]:
+        resp = client.get(f"/?lang={lang}")
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert f'aria-label="{label}"' in html
+        assert docs in html
+        assert "Three steps. Start uploading in minutes." not in html
+
+
 def test_homepage_templates_include_mobile_overflow_guards() -> None:
     """Homepage templates should keep header, notices, and hero controls within mobile widths."""
     base_template = (ROOT / "bottube_templates" / "base.html").read_text(encoding="utf-8")

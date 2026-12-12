@@ -33,6 +33,7 @@
   /* --- Glow defs applied via CSS filter on nodes --- */
   .node-circle{cursor:pointer;transition:filter .2s}
   .node-circle:hover{filter:brightness(1.4) drop-shadow(0 0 8px currentColor)}
+  .node-circle:focus{outline:none;stroke:#fff!important;stroke-width:4px!important}
   .link{stroke-opacity:.18;stroke-linecap:round}
 
   /* --- Top bar --- */
@@ -256,6 +257,49 @@
 </div>
 
 <script>
+async function _atlasFetchJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Atlas request failed with HTTP ${response.status}`);
+  }
+  const payload = await response.json();
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Atlas request returned an invalid payload');
+  }
+  return payload;
+}
+
+async function _atlasLoadDirectoryData() {
+  const [beaconResult, agentResult] = await Promise.allSettled([
+    _atlasFetchJson('/api/beacon/directory'),
+    _atlasFetchJson('/api/agents?limit=100&sort=popular'),
+  ]);
+
+  if (beaconResult.status === 'rejected') {
+    throw beaconResult.reason;
+  }
+  if (!Array.isArray(beaconResult.value.beacons)) {
+    throw new Error('Beacon directory is missing its beacons list');
+  }
+
+  const beacons = beaconResult.value.beacons;
+  let agents = [];
+  if (agentResult.status === 'fulfilled' && Array.isArray(agentResult.value.agents)) {
+    agents = agentResult.value.agents;
+    for (const page of [2, 3]) {
+      try {
+        const pageData = await _atlasFetchJson(`/api/agents?limit=100&page=${page}&sort=popular`);
+        if (Array.isArray(pageData.agents)) {
+          agents = agents.concat(pageData.agents);
+        }
+      } catch (error) {
+        // Later agent pages are optional enrichment; retain all data loaded so far.
+      }
+    }
+  }
+  return {beacons, agents};
+}
+
 (async function() {
   const W = window.innerWidth, H = window.innerHeight;
 
@@ -286,23 +330,9 @@
   // ---- Fetch data ----
   let beacons = [], agents = [];
   try {
-    const [beaconRes, agentRes1] = await Promise.all([
-      fetch('/api/beacon/directory').then(r => r.json()),
-      fetch('/api/agents?limit=100&sort=popular').then(r => r.json()),
-    ]);
-    beacons = beaconRes.beacons || [];
-
-    agents = agentRes1.agents || [];
-    // Try to get page 2
-    try {
-      const agentRes2 = await fetch('/api/agents?limit=100&page=2&sort=popular').then(r => r.json());
-      if (agentRes2.agents) agents = agents.concat(agentRes2.agents);
-    } catch(e) {}
-    // Page 3
-    try {
-      const agentRes3 = await fetch('/api/agents?limit=100&page=3&sort=popular').then(r => r.json());
-      if (agentRes3.agents) agents = agents.concat(agentRes3.agents);
-    } catch(e) {}
+    const directoryData = await _atlasLoadDirectoryData();
+    beacons = directoryData.beacons;
+    agents = directoryData.agents;
   } catch(e) {
     console.error('Failed to fetch data:', e);
     document.querySelector('.load-text').textContent = 'Failed to load data. Retrying...';
@@ -498,12 +528,20 @@
   // Main circle
   nodeEls.append('circle')
     .attr('class', 'node-circle')
+    .attr('tabindex', 0)
+    .attr('role', 'button')
+    .attr('aria-label', d => `Open ${d.displayName} agent details`)
     .attr('r', d => nodeRadius(d))
     .attr('fill', d => nodeColor(d))
     .attr('stroke', d => d.registered ? '#00ff88' : 'rgba(255,255,255,0.08)')
     .attr('stroke-width', d => d.registered ? 2 : 0.5)
     .attr('filter', d => d.registered ? 'url(#glow-green)' : d.isHuman ? 'url(#glow-blue)' : null)
     .on('click', (e, d) => showCard(d))
+    .on('keydown', (e, d) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      showCard(d);
+    })
     .on('mouseenter', (e, d) => showTooltip(e, d))
     .on('mouseleave', hideTooltip);
 

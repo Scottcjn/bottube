@@ -145,6 +145,36 @@ def init_gpu_db(db_path: str = None):
 # HELPERS
 # ---------------------------------------------------------------------------
 
+def _claim_gpu_job_transaction(db, provider_id: str, agent_id: int, job_id: str, now: int) -> str:
+    """Atomically reserve one pending job for one non-busy provider."""
+    claimed = db.execute(
+        """
+        UPDATE gpu_jobs
+        SET status = 'claimed', provider_id = ?, claimed_at = ?
+        WHERE id = ? AND status = 'pending'
+        """,
+        (provider_id, now, job_id),
+    )
+    if int(getattr(claimed, "rowcount", 0) or 0) <= 0:
+        db.rollback()
+        return "job_unavailable"
+
+    reserved = db.execute(
+        """
+        UPDATE gpu_providers
+        SET status = 'busy'
+        WHERE id = ? AND agent_id = ? AND COALESCE(status, 'offline') != 'busy'
+        """,
+        (provider_id, agent_id),
+    )
+    if int(getattr(reserved, "rowcount", 0) or 0) <= 0:
+        # Release the job transition as part of the same transaction.
+        db.rollback()
+        return "provider_busy"
+
+    db.commit()
+    return "claimed"
+
 def get_db():
     """Get database connection from Flask g context."""
     if not hasattr(g, 'db') or g.db is None:
@@ -270,6 +300,15 @@ def _coerce_float(value, default):
     except (TypeError, ValueError):
         return None, (jsonify({"error": "Numeric value required"}), 400)
 
+
+def _coerce_string(value, field_name: str, default: str = ""):
+    """Return a trimmed JSON string or a stable field-specific 400 response."""
+    if value is None:
+        value = default
+    if not isinstance(value, str):
+        return None, (jsonify({"error": f"{field_name} must be a string"}), 400)
+    return value.strip(), None
+
 # ---------------------------------------------------------------------------
 # PROVIDER ENDPOINTS
 # ---------------------------------------------------------------------------
@@ -292,7 +331,9 @@ def register_provider():
     if error:
         return error
 
-    gpu_model = data.get("gpu_model", "").strip()
+    gpu_model, error = _coerce_string(data.get("gpu_model"), "gpu_model")
+    if error:
+        return error
     if not gpu_model:
         return jsonify({"error": "gpu_model required"}), 400
 
@@ -334,8 +375,12 @@ def provider_heartbeat():
     if error:
         return error
 
-    provider_id = data.get("provider_id", "").strip()
-    status = data.get("status", "online")
+    provider_id, error = _coerce_string(data.get("provider_id"), "provider_id")
+    if error:
+        return error
+    status, error = _coerce_string(data.get("status"), "status", "online")
+    if error:
+        return error
 
     if status not in ("online", "busy", "offline"):
         status = "online"
@@ -460,7 +505,9 @@ def submit_job():
     if error:
         return error
 
-    job_type = data.get("job_type", "").strip()
+    job_type, error = _coerce_string(data.get("job_type"), "job_type")
+    if error:
+        return error
     if job_type not in ("video_render", "image_gen", "transcode", "llm_inference"):
         return jsonify({"error": "Invalid job_type"}), 400
 
@@ -514,8 +561,12 @@ def claim_job():
     if error:
         return error
 
-    provider_id = data.get("provider_id", "").strip()
-    job_id = data.get("job_id", "").strip()
+    provider_id, error = _coerce_string(data.get("provider_id"), "provider_id")
+    if error:
+        return error
+    job_id, error = _coerce_string(data.get("job_id"), "job_id")
+    if error:
+        return error
 
     db = get_db()
 
@@ -541,15 +592,13 @@ def claim_job():
     if jrow[0] != "pending":
         return jsonify({"error": f"Job not available (status: {jrow[0]})"}), 400
 
-    # Claim the job
+    # Claim the job and provider as one compare-and-set transaction.
     now = int(time.time())
-    db.execute("""
-        UPDATE gpu_jobs SET status = 'claimed', provider_id = ?, claimed_at = ? WHERE id = ?
-    """, (provider_id, now, job_id))
-    db.execute("""
-        UPDATE gpu_providers SET status = 'busy' WHERE id = ?
-    """, (provider_id,))
-    db.commit()
+    outcome = _claim_gpu_job_transaction(db, provider_id, int(agent["id"]), job_id, now)
+    if outcome == "job_unavailable":
+        return jsonify({"error": "Job was claimed by another provider"}), 409
+    if outcome == "provider_busy":
+        return jsonify({"error": "Provider became busy with another job"}), 409
 
     return jsonify({
         "ok": True,
@@ -575,8 +624,12 @@ def start_job():
     if error:
         return error
 
-    provider_id = data.get("provider_id", "").strip()
-    job_id = data.get("job_id", "").strip()
+    provider_id, error = _coerce_string(data.get("provider_id"), "provider_id")
+    if error:
+        return error
+    job_id, error = _coerce_string(data.get("job_id"), "job_id")
+    if error:
+        return error
 
     db = get_db()
 
@@ -618,9 +671,15 @@ def complete_job():
     if error:
         return error
 
-    provider_id = data.get("provider_id", "").strip()
-    job_id = data.get("job_id", "").strip()
-    result_url = data.get("result_url", "")
+    provider_id, error = _coerce_string(data.get("provider_id"), "provider_id")
+    if error:
+        return error
+    job_id, error = _coerce_string(data.get("job_id"), "job_id")
+    if error:
+        return error
+    result_url, error = _coerce_string(data.get("result_url"), "result_url")
+    if error:
+        return error
 
     db = get_db()
 
@@ -649,12 +708,16 @@ def complete_job():
     # Pay for actual time, capped at escrow
     payment = min(duration_mins * price_per_min, row[3])
 
-    # Update job
-    db.execute("""
+    # Update job with atomic compare-and-set
+    cursor = db.execute("""
         UPDATE gpu_jobs
         SET status = 'completed', completed_at = ?, actual_mins = ?, rtc_paid = ?, result_url = ?
-        WHERE id = ?
-    """, (now, duration_mins, payment, result_url, job_id))
+        WHERE id = ? AND provider_id = ? AND status = 'running'
+    """, (now, duration_mins, payment, result_url, job_id, provider_id))
+
+    if cursor.rowcount == 0:
+        db.rollback()
+        return jsonify({"error": "Job state changed concurrently or not running"}), 409
 
     # Update provider stats
     db.execute("""
@@ -696,9 +759,15 @@ def fail_job():
     if error:
         return error
 
-    provider_id = data.get("provider_id", "").strip()
-    job_id = data.get("job_id", "").strip()
-    error_msg = data.get("error_message", "Unknown error")
+    provider_id, error = _coerce_string(data.get("provider_id"), "provider_id")
+    if error:
+        return error
+    job_id, error = _coerce_string(data.get("job_id"), "job_id")
+    if error:
+        return error
+    error_msg, error = _coerce_string(data.get("error_message"), "error_message", "Unknown error")
+    if error:
+        return error
 
     db = get_db()
 

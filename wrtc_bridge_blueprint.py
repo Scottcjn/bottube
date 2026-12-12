@@ -24,14 +24,28 @@ from bottube_db import resolve_db_path
 
 wrtc_bp = Blueprint("wrtc_bridge", __name__)
 
+# ── COMPLIANCE: Solana wRTC on-ramp/off-ramp DISABLED ──────────────────
+# A wrapped, transferable RTC bridge is securities-law exposure (Howey test).
+# Every route on this blueprint is REFUSED (410) — the code and the deposit/
+# withdrawal tables are left intact on purpose (records preserved, no spoliation).
+# Re-enable ONLY on counsel approval by flipping WRTC_BRIDGE_ENABLED.
+WRTC_BRIDGE_ENABLED = False
+
+@wrtc_bp.before_request
+def _wrtc_bridge_disabled_guard():
+    if not WRTC_BRIDGE_ENABLED:
+        return jsonify({
+            "error": "The wRTC bridge is disabled.",
+            "code": "WRTC_BRIDGE_DISABLED",
+        }), 410
+
 # Canonical wRTC settings from bounty spec.
 WRTC_MINT = "12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X"
 WRTC_DECIMALS = 6
 WRTC_RESERVE_WALLET = "3n7RJanhRghRzW2PBg1UbkV9syiod8iUMugTvLzwTRkW"
-WRTC_BUY_URL = (
-    "https://raydium.io/swap/?inputMint=sol&outputMint="
-    "12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X"
-)
+# Doctrine: official surfaces carry no exchange/DEX links. The name is kept (empty)
+# so the info payload and template kwargs keep their shape.
+WRTC_BUY_URL = ""
 
 SOLANA_RPC_URL = os.environ.get("BOTTUBE_SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
 WRTC_WITHDRAW_FEE = float(os.environ.get("BOTTUBE_WRTC_WITHDRAW_FEE", "0.05"))
@@ -259,7 +273,7 @@ def _get_authenticated_agent():
         return None
     db = get_db()
     return db.execute(
-        "SELECT id, agent_name, sol_address, rtc_balance FROM agents WHERE api_key = ?",
+        "SELECT id, agent_name, sol_address, rtc_balance FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
         (api_key,),
     ).fetchone()
 

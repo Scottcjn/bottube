@@ -16,6 +16,13 @@ if not hasattr(werkzeug, "__version__"):
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
+    """Build an isolated Flask app around just the Ergo bridge blueprint.
+
+    Registers only `ergo_bp` on a throwaway `Flask(__name__)` with a
+    hand-built minimal schema (agents + earnings) rather than the full
+    `bottube_server` app, so these tests exercise request validation in
+    isolation without needing the rest of the platform wired up.
+    """
     db_path = tmp_path / "ergo_bridge.db"
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
@@ -24,7 +31,9 @@ def client(tmp_path, monkeypatch):
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             agent_name TEXT NOT NULL,
             api_key TEXT NOT NULL,
-            rtc_balance REAL DEFAULT 0
+            rtc_balance REAL DEFAULT 0,
+            erg_address TEXT,
+            is_banned INTEGER DEFAULT 0
         );
         CREATE TABLE earnings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,8 +42,8 @@ def client(tmp_path, monkeypatch):
             reason TEXT,
             created_at REAL
         );
-        INSERT INTO agents (agent_name, api_key, rtc_balance)
-        VALUES ('ergo_agent', 'bottube_sk_ergo_agent', 100.0);
+        INSERT INTO agents (agent_name, api_key, rtc_balance, erg_address)
+        VALUES ('ergo_agent', 'bottube_sk_ergo_agent', 100.0, '9fErgoTestAddressBoundForDepositValidation000000000');
         """
     )
     ergo_bridge_blueprint.init_ergo_tables(conn)
@@ -47,6 +56,12 @@ def client(tmp_path, monkeypatch):
     app.register_blueprint(ergo_bridge_blueprint.ergo_bp)
 
     def _test_get_db():
+        """Replace `ergo_bridge_blueprint.get_db` with a per-request connection to the test DB.
+
+        Swapped in via `monkeypatch.setattr` below so every request the
+        blueprint handles stays confined to `db_path`, instead of whatever
+        database the blueprint module would otherwise resolve.
+        """
         if "test_db" in g:
             return g.test_db
         db = sqlite3.connect(str(db_path))
@@ -56,6 +71,7 @@ def client(tmp_path, monkeypatch):
 
     @app.teardown_appcontext
     def _close_db(_exc):
+        """Close the per-request test connection so SQLite file handles don't leak across requests."""
         db = g.pop("test_db", None)
         if db is not None:
             db.close()
@@ -69,14 +85,23 @@ def client(tmp_path, monkeypatch):
 
 
 def _auth_headers():
+    """Return the API key header for the single agent seeded by the `client` fixture."""
     return {"X-API-Key": "bottube_sk_ergo_agent"}
 
 
 def _admin_headers():
+    """Return the admin key header, matching the fixture's patched `ADMIN_KEY`."""
     return {"X-Admin-Key": "test-admin"}
 
 
 def _counts_and_balance(db_path):
+    """Snapshot deposit/withdrawal row counts and the agent's RTC balance.
+
+    Every rejection test below compares this snapshot before and after a
+    malformed request, so a validator that rejects the HTTP response but
+    still mutates the ledger (creates a deposit/withdrawal row or moves
+    the balance) gets caught here rather than looking like a clean 400.
+    """
     with sqlite3.connect(str(db_path)) as db:
         return {
             "deposits": db.execute("SELECT COUNT(*) FROM ergo_deposits").fetchone()[0],
@@ -91,6 +116,7 @@ def _counts_and_balance(db_path):
 
 
 def test_ergo_deposit_rejects_non_object_json(client):
+    """A JSON array body to /deposit must 400 without creating a deposit row or touching balance."""
     before = _counts_and_balance(client.db_path)
 
     resp = client.post(
@@ -105,6 +131,7 @@ def test_ergo_deposit_rejects_non_object_json(client):
 
 
 def test_ergo_deposit_rejects_non_string_tx_id(client):
+    """A list-typed `tx_id` must be rejected before it can reach chain-lookup code expecting a string."""
     before = _counts_and_balance(client.db_path)
 
     resp = client.post(
@@ -119,6 +146,12 @@ def test_ergo_deposit_rejects_non_string_tx_id(client):
 
 
 def test_ergo_withdraw_rejects_non_object_json(client):
+    """A JSON array body to /withdraw must 400 without creating a withdrawal row or debiting balance.
+
+    The payload is a list *containing* an otherwise-valid withdrawal
+    object, to prove the top-level shape check runs before anything
+    inspects the contents.
+    """
     before = _counts_and_balance(client.db_path)
 
     resp = client.post(
@@ -133,6 +166,7 @@ def test_ergo_withdraw_rejects_non_object_json(client):
 
 
 def test_ergo_withdraw_rejects_non_string_address(client):
+    """A list-typed `address` must be rejected, not passed through to on-chain send logic as-is."""
     before = _counts_and_balance(client.db_path)
 
     resp = client.post(
@@ -148,6 +182,13 @@ def test_ergo_withdraw_rejects_non_string_address(client):
 
 @pytest.mark.parametrize("amount", ["abc", "NaN", "Infinity", True, 0, -1])
 def test_ergo_withdraw_rejects_invalid_amount_without_queue_or_debit(client, amount):
+    """Non-numeric, NaN, Infinity, boolean, zero, and negative amounts must all be rejected identically.
+
+    `True` is included deliberately: Python's `bool` is a subclass of
+    `int`, so a naive `isinstance(amount, (int, float))` check would let
+    `True`/`False` slip through as `1`/`0` unless the validator excludes
+    bools explicitly.
+    """
     before = _counts_and_balance(client.db_path)
 
     resp = client.post(
@@ -163,6 +204,13 @@ def test_ergo_withdraw_rejects_invalid_amount_without_queue_or_debit(client, amo
 
 @pytest.mark.parametrize("limit", ["abc", "-5", "0"])
 def test_ergo_history_rejects_invalid_limit(client, limit):
+    """Non-numeric, negative, and zero `limit` values must all 400 with the same message.
+
+    Calls `ergo_history()` directly inside a manually pushed request
+    context rather than through `client.get`, since the view here returns
+    a `(response, status)` tuple rather than relying on Flask's default
+    status-code handling.
+    """
     app = client.application
 
     with app.test_request_context(
@@ -176,6 +224,14 @@ def test_ergo_history_rejects_invalid_limit(client, limit):
 
 
 def test_ergo_history_clamps_large_limit(client):
+    """A `limit` far above any sane page size must still succeed by clamping, not by 400ing or over-fetching.
+
+    `limit=500` against an agent with zero deposits/withdrawals confirms
+    the endpoint clamps to its internal max and returns normally rather
+    than treating an oversized limit as an error the way `_parse_limit`
+    elsewhere in the codebase does -- these are two independently
+    validated endpoints with different limit-handling policies.
+    """
     app = client.application
 
     with app.test_request_context(
@@ -189,6 +245,13 @@ def test_ergo_history_clamps_large_limit(client):
 
 
 def test_process_withdrawals_rejects_non_object_json(client):
+    """The admin process-withdrawals endpoint must 400 on a non-object body without touching the ledger.
+
+    Uses admin auth (not the agent's API key) since this is the
+    maintainer-facing endpoint that actually marks a withdrawal as sent
+    on-chain -- its input validation matters at least as much as the
+    user-facing deposit/withdraw endpoints.
+    """
     before = _counts_and_balance(client.db_path)
 
     resp = client.post(
@@ -203,6 +266,7 @@ def test_process_withdrawals_rejects_non_object_json(client):
 
 
 def test_process_withdrawals_rejects_non_string_tx_id(client):
+    """A list-typed `tx_id` on the admin confirm-withdrawal call must be rejected, not stored as the on-chain reference."""
     before = _counts_and_balance(client.db_path)
 
     resp = client.post(

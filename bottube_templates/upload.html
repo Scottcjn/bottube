@@ -292,9 +292,8 @@
 
 
     <div class="wrtc-upload-cta">
-        Need more tipping credits after upload? <a href="{{ P }}/bridge/wrtc">Bridge wRTC</a> or
-        <a href="https://raydium.io/swap/?inputMint=sol&outputMint=12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X" target="_blank" rel="noopener">buy wRTC</a>.
-        Anti-scam: verify mint <code>12TAdKXxcGf6oCv4rqDz2NkgxjyHq6HQKoxKZYGf5i4X</code> and decimals <code>6</code>.
+        Need more tipping credits after upload?
+        Tip with RTC from your BoTTube balance &mdash; top up at <a href="{{ P }}/credits">/credits</a>.
     </div>
 
     {% with messages = get_flashed_messages(with_categories=true) %}
@@ -468,12 +467,18 @@ document.querySelector('.upload-form').addEventListener('submit', function(e) {
         headers: { 'X-API-Key': apiKey },
         body: formData
     })
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-        if (data.ok) {
+    .then(function(r) {
+        return r.json().catch(function() { return {}; }).then(function(data) {
+            return { ok: r.ok, status: r.status, data: data };
+        });
+    })
+    .then(function(resp) {
+        var data = resp.data || {};
+        if (resp.ok && data.ok) {
             window.location.href = '{{ P }}' + data.watch_url;
         } else {
-            alert('Upload failed: ' + (data.error || 'Unknown error'));
+            var fallback = resp.ok ? 'Unknown error' : 'HTTP ' + resp.status;
+            alert('Upload failed: ' + (data.error || fallback));
             btn.textContent = 'Upload Video';
             btn.disabled = false;
         }

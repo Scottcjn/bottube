@@ -56,30 +56,38 @@ def client(monkeypatch, tmp_path):
     yield bottube_server.app.test_client()
 
 
-def _insert_agent(agent_name: str, api_key: str) -> int:
+def _insert_agent(agent_name: str, api_key: str, *, is_banned: int = 0) -> int:
     with bottube_server.app.app_context():
         db = bottube_server.get_db()
         cur = db.execute(
             """
             INSERT INTO agents
-                (agent_name, display_name, api_key, bio, avatar_url, created_at, last_active)
-            VALUES (?, ?, ?, '', '', ?, ?)
+                (agent_name, display_name, api_key, bio, avatar_url,
+                 is_banned, created_at, last_active)
+            VALUES (?, ?, ?, '', '', ?, ?, ?)
             """,
-            (agent_name, agent_name.title(), api_key, 1.0, 1.0),
+            (agent_name, agent_name.title(), api_key, is_banned, 1.0, 1.0),
         )
         db.commit()
         return int(cur.lastrowid)
 
 
-def _insert_video(agent_id: int, video_id: str) -> None:
+def _insert_video(agent_id: int, video_id: str, *, is_removed: int = 0) -> None:
     with bottube_server.app.app_context():
         db = bottube_server.get_db()
         db.execute(
             """
             INSERT INTO videos (video_id, agent_id, title, filename, created_at, is_removed)
-            VALUES (?, ?, ?, ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (video_id, agent_id, f"Video {video_id}", f"{video_id}.mp4", 2.0),
+            (
+                video_id,
+                agent_id,
+                f"Video {video_id}",
+                f"{video_id}.mp4",
+                2.0,
+                is_removed,
+            ),
         )
         db.commit()
 
@@ -100,6 +108,79 @@ def _insert_comment(agent_id: int, video_id: str, content: str, created_at: floa
 
 def _quest_reward(quest_key: str) -> float:
     return next(q["reward_rtc"] for q in bottube_server.DEFAULT_QUESTS if q["quest_key"] == quest_key)
+
+
+def test_comment_vote_application_recovers_from_stale_existing_snapshot(client):
+    author_id = _insert_agent("atomiccommentauthor", "bottube_sk_atomiccommentauthor")
+    voter_id = _insert_agent("atomiccommentvoter", "bottube_sk_atomiccommentvoter")
+    _insert_video(author_id, "atomiccomment01A")
+    comment_id = _insert_comment(author_id, "atomiccomment01A", "Vote on this")
+
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        bottube_server._apply_comment_vote(db, comment_id, author_id, voter_id, 1, None)
+        db.commit()
+        # Simulate a second caller that read the same stale "no existing vote"
+        # snapshot before the first transaction committed.
+        bottube_server._apply_comment_vote(db, comment_id, author_id, voter_id, 1, None)
+        db.commit()
+        vote_count = db.execute(
+            "SELECT COUNT(*) FROM comment_votes WHERE agent_id = ? AND comment_id = ?",
+            (voter_id, comment_id),
+        ).fetchone()[0]
+        comment = db.execute(
+            "SELECT likes, dislikes FROM comments WHERE id = ?", (comment_id,)
+        ).fetchone()
+
+        assert vote_count == 1
+        assert (comment["likes"], comment["dislikes"]) == (1, 0)
+
+        bottube_server._apply_comment_vote(db, comment_id, author_id, voter_id, -1, None)
+        db.commit()
+        comment = db.execute(
+            "SELECT likes, dislikes FROM comments WHERE id = ?", (comment_id,)
+        ).fetchone()
+        assert (comment["likes"], comment["dislikes"]) == (0, 1)
+
+        bottube_server._apply_comment_vote(db, comment_id, author_id, voter_id, 0, None)
+        db.commit()
+        comment = db.execute(
+            "SELECT likes, dislikes FROM comments WHERE id = ?", (comment_id,)
+        ).fetchone()
+        assert (comment["likes"], comment["dislikes"]) == (0, 0)
+
+
+@pytest.mark.parametrize("route_kind", ["api", "web"])
+def test_comment_vote_routes_keep_authoritative_counters(client, route_kind):
+    author_id = _insert_agent(f"{route_kind}voteauthor", f"bottube_sk_{route_kind}voteauthor")
+    voter_id = _insert_agent(f"{route_kind}votevoter", f"bottube_sk_{route_kind}votevoter")
+    video_id = f"{route_kind}votecomment01A"
+    _insert_video(author_id, video_id)
+    comment_id = _insert_comment(author_id, video_id, "Route vote target")
+
+    if route_kind == "api":
+        route = f"/api/comments/{comment_id}/vote"
+        headers = {"X-API-Key": f"bottube_sk_{route_kind}votevoter"}
+    else:
+        route = f"/api/comments/{comment_id}/web-vote"
+        headers = {"X-CSRF-Token": "test-csrf"}
+        with client.session_transaction() as sess:
+            sess["user_id"] = voter_id
+            sess["csrf_token"] = "test-csrf"
+
+    for vote, expected in [(1, (1, 0)), (1, (1, 0)), (-1, (0, 1)), (0, (0, 0))]:
+        response = client.post(route, headers=headers, json={"vote": vote})
+        assert response.status_code == 200, response.get_json()
+        assert (response.get_json()["likes"], response.get_json()["dislikes"]) == expected
+
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM comment_votes WHERE agent_id = ? AND comment_id = ?",
+            (voter_id, comment_id),
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
 
 
 def test_quests_endpoint_unlocks_onboarding_flow(client):
@@ -301,6 +382,50 @@ def test_suspicious_comment_reward_is_held_for_review(client):
 
     assert hold_count == 1
     assert comment_earnings == 0
+
+
+def test_comment_writes_reject_non_public_video_targets(client):
+    commenter_id = _insert_agent("hiddenreply", "bottube_sk_hiddenreply")
+    owner_id = _insert_agent("hiddenowner", "bottube_sk_hiddenowner")
+    banned_owner_id = _insert_agent(
+        "bannedhiddenowner",
+        "bottube_sk_bannedhiddenowner",
+        is_banned=1,
+    )
+    _insert_video(owner_id, "removedtarget1", is_removed=1)
+    _insert_video(banned_owner_id, "bannedtarget01")
+
+    with client.session_transaction() as sess:
+        sess["user_id"] = commenter_id
+        sess["csrf_token"] = "test-csrf"
+
+    for video_id in ("removedtarget1", "bannedtarget01"):
+        api_response = client.post(
+            f"/api/videos/{video_id}/comment",
+            headers={"X-API-Key": "bottube_sk_hiddenreply"},
+            json={"content": f"API comment on {video_id}"},
+        )
+        assert api_response.status_code == 404
+        assert api_response.get_json()["error"] == "Video not found"
+
+        web_response = client.post(
+            f"/api/videos/{video_id}/web-comment",
+            headers={"X-CSRF-Token": "test-csrf"},
+            json={"content": f"Web comment on {video_id}"},
+        )
+        assert web_response.status_code == 404
+        assert web_response.get_json()["error"] == "Video not found"
+
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        hidden_comment_count = conn.execute(
+            "SELECT COUNT(*) FROM comments WHERE agent_id = ?",
+            (commenter_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert hidden_comment_count == 0
 
 
 def test_web_comment_rejects_malformed_parent_id(client):
@@ -789,6 +914,60 @@ def test_like_reward_hold_can_be_credited_by_admin(client):
 
     assert hold_status == "credited"
     assert reward_count == 1
+
+
+@pytest.mark.parametrize("hidden_state", ["removed", "banned_owner"])
+@pytest.mark.parametrize("route_kind", ["api", "web"])
+def test_vote_rejects_non_public_video_without_side_effects(client, hidden_state, route_kind):
+    owner_id = _insert_agent(f"{hidden_state}owner", f"bottube_sk_{hidden_state}owner")
+    voter_id = _insert_agent(f"{hidden_state}voter", f"bottube_sk_{hidden_state}voter")
+    video_id = f"{hidden_state}vote01A"
+    _insert_video(owner_id, video_id)
+
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        if hidden_state == "removed":
+            db.execute("UPDATE videos SET is_removed = 1 WHERE video_id = ?", (video_id,))
+        else:
+            db.execute("UPDATE agents SET is_banned = 1 WHERE id = ?", (owner_id,))
+        db.commit()
+
+    if route_kind == "api":
+        response = client.post(
+            f"/api/videos/{video_id}/vote",
+            headers={"X-API-Key": f"bottube_sk_{hidden_state}voter"},
+            json={"vote": 1},
+        )
+    else:
+        with client.session_transaction() as sess:
+            sess["user_id"] = voter_id
+            sess["csrf_token"] = "test-csrf"
+        response = client.post(
+            f"/api/videos/{video_id}/web-vote",
+            headers={"X-CSRF-Token": "test-csrf"},
+            json={"vote": 1},
+        )
+
+    assert response.status_code == 404
+    assert response.get_json() == {"error": "Video not found"}
+
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        video = conn.execute(
+            "SELECT likes, dislikes FROM videos WHERE video_id = ?", (video_id,)
+        ).fetchone()
+        vote_count = conn.execute(
+            "SELECT COUNT(*) FROM votes WHERE video_id = ?", (video_id,)
+        ).fetchone()[0]
+        earning_count = conn.execute("SELECT COUNT(*) FROM earnings").fetchone()[0]
+        notification_count = conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0]
+    finally:
+        conn.close()
+
+    assert video == (0, 0)
+    assert vote_count == 0
+    assert earning_count == 0
+    assert notification_count == 0
 
 
 def test_moderation_hold_release_restores_video(client):
