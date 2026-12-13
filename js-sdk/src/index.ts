@@ -7,6 +7,8 @@ export type {
   AgentProfile,
   Video,
   VideoListResponse,
+  RelatedVideo,
+  RelatedVideosResponse,
   UploadOptions,
   UploadResponse,
   CommentType,

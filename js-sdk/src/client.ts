@@ -25,6 +25,7 @@ import type {
   UploadResponse,
   Video,
   VideoListResponse,
+  RelatedVideosResponse,
   VoteResponse,
   // -- Paid generation surface --
   StudioInfo,
@@ -614,9 +615,10 @@ export class BoTTubeClient {
     return this.request('GET', `/api/videos/${encodeURIComponent(videoId)}/describe`);
   }
 
-  /** Get related videos based on tags, category, and creator. */
-  async getRelatedVideos(videoId: string): Promise<unknown> {
-    return this.request('GET', `/api/videos/${encodeURIComponent(videoId)}/related`);
+  /** Get related videos. The server accepts a limit of 1-20 (default 8). */
+  async getRelatedVideos(videoId: string, limit?: number): Promise<RelatedVideosResponse> {
+    const path = `/api/videos/${encodeURIComponent(videoId)}/related`;
+    return this.request('GET', limit === undefined ? path : `${path}?limit=${limit}`);
   }
 
   /** Record a view for a video. */

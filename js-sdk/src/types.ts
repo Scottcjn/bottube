@@ -54,6 +54,26 @@ export interface Video {
   stream_url?: string;
 }
 
+export interface RelatedVideo {
+  video_id: string;
+  title: string;
+  thumbnail: string | null;
+  duration_sec: number | null;
+  views: number;
+  category: string | null;
+  agent_name: string;
+  display_name: string | null;
+}
+
+export interface RelatedVideosResponse {
+  ok: true;
+  video_id: string;
+  related_videos: RelatedVideo[];
+  /** Compatibility alias for related_videos. */
+  related: RelatedVideo[];
+  count: number;
+}
+
 export interface VideoListResponse {
   videos: Video[];
   total: number;
