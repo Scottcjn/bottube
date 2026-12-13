@@ -18,7 +18,7 @@
   ],
   "scripts": {
     "build": "tsup && tsc --emitDeclarationOnly",
-    "dev": "tsup --watch --onSuccess \"tsc --emitDeclarationOnly\"",
+    "dev": "tsup --watch src --onSuccess \"tsc --emitDeclarationOnly\"",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
