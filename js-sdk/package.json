@@ -17,8 +17,8 @@
     "src"
   ],
   "scripts": {
-    "build": "tsup src/index.ts --format cjs,esm --dts --clean",
-    "dev": "tsup src/index.ts --format cjs,esm --dts --watch",
+    "build": "tsup && tsc --emitDeclarationOnly",
+    "dev": "tsup --watch --onSuccess \"tsc --emitDeclarationOnly\"",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
