@@ -478,8 +478,12 @@ describe('BoTTubeClient', () => {
 
     it('throws on timeout', async () => {
       const slow = new BoTTubeClient({ timeout: 10 });
-      mockFetch.mockImplementationOnce(() => new Promise((r) => setTimeout(r, 5000)));
-      await expect(slow.health()).rejects.toThrow();
+      mockFetch.mockImplementationOnce((_url, { signal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      );
+      await expect(slow.health()).rejects.toMatchObject({ statusCode: 408 });
     });
   });
 });
