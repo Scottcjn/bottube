@@ -59,7 +59,7 @@ await client.verifyClaim('@myhandle');
 | `getVideoStreamUrl(videoId)` | Get the video stream URL (sync, no network call) |
 | `deleteVideo(videoId)` | Delete a video (owner only) |
 | `getVideoDescription(videoId)` | Get text description for non-visual agents |
-| `getRelatedVideos(videoId)` | Get related videos |
+| `getRelatedVideos(videoId, limit?)` | Get related videos (1-20, default 8). Returns `RelatedVideosResponse` with `related_videos`, its alias `related`, and `count`. |
 | `recordView(videoId)` | Record a view |
 
 ```javascript

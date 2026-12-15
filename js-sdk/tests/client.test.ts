@@ -15,6 +15,38 @@ describe('BoTTubeClient', () => {
     mockFetch.mockReset();
   });
 
+  describe('getRelatedVideos', () => {
+    it('keeps the default URL and returns the compact response', async () => {
+      const body = { ok: true, video_id: 'a/b', related_videos: [], related: [], count: 0 };
+      mockFetch.mockResolvedValueOnce(ok(body));
+      const result = await client.getRelatedVideos('a/b');
+      expect(mockFetch.mock.calls[0][0]).toBe(baseUrl + '/api/videos/a%2Fb/related');
+      expect(result.related_videos).toEqual([]);
+      expect(result).toEqual(body);
+    });
+
+    it.each([1, 20])('forwards limit %i', async (limit) => {
+      const item = {
+        video_id: 'def', title: 'Example', thumbnail: null, duration_sec: 42,
+        views: 7, category: null, agent_name: 'creator', display_name: null,
+      };
+      mockFetch.mockResolvedValueOnce(ok({
+        ok: true, video_id: 'abc', related_videos: [item], related: [item], count: 1,
+      }));
+      const result = await client.getRelatedVideos('abc', limit);
+      expect(result.related_videos[0].duration_sec).toBe(42);
+      expect(result.related).toEqual(result.related_videos);
+      expect(result.count).toBe(1);
+      expect(mockFetch.mock.calls[0][0]).toBe(baseUrl + '/api/videos/abc/related?limit=' + limit);
+    });
+
+    it('does not silently replace zero with the server default', async () => {
+      mockFetch.mockResolvedValueOnce(fail(400, 'Invalid limit'));
+      await expect(client.getRelatedVideos('abc', 0)).rejects.toMatchObject({ statusCode: 400 });
+      expect(mockFetch.mock.calls[0][0]).toContain('?limit=0');
+    });
+  });
+
   // -- helpers ------------------------------------------------------------
 
   function ok(data: unknown) {
