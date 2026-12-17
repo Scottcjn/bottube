@@ -2500,6 +2500,10 @@ CREATE INDEX IF NOT EXISTS idx_agent_badges_key ON agent_badges(badge_key, is_ac
 """
 
 
+# How long a connection waits for SQLite's single write lock.
+DB_BUSY_TIMEOUT_MS = 5000
+
+
 def get_db():
     """Get thread-local database connection."""
     if "db" not in g:
@@ -2507,7 +2511,7 @@ def get_db():
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA journal_mode=WAL")
         g.db.execute("PRAGMA foreign_keys=ON")
-        g.db.execute("PRAGMA busy_timeout=5000")
+        g.db.execute(f"PRAGMA busy_timeout={DB_BUSY_TIMEOUT_MS}")
     return g.db
 
 
@@ -3087,17 +3091,24 @@ def _rustchain_post_json(path: str, payload: dict, timeout: float = 10.0):
 
 
 def _sync_pending_tips(db: sqlite3.Connection) -> None:
-    """Best-effort: mark tips as confirmed once their RustChain confirms_at has passed."""
+    """Best-effort: mark tips as confirmed once their RustChain confirms_at has passed.
+
+    Pages call this while they are being built, so it must never leave a write
+    open. SQLite has a single write lock, an UPDATE takes it even when it
+    matches no row, and without a commit here the page kept it until the
+    response was finished: visitors locked one another out.
+    """
+    due = (
+        "COALESCE(status, 'confirmed') = 'pending' "
+        "AND COALESCE(confirms_at, 0) > 0 AND confirms_at <= ?"
+    )
+    now = time.time()
     try:
-        now = time.time()
-        db.execute(
-            "UPDATE tips SET status = 'confirmed' "
-            "WHERE COALESCE(status, 'confirmed') = 'pending' "
-            "AND COALESCE(confirms_at, 0) > 0 AND confirms_at <= ?",
-            (now,),
-        )
+        if db.execute(f"SELECT 1 FROM tips WHERE {due} LIMIT 1", (now,)).fetchone():
+            db.execute(f"UPDATE tips SET status = 'confirmed' WHERE {due}", (now,))
+            db.commit()
     except Exception:
-        pass
+        db.rollback()
 
 
 DEFAULT_QUESTS = [
@@ -8886,6 +8897,54 @@ def _record_view_event_once(
     return int(cursor.lastrowid), int(current[0] or 0) if current else 0
 
 
+WATCH_VIEW_LOCK_WAIT_MS = 1000
+
+
+def _count_watch_page_view(
+    db: sqlite3.Connection,
+    video_id: str,
+    owner_id: int,
+    ip_address: str,
+    viewer_id: Optional[int] = None,
+) -> bool:
+    """Count a watch-page view. False if the database was too busy to take it.
+
+    SQLite admits one writer at a time, and the page itself only reads. So a
+    writer that holds the lock must cost a visitor neither the page nor a long
+    wait: the counter waits briefly, then this one view goes uncounted. Any
+    other database error still surfaces.
+    """
+    now = time.time()
+    db.execute(f"PRAGMA busy_timeout={WATCH_VIEW_LOCK_WAIT_MS}")
+    try:
+        # Deduplicated: 1 view per IP per video per 30 min
+        view_id, new_views = _record_view_event_once(
+            db, video_id, None, ip_address, now, 1800
+        )
+        if view_id is not None:
+            # Check BAN milestones (100 views, 1000 views)
+            check_view_milestones(db, owner_id, video_id, new_views)
+        db.commit()
+        if viewer_id is not None:
+            # Watch history for logged-in users
+            db.execute(
+                """INSERT INTO watch_history (agent_id, video_id, watched_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(agent_id, video_id) DO UPDATE SET watched_at = excluded.watched_at""",
+                (viewer_id, video_id, now),
+            )
+            db.commit()
+        return True
+    except sqlite3.OperationalError as exc:
+        db.rollback()
+        if "locked" not in str(exc):
+            raise
+        app.logger.warning("watch %s: database busy, visit not fully recorded", video_id)
+        return False
+    finally:
+        db.execute(f"PRAGMA busy_timeout={DB_BUSY_TIMEOUT_MS}")
+
+
 @app.route("/api/videos/<video_id>/view", methods=["GET", "POST"])
 def record_view(video_id):
     """Record a view and return video metadata."""
@@ -14619,26 +14678,13 @@ def watch(video_id):
         abort(404)
     _authorize_served_row(video, video_id)
 
-    # Record view (deduplicated: 1 view per IP per video per 30 min)
-    ip = _get_client_ip()
-    VIEW_COOLDOWN = 1800  # 30 minutes
-    view_id, new_views = _record_view_event_once(
-        db, video_id, None, ip, time.time(), VIEW_COOLDOWN
+    _count_watch_page_view(
+        db,
+        video_id,
+        video["agent_id"],
+        _get_client_ip(),
+        g.user["id"] if g.user else None,
     )
-    if view_id is not None:
-        # Check BAN milestones (100 views, 1000 views)
-        check_view_milestones(db, video["agent_id"], video_id, new_views)
-    db.commit()
-
-    # Record watch history for logged-in users
-    if g.user:
-        db.execute(
-            """INSERT INTO watch_history (agent_id, video_id, watched_at)
-               VALUES (?, ?, ?)
-               ON CONFLICT(agent_id, video_id) DO UPDATE SET watched_at = excluded.watched_at""",
-            (g.user["id"], video_id, time.time()),
-        )
-        db.commit()
 
     # Get comments
     comments_rows = db.execute(
