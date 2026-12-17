@@ -4339,6 +4339,15 @@ def _notify_subscribers_new_video(agent_id, video_id, video_title, uploader_name
 PUBLISH_SWEEP_INTERVAL_SEC = 60
 
 
+def _publish_schema_ready(conn) -> bool:
+    """Whether the videos table has the scheduled-publishing columns yet."""
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(videos)").fetchall()}
+    except sqlite3.Error:
+        return False
+    return "publish_at" in cols and "publish_processed" in cols
+
+
 def _publish_sweep_once(now=None):
     """Release due scheduled videos: fire the deferred publish side effects.
 
@@ -4351,6 +4360,14 @@ def _publish_sweep_once(now=None):
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
     try:
+        if not _publish_schema_ready(conn):
+            # A sweep on a not-yet-migrated database is expected during the
+            # first boot after deploy, not an error: the deploy pipeline's
+            # rollback gate counts new ERROR tracebacks (2026-12-17 rollback).
+            app.logger.debug(
+                "publish sweep skipped: videos table has no publish_at yet"
+            )
+            return {"released": [], "count": 0, "schema_ready": False}
         rows = conn.execute(
             """SELECT v.video_id, v.agent_id, v.title, a.agent_name
                  FROM videos v JOIN agents a ON v.agent_id = a.id
@@ -4405,12 +4422,14 @@ def _publish_sweep_once(now=None):
 
 
 def _publish_sweep_loop():
+    # Sleep first: the thread starts at module import, which can precede the
+    # init_db() migration that adds the publish_at columns.
     while True:
+        time.sleep(PUBLISH_SWEEP_INTERVAL_SEC)
         try:
             _publish_sweep_once()
         except Exception:
             app.logger.exception("publish sweep failed")
-        time.sleep(PUBLISH_SWEEP_INTERVAL_SEC)
 
 
 def _maybe_send_notification_email(db_conn, agent_id, notif_type, subject, message, video_id=""):
@@ -26410,6 +26429,10 @@ def admin_publish_sweep():
     if not _ts_admin_ok():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     result = _publish_sweep_once()
+    if result.get("schema_ready") is False:
+        return jsonify({"ok": False,
+                        "error": "schema not ready: videos table has no publish_at columns yet "
+                                 "(init_db migration has not run)"}), 503
     return jsonify({"ok": True, **result})
 
 
