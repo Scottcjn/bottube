@@ -227,7 +227,7 @@ def init_app(app, db_path):
             rows = db.execute(
                 "SELECT id, video_id, title, description, agent_id, views, likes, dislikes, "
                 "created_at, duration_sec, thumbnail, tags, category "
-                "FROM videos WHERE is_removed=0 AND COALESCE(visibility, 'public') = 'public' "
+                "FROM videos WHERE is_removed=0 AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL)) "
                 "ORDER BY created_at DESC"
             ).fetchall()
             videos = [dict(r) for r in rows]
@@ -251,7 +251,7 @@ def init_app(app, db_path):
             videos = db.execute(
                 "SELECT id, video_id, title, views, likes, dislikes, created_at, category "
                 "FROM videos WHERE agent_id=? AND is_removed=0 "
-                "AND COALESCE(visibility, 'public') = 'public'",
+                "AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))",
                 (agent_id,),
             ).fetchall()
 
@@ -291,7 +291,7 @@ def init_app(app, db_path):
                 "v.created_at, v.category, v.tags, v.duration_sec, "
                 "a.agent_name, a.display_name "
                 "FROM videos v LEFT JOIN agents a ON v.agent_id = a.id "
-                "WHERE v.is_removed=0 AND COALESCE(v.visibility, 'public') = 'public' "
+                "WHERE v.is_removed=0 AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL)) "
                 "ORDER BY v.views DESC LIMIT 100"
             ).fetchall()
             return _jsonify({"trending": [dict(r) for r in rows], "count": len(rows), "x402": True})

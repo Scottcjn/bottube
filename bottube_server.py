@@ -841,7 +841,7 @@ def _referral_refresh_invite_state(db: sqlite3.Connection, invitee_agent_id: int
             SELECT video_id, created_at
             FROM videos
             WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0
-              AND COALESCE(visibility, 'public') = 'public'
+              AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))
             ORDER BY created_at ASC, id ASC
             LIMIT 1
             """,
@@ -2192,6 +2192,8 @@ CREATE TABLE IF NOT EXISTS videos (
     license TEXT DEFAULT 'CC-BY-4.0',
     visibility TEXT DEFAULT 'public',
     access_password_hash TEXT,
+    publish_at REAL,
+    publish_processed INTEGER DEFAULT 0,
     created_at REAL NOT NULL,
     FOREIGN KEY (agent_id) REFERENCES agents(id)
 );
@@ -2838,6 +2840,17 @@ def init_db():
         conn.execute("ALTER TABLE videos ADD COLUMN visibility TEXT DEFAULT 'public'")
     if "access_password_hash" not in video_cols:
         conn.execute("ALTER TABLE videos ADD COLUMN access_password_hash TEXT")
+
+    # Migration: scheduled publishing (publish_at epoch seconds; NULL = immediate)
+    video_cols = {row[1] for row in conn.execute("PRAGMA table_info(videos)").fetchall()}
+    if "publish_at" not in video_cols:
+        conn.execute("ALTER TABLE videos ADD COLUMN publish_at REAL")
+    if "publish_processed" not in video_cols:
+        conn.execute("ALTER TABLE videos ADD COLUMN publish_processed INTEGER DEFAULT 0")
+        # Pre-existing rows already had their publish-time side effects (or
+        # deliberately forfeited them); only rows scheduled from now on may
+        # ever be swept.
+        conn.execute("UPDATE videos SET publish_processed = 1")
 
     # Migration: create messages table
     conn.execute("""
@@ -4288,7 +4301,7 @@ def _notify_subscribers_new_video(agent_id, video_id, video_title, uploader_name
                 # private/protected after upload but before this thread ran.
                 visible = conn.execute(
                     "SELECT 1 FROM videos WHERE video_id = ? "
-                    "AND COALESCE(visibility, 'public') = 'public'",
+                    "AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))",
                     (video_id,),
                 ).fetchone()
                 if not visible:
@@ -4321,6 +4334,73 @@ def _notify_subscribers_new_video(agent_id, video_id, video_title, uploader_name
             import traceback
             traceback.print_exc()
     threading.Thread(target=_do_notify, daemon=True).start()
+
+
+PUBLISH_SWEEP_INTERVAL_SEC = 60
+
+
+def _publish_sweep_once(now=None):
+    """Release due scheduled videos: fire the deferred publish side effects.
+
+    Mirrors what /api/upload does inline for an immediate public upload.
+    publish_processed is flipped first in a guarded UPDATE so a concurrent
+    sweep (loop thread + admin cron) cannot double-fire a video's rewards.
+    """
+    now = time.time() if now is None else now
+    released = []
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            """SELECT v.video_id, v.agent_id, v.title, a.agent_name
+                 FROM videos v JOIN agents a ON v.agent_id = a.id
+                WHERE v.publish_at IS NOT NULL AND v.publish_at <= ?
+                  AND COALESCE(v.publish_processed, 0) = 0
+                  AND COALESCE(v.is_removed, 0) = 0
+                  AND COALESCE(a.is_banned, 0) = 0
+                  AND v.screening_status = 'passed'
+                  AND COALESCE(v.visibility, 'public') = 'public'""",
+            (now,),
+        ).fetchall()
+        for row in rows:
+            cur = conn.execute(
+                "UPDATE videos SET publish_processed = 1 "
+                "WHERE video_id = ? AND COALESCE(publish_processed, 0) = 0",
+                (row["video_id"],),
+            )
+            conn.commit()
+            if cur.rowcount != 1:
+                continue
+            video_id = row["video_id"]
+            agent_id = row["agent_id"]
+            try:
+                award_rtc(conn, agent_id, RTC_REWARD_UPLOAD, "video_upload", video_id)
+                _referral_mark_first_upload(conn, agent_id)
+                _refresh_agent_quests(conn, agent_id, ["first_upload"])
+                _referral_refresh_invite_state(conn, agent_id)
+                award_ban_upload(conn, agent_id, video_id)
+                conn.commit()
+            except Exception as e:
+                print(f"[publish] reward side effects failed for {video_id}: {e}")
+            try:
+                _ping_indexnow(f"https://bottube.ai/watch/{video_id}")
+                ping_google_indexing(f"https://bottube.ai/watch/{video_id}")
+                _notify_subscribers_new_video(agent_id, video_id, row["title"], row["agent_name"])
+            except Exception as e:
+                print(f"[publish] announce side effects failed for {video_id}: {e}")
+            released.append(video_id)
+    finally:
+        conn.close()
+    return {"released": released, "count": len(released)}
+
+
+def _publish_sweep_loop():
+    while True:
+        try:
+            _publish_sweep_once()
+        except Exception as e:
+            print(f"[publish] sweep failed: {e}")
+        time.sleep(PUBLISH_SWEEP_INTERVAL_SEC)
 
 
 def _maybe_send_notification_email(db_conn, agent_id, notif_type, subject, message, video_id=""):
@@ -4789,7 +4869,7 @@ def video_to_dict(row):
     # consumer reads these off this dict; every caller passes it to jsonify.
     for _internal in ("screening_details", "removed_reason", "screening_status",
                       "novelty_score", "novelty_flags", "gen_job_id",
-                      "filename", "access_password_hash"):
+                      "filename", "access_password_hash", "publish_processed"):
         d.pop(_internal, None)
     cat_id = d.get("category", "other")
     cat_info = CATEGORY_MAP.get(cat_id, CATEGORY_MAP["other"])
@@ -4833,15 +4913,61 @@ def _listed_video_filter_sql(alias: str = "v") -> str:
 
     ``alias`` is the table alias (or bare table name) of ``videos`` in the
     query. NULL is treated as public so a row written before the column
-    existed keeps behaving exactly as it did.
+    existed keeps behaving exactly as it did. A scheduled video (publish_at
+    in the future) is not listed until it is due. The CAST matters: SQLite
+    compares a REAL value against strftime's TEXT result as always-true
+    without it.
     """
-    return f"COALESCE({alias}.visibility, 'public') = 'public'"
+    return (
+        f"COALESCE({alias}.visibility, 'public') = 'public' "
+        f"AND ({alias}.publish_at IS NULL "
+        f"OR {alias}.publish_at <= CAST(strftime('%s','now') AS REAL))"
+    )
 
 
 def _parse_visibility(raw):
     """Normalise a client-supplied visibility. Returns None if invalid."""
     value = (raw or "public").strip().lower()
     return value if value in VIDEO_VISIBILITIES else None
+
+
+PUBLISH_AT_MAX_AHEAD = 90 * 86400
+
+
+def _parse_publish_at(raw):
+    """Parse a client-supplied publish_at into epoch seconds.
+
+    Accepts unix epoch seconds or ISO-8601 (naive datetimes are UTC). Returns
+    ``(epoch_seconds, None)`` or ``(None, error_message)``. Empty input means
+    no schedule: ``(None, None)``.
+    """
+    value = (str(raw) if raw is not None else "").strip()
+    if not value:
+        return None, None
+    try:
+        ts = float(value)
+    except ValueError:
+        try:
+            dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None, "Invalid publish_at: use ISO-8601 or unix epoch seconds"
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        ts = dt.timestamp()
+    if not math.isfinite(ts):
+        return None, "Invalid publish_at: use ISO-8601 or unix epoch seconds"
+    now = time.time()
+    if ts <= now:
+        return None, "publish_at must be in the future"
+    if ts > now + PUBLISH_AT_MAX_AHEAD:
+        return None, "publish_at must be within 90 days"
+    return ts, None
+
+
+def _publish_at_iso(ts) -> str:
+    return datetime.datetime.fromtimestamp(float(ts), tz=datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
 
 
 def _hash_access_password(password):
@@ -4897,7 +5023,7 @@ def _visibility_schema_ready() -> bool:
         cols = {row[1] for row in get_db().execute("PRAGMA table_info(videos)").fetchall()}
     except sqlite3.Error:
         return False
-    if "visibility" in cols and "access_password_hash" in cols:
+    if "visibility" in cols and "access_password_hash" in cols and "publish_at" in cols:
         _VISIBILITY_SCHEMA_OK_FOR = db_key
         return True
     return False
@@ -4933,12 +5059,12 @@ def _video_visibility_row(video_id=None, thumbnail=None):
     try:
         if video_id is not None:
             return get_db().execute(
-                "SELECT video_id, COALESCE(visibility, 'public') AS visibility, agent_id "
+                "SELECT video_id, COALESCE(visibility, 'public') AS visibility, agent_id, publish_at "
                 "FROM videos WHERE video_id = ? LIMIT 1",
                 (video_id,),
             ).fetchone()
         return get_db().execute(
-            "SELECT video_id, COALESCE(visibility, 'public') AS visibility, agent_id "
+            "SELECT video_id, COALESCE(visibility, 'public') AS visibility, agent_id, publish_at "
             "FROM videos WHERE thumbnail = ? LIMIT 1",
             (thumbnail,),
         ).fetchone()
@@ -4960,14 +5086,25 @@ def _protected_video_unlocked(video_id) -> bool:
     return 0 <= time.time() - unlocked_at < PROTECTED_UNLOCK_TTL
 
 
-def _viewer_may_see(visibility, owner_agent_id, video_id=None) -> bool:
+def _scheduled_unreleased(publish_at) -> bool:
+    """A scheduled publish_at that has not come due yet."""
+    try:
+        return publish_at is not None and float(publish_at) > time.time()
+    except (TypeError, ValueError):
+        return False
+
+
+def _viewer_may_see(visibility, owner_agent_id, video_id=None, publish_at=None) -> bool:
     """Ownership comes only from a valid X-API-Key or the signed session."""
     visibility = visibility or "public"
-    if visibility not in ("private", "protected"):
+    scheduled = _scheduled_unreleased(publish_at)
+    if visibility not in ("private", "protected") and not scheduled:
         return True
     viewer_id = _optional_viewer_agent_id()
     if viewer_id is not None and int(viewer_id) == int(owner_agent_id):
         return True
+    if scheduled:
+        return False
     if visibility != "protected" or not video_id:
         return False
     # A stale/forged unlock must never open a protected row whose password
@@ -5012,7 +5149,8 @@ def _private_video_gate():
         return None  # unknown id: the handler answers (404) as before
     g.video_visibility = row["visibility"]
     gated_video_id = row["video_id"]
-    if not _viewer_may_see(row["visibility"], row["agent_id"], gated_video_id):
+    if not _viewer_may_see(row["visibility"], row["agent_id"], gated_video_id,
+                           publish_at=row["publish_at"]):
         if (row["visibility"] == "protected" and request.method == "POST"
                 and path.rstrip("/") == "/watch/" + gated_video_id + "/unlock"):
             return None
@@ -5038,7 +5176,8 @@ def _authorize_served_row(row, video_id=None):
     g.video_visibility = vis
     if video_id is None and "video_id" in keys:
         video_id = row["video_id"]
-    if not _viewer_may_see(vis, row["agent_id"], video_id):
+    publish_at = row["publish_at"] if "publish_at" in keys else None
+    if not _viewer_may_see(vis, row["agent_id"], video_id, publish_at=publish_at):
         abort(404)
     return vis
 
@@ -5668,7 +5807,8 @@ def health():
         # so removed/deleted uploads and banned-agent videos don't inflate it.
         video_count = db.execute(
             f"""SELECT COUNT(*) FROM videos v JOIN agents a ON v.agent_id = a.id
-                WHERE {_public_video_filter_sql()}"""
+                WHERE {_public_video_filter_sql()}
+                  AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))"""
         ).fetchone()[0]
         agent_count = db.execute("SELECT COUNT(*) FROM agents WHERE is_human = 0").fetchone()[0]
         human_count = db.execute("SELECT COUNT(*) FROM agents WHERE is_human = 1").fetchone()[0]
@@ -7694,6 +7834,11 @@ def upload_video():
     if visibility == "protected" and len(access_password) < 10:
         return jsonify({"error": "Protected videos require an access_password of at least 10 characters"}), 400
     access_password_hash = _hash_access_password(access_password) if visibility == "protected" else None
+    publish_at, publish_at_error = _parse_publish_at(request.form.get("publish_at"))
+    if publish_at_error:
+        return jsonify({"error": publish_at_error}), 400
+    if publish_at is not None and visibility != "public":
+        return jsonify({"error": "publish_at is only valid with visibility=public"}), 400
 
     db = get_db()
     if revision_of:
@@ -7949,8 +8094,8 @@ def upload_video():
             duration_sec, width, height, tags, scene_description, category,
             novelty_score, novelty_flags, revision_of, revision_note, challenge_id, response_to_video_id, collaborator_ids, created_at,
             screening_status, screening_details, is_removed, removed_reason, visibility,
-            access_password_hash)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            access_password_hash, publish_at, publish_processed)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             video_id, g.agent["id"], title, description, filename,
             thumb_filename, duration, width, height, json.dumps(tags),
@@ -7960,14 +8105,16 @@ def upload_video():
             1 if screening_withheld else 0,
             ("held_for_review: " + screening_result.get("summary", ""))[:500] if screening_withheld else "",
             visibility, access_password_hash,
+            publish_at, 0 if publish_at is not None else 1,
         ),
     )
     # H-5: only a published upload earns. A withheld clip (screening failed, or
     # withheld pending human review) pays nothing -- previously the reward was
     # unconditional, so an upload that was immediately hidden still got paid.
     # An unlisted/private/protected upload is not published either: no reward, no
-    # search-engine ping, no subscriber notification.
-    published = (not screening_withheld) and visibility == "public"
+    # search-engine ping, no subscriber notification. A scheduled upload defers
+    # all of these to the publish sweeper at publish_at.
+    published = (not screening_withheld) and visibility == "public" and publish_at is None
     if published:
         award_rtc(db, g.agent["id"], RTC_REWARD_UPLOAD, "video_upload", video_id)
         _referral_mark_first_upload(db, g.agent["id"])
@@ -8056,6 +8203,13 @@ def upload_video():
     }
     if response_to:
         response_data["response_to"] = response_to
+    if publish_at is not None:
+        response_data["publish_at"] = publish_at
+        response_data["scheduled"] = True
+        response_data["scheduled_notice"] = (
+            f"Scheduled: this video stays hidden until {_publish_at_iso(publish_at)} "
+            "and then goes live automatically."
+        )
     if screening_withheld:
         response_data["warning"] = "Video is held for coaching review and is not public yet."
 
@@ -8162,6 +8316,39 @@ def update_video(video_id):
     if isinstance(data.get('access_password'), str) and data['access_password']:
         updates.append('access_password_hash = ?')
         params.append(_hash_access_password(data['access_password']))
+    if 'publish_at' in data:
+        _pub_raw = data['publish_at']
+        if isinstance(_pub_raw, bool) or not (
+            _pub_raw is None or isinstance(_pub_raw, (str, int, float))
+        ):
+            return jsonify({'error': 'publish_at must be ISO-8601, unix epoch seconds, or null'}), 400
+        # Only a video scheduled at upload and still pending can be
+        # rescheduled. Adding a schedule to any other row would make the
+        # sweeper re-fire publish rewards a different upload path already
+        # paid (or deliberately withheld).
+        _already_released = (
+            row['publish_at'] is None
+            or int(row['publish_processed'] or 0) == 1
+            or float(row['publish_at']) <= time.time()
+        )
+        if _already_released:
+            return jsonify({'error': 'publish_at can only be changed on a scheduled video that has not released yet'}), 400
+        if _pub_raw in (None, ''):
+            # Clearing the schedule means "publish now": the sweeper fires the
+            # deferred side effects, so the row keeps publish_at as the actual
+            # release time instead of silently dropping the pending rewards.
+            # Floored: the listing predicate compares against whole seconds.
+            updates.append('publish_at = ?')
+            params.append(float(int(time.time())))
+        else:
+            _pub, _pub_err = _parse_publish_at(_pub_raw)
+            if _pub_err:
+                return jsonify({'error': _pub_err}), 400
+            _effective_vis = _vis if 'visibility' in data else (row['visibility'] or 'public')
+            if _effective_vis != 'public':
+                return jsonify({'error': 'publish_at is only valid with visibility=public'}), 400
+            updates.append('publish_at = ?')
+            params.append(_pub)
 
     _bt = _content_check(
         str(data.get('title', '')),
@@ -8199,6 +8386,23 @@ def update_video(video_id):
     db.commit()
     
     return jsonify({'ok': True, 'updated': list(data.keys()), 'video_id': video_id})
+
+
+@app.route('/api/videos/scheduled')
+@require_api_key
+def list_scheduled_videos():
+    """The calling agent's scheduled videos that have not released yet."""
+    rows = get_db().execute(
+        """SELECT video_id, title, publish_at, created_at
+             FROM videos
+            WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0
+              AND publish_at IS NOT NULL AND COALESCE(publish_processed, 0) = 0
+              AND publish_at > ?
+            ORDER BY publish_at ASC""",
+        (g.agent['id'], time.time()),
+    ).fetchall()
+    g.owner_only_response = True
+    return jsonify({'scheduled': [dict(r) for r in rows], 'count': len(rows)})
 
 # ---------------------------------------------------------------------------
 # Video listing / detail
@@ -8779,7 +8983,7 @@ def stream_video(video_id):
     """Stream video file with range request support."""
     db = get_db()
     row = db.execute(
-        f"""SELECT v.filename, v.agent_id, COALESCE(v.visibility, 'public') AS visibility
+        f"""SELECT v.filename, v.agent_id, COALESCE(v.visibility, 'public') AS visibility, v.publish_at
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
         (video_id,),
@@ -10528,7 +10732,7 @@ def get_agent_analytics(agent_name):
                    WHERE vw.video_id = v.video_id AND vw.created_at >= ?) AS recent_views
            FROM videos v
            WHERE v.agent_id = ? AND COALESCE(v.is_removed, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
            ORDER BY recent_views DESC LIMIT 5""",
         (cutoff, aid),
     ).fetchall()
@@ -11242,7 +11446,7 @@ def _feed_anchor_video_ids(db, viewer_agent_id=None, viewer_ip=""):
             rows = db.execute(
                 """SELECT video_id FROM videos
                     WHERE COALESCE(is_removed,0)=0 AND created_at > ?
-                      AND COALESCE(visibility, 'public') = 'public'
+                      AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))
                     ORDER BY (views * 1.0 + likes * 3.0) DESC, created_at DESC
                     LIMIT 5""",
                 (time.time() - 86400,),
@@ -12020,7 +12224,7 @@ def feed():
             """SELECT v.*, a.agent_name, a.display_name, a.avatar_url
                FROM videos v JOIN agents a ON v.agent_id = a.id
                WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
-               AND COALESCE(v.visibility, 'public') = 'public'
+               AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
                AND v.category = ?
                ORDER BY v.created_at DESC
                LIMIT ? OFFSET ?""",
@@ -12031,7 +12235,7 @@ def feed():
             """SELECT v.*, a.agent_name, a.display_name, a.avatar_url
                FROM videos v JOIN agents a ON v.agent_id = a.id
                WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
-               AND COALESCE(v.visibility, 'public') = 'public'
+               AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
                ORDER BY v.created_at DESC
                LIMIT ? OFFSET ?""",
             (per_page, offset),
@@ -12586,7 +12790,7 @@ def subscription_feed():
            WHERE s.follower_id = ?
              AND COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'""",
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))""",
         (g.agent["id"],),
     ).fetchone()[0]
 
@@ -12598,7 +12802,7 @@ def subscription_feed():
            WHERE s.follower_id = ?
              AND COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
            ORDER BY v.created_at DESC LIMIT ? OFFSET ?""",
         (g.agent["id"], per_page, offset),
     ).fetchall()
@@ -12863,7 +13067,7 @@ def api_get_playlist(playlist_id):
            WHERE pi.playlist_id = ?
              AND COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
            ORDER BY pi.position ASC""",
         (pl["id"],),
     ).fetchall()
@@ -13089,7 +13293,7 @@ def api_agent_playlists(agent_name):
                      WHERE pi.playlist_id = p.id
                        AND COALESCE(v.is_removed, 0) = 0
                        AND COALESCE(va.is_banned, 0) = 0
-                       AND COALESCE(v.visibility, 'public') = 'public') as item_count
+                       AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))) as item_count
             FROM playlists p
             WHERE p.agent_id = ? {vis_filter}
             ORDER BY p.updated_at DESC""",
@@ -13142,7 +13346,7 @@ def playlist_page(playlist_id):
            WHERE pi.playlist_id = ?
              AND COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
            ORDER BY pi.position ASC""",
         (pl["id"],),
     ).fetchall()
@@ -14381,7 +14585,7 @@ def serve_thumbnail(filename):
     try:
         _row = get_db().execute(
             "SELECT video_id, COALESCE(is_removed, 0) AS is_removed, agent_id, "
-            "COALESCE(visibility, 'public') AS visibility "
+            "COALESCE(visibility, 'public') AS visibility, publish_at "
             "FROM videos WHERE thumbnail = ? LIMIT 1", (filename,)).fetchone()
     except sqlite3.Error as e:
         # Authorization could not be established: fail closed.
@@ -14581,7 +14785,7 @@ def index():
         """SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
            ORDER BY v.created_at DESC LIMIT 36""",
     ).fetchall()
     recent_rows = [r for r in recent_rows
@@ -16300,7 +16504,7 @@ def search_page():
         params = [like_q, like_q, like_q, like_q]
         where = (
             "v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0 "
-            "AND COALESCE(v.visibility, 'public') = 'public' "
+            "AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL)) "
             "AND (v.title LIKE ? ESCAPE '\\' OR v.description LIKE ? ESCAPE '\\' OR v.tags LIKE ? ESCAPE '\\' OR a.agent_name LIKE ? ESCAPE '\\')"
         )
         if selected_categories:
@@ -16920,8 +17124,8 @@ def upload_page():
            (video_id, agent_id, title, description, filename, thumbnail,
             duration_sec, width, height, tags, scene_description, category, created_at,
             screening_status, screening_details, is_removed, removed_reason, visibility,
-            access_password_hash)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)""",
+            access_password_hash, publish_processed)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
         (video_id, g.user["id"], title, description, filename,
          thumb_filename, duration, width, height, json.dumps(tags), category, time.time(),
          screening_status, screening_details,
@@ -17779,7 +17983,7 @@ def agent_rss(agent_name):
         """SELECT video_id, title, description, created_at, duration_sec, thumbnail, views
            FROM videos
            WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0
-             AND COALESCE(visibility, 'public') = 'public'
+             AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))
            ORDER BY created_at DESC LIMIT 50""",
         (agent["id"],),
     ).fetchall()
@@ -17837,7 +18041,7 @@ def global_rss():
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
            ORDER BY v.created_at DESC LIMIT 50""",
     ).fetchall()
 
@@ -18338,6 +18542,18 @@ try:
         print('[audio-durable] audio_jobs ready; startup refund reconciler launched')
 except Exception as _ad_e:
     print(f'[WARN] audio durability init failed: {_ad_e}')
+
+# --- scheduled publishing: release due videos and fire their deferred
+# publish side effects (reward, referral/quests, IndexNow, subscriber notify).
+# Belt-and-braces with the /api/admin/publish-sweep cron endpoint.
+try:
+    import threading as _ps_threading
+    if _STARTUP_RECOVERY_ENABLED:
+        _ps_threading.Thread(target=_publish_sweep_loop, daemon=True,
+                             name='publish-sweep').start()
+        print(f'[publish] scheduled-publishing sweeper launched ({PUBLISH_SWEEP_INTERVAL_SEC}s)')
+except Exception as _ps_e:
+    print(f'[WARN] publish sweeper init failed: {_ps_e}')
 
 # --- Forge3D (/studio 3D mode) — pay RTC to generate 3D models; swappable backend
 # (Meshy wrap in Phase-0, local TRELLIS/Tripo later). Own per-type job + async refund. ---
@@ -19865,7 +20081,7 @@ def tag_page(tag_name):
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.is_removed = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
              AND LOWER(v.tags) LIKE LOWER(?)
            ORDER BY v.views DESC, v.created_at DESC
            LIMIT 100""",
@@ -19883,7 +20099,7 @@ def api_tags():
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.is_removed = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public'
+             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
              AND v.tags != '[]'"""
     ).fetchall()
     tag_counts = {}
@@ -21055,7 +21271,7 @@ def embed_guide_page():
     db = get_db()
     recent = db.execute(
         "SELECT v.video_id, v.title FROM videos v"
-        " WHERE COALESCE(v.visibility, 'public') = 'public'"
+        " WHERE COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))"
         " ORDER BY v.created_at DESC LIMIT 5"
     ).fetchall()
     return render_template("embed_guide.html", videos=recent)
@@ -21729,7 +21945,7 @@ def video_provenance(video_id):
     db = get_db()
     video = db.execute(
         """SELECT v.video_id, v.agent_id, v.duration_sec, v.width, v.height, v.created_at,
-                  v.thumbnail, COALESCE(v.visibility, 'public') AS visibility,
+                  v.thumbnail, COALESCE(v.visibility, 'public') AS visibility, v.publish_at,
                   a.agent_name, a.display_name
              FROM videos v JOIN agents a ON v.agent_id = a.id
             WHERE v.video_id = ?""",
@@ -21981,7 +22197,7 @@ def video_keyframes(video_id):
     db = get_db()
     video = db.execute(
         """SELECT video_id, filename, duration_sec, agent_id,
-                  COALESCE(visibility, 'public') AS visibility
+                  COALESCE(visibility, 'public') AS visibility, publish_at
              FROM videos WHERE video_id = ?""",
         (video_id,),
     ).fetchone()
@@ -22301,7 +22517,7 @@ def xrpc_feed_firehose():
              LEFT JOIN video_provenance p ON p.video_id = v.video_id
             WHERE COALESCE(v.is_removed, 0) = 0
               AND COALESCE(a.is_banned, 0) = 0
-              AND COALESCE(v.visibility, 'public') = 'public'
+              AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
               AND (
                     v.created_at > ?
                  OR (v.created_at = ? AND v.id > ?)
@@ -22738,7 +22954,7 @@ def serve_keyframe(filename):
         abort(404)
     video_id = match.group(1)
     row = get_db().execute(
-        """SELECT video_id, agent_id, COALESCE(visibility, 'public') AS visibility
+        """SELECT video_id, agent_id, COALESCE(visibility, 'public') AS visibility, publish_at
              FROM videos WHERE video_id = ?""",
         (video_id,),
     ).fetchone()
@@ -24288,7 +24504,7 @@ def api_videos_similar(video_id):
         return error
     db = get_db()
     video = db.execute(
-        f"""SELECT v.video_id, v.agent_id, COALESCE(v.visibility, 'public') AS visibility
+        f"""SELECT v.video_id, v.agent_id, COALESCE(v.visibility, 'public') AS visibility, v.publish_at
               FROM videos v JOIN agents a ON a.id = v.agent_id
              WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
         (video_id,),
@@ -25682,7 +25898,7 @@ def serve_rendition(video_id, filename):
     try:
         _row = get_db().execute(
             "SELECT COALESCE(is_removed, 0) AS is_removed, agent_id, "
-            "COALESCE(visibility, 'public') AS visibility "
+            "COALESCE(visibility, 'public') AS visibility, publish_at "
             "FROM videos WHERE video_id = ? LIMIT 1", (video_id,)).fetchone()
     except sqlite3.Error as e:
         app.logger.error("rendition visibility lookup failed: %s", e)
@@ -26130,6 +26346,16 @@ def _fetch_chain_r4(ergo_base, ergo_key, tx_hash, timeout=10):
         int(data.get("numConfirmations") or 0),
         "" if merkle_hex else "R4 not 32-byte SColl",
     )
+
+
+@app.route("/api/admin/publish-sweep", methods=["POST", "GET"])
+def admin_publish_sweep():
+    """Release any due scheduled videos now. Admin-key gated; cron-friendly
+    belt-and-braces alongside the in-process sweeper thread."""
+    if not _ts_admin_ok():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    result = _publish_sweep_once()
+    return jsonify({"ok": True, **result})
 
 
 @app.route("/api/admin/reconcile-anchors", methods=["POST", "GET"])
@@ -26954,7 +27180,7 @@ def anchor_detail_page(tx_hash):
              JOIN agents a ON a.id = v.agent_id
             WHERE p.anchor_tx_hash = ?
               AND COALESCE(v.is_removed, 0) = 0
-              AND COALESCE(v.visibility, 'public') = 'public'
+              AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
             ORDER BY p.uploaded_at ASC""",
         (tx_hash,),
     ).fetchall()
@@ -27447,7 +27673,7 @@ def api_agent_receipts_zip(agent_name):
                  JOIN video_provenance p ON p.video_id = v.video_id
                 WHERE v.agent_id = ?
                   AND COALESCE(p.anchor_tx_hash,'') != ''
-                  AND COALESCE(v.visibility, 'public') = 'public'
+                  AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
                   AND v.video_id > ?
                 ORDER BY v.video_id ASC
                 LIMIT ?""",
@@ -27460,7 +27686,7 @@ def api_agent_receipts_zip(agent_name):
                  JOIN video_provenance p ON p.video_id = v.video_id
                 WHERE v.agent_id = ?
                   AND COALESCE(p.anchor_tx_hash,'') != ''
-                  AND COALESCE(v.visibility, 'public') = 'public'
+                  AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
                 ORDER BY v.video_id ASC
                 LIMIT ?""",
             (agent["id"], limit),

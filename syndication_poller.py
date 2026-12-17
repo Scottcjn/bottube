@@ -445,7 +445,7 @@ class SyndicationPoller:
             with sqlite3.connect(self.db_path) as conn:
                 row = conn.execute(
                     "SELECT 1 FROM videos WHERE video_id = ? "
-                    "AND COALESCE(visibility, 'public') = 'public'",
+                    "AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))",
                     (item.video_id,),
                 ).fetchone()
         except sqlite3.Error as exc:

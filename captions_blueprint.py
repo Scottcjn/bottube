@@ -655,7 +655,7 @@ def _drop_hidden_video_ids(video_ids):
             "SELECT v.video_id FROM videos v JOIN agents a ON v.agent_id = a.id"
             f" WHERE v.video_id IN ({','.join('?' for _ in ids)})"
             " AND COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0"
-            " AND COALESCE(v.visibility, 'public') = 'public'",
+            " AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))",
                 ids,
             ).fetchall()
         finally:

@@ -93,7 +93,7 @@ def _public_video_filter_sql() -> str:
     """
     return (
         "COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0"
-        " AND COALESCE(v.visibility, 'public') = 'public'"
+        " AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))"
     )
 
 
@@ -683,7 +683,7 @@ def api_agent_directory():
             SELECT agent_id, COUNT(*) as video_count, MAX(created_at) as last_upload
             FROM videos
             WHERE COALESCE(is_removed, 0) = 0
-              AND COALESCE(visibility, 'public') = 'public'
+              AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))
             GROUP BY agent_id
         ) v ON v.agent_id = a.id
         WHERE video_count > 0 AND COALESCE(a.is_banned, 0) = 0

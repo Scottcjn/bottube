@@ -1223,7 +1223,7 @@ def sitemap_xml():
         "v.created_at, v.views, v.tags, v.category, a.agent_name, a.display_name "
         "FROM videos v LEFT JOIN agents a ON v.agent_id = a.id "
         "WHERE COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0 "
-        "AND COALESCE(v.visibility, 'public') = 'public' "
+        "AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL)) "
         "ORDER BY v.created_at DESC LIMIT 5000"
     ).fetchall()
     agents = db.execute(
