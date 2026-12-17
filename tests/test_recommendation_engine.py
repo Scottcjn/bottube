@@ -419,6 +419,7 @@ class TestFeedRecommendationsIntegration:
                 likes INTEGER DEFAULT 0,
                 is_removed INTEGER DEFAULT 0,
                 visibility TEXT DEFAULT 'public',
+                publish_at REAL,
                 created_at REAL NOT NULL
             );
 

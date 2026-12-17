@@ -83,6 +83,8 @@ def discover_visibility_client(monkeypatch):
     # Real schema (bottube_server.SCHEMA) has videos.visibility; Discover
     # must only list visibility='public' (unlisted/private never listed).
     conn.execute("ALTER TABLE videos ADD COLUMN visibility TEXT DEFAULT 'public'")
+    conn.execute("ALTER TABLE videos ADD COLUMN publish_at REAL")
+    conn.execute("ALTER TABLE videos ADD COLUMN publish_processed INTEGER DEFAULT 0")
     conn.executemany(
         """INSERT INTO videos (video_id, title, description, thumbnail, views,
                likes, tags, category, duration_sec, created_at, agent_id,
