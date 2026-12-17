@@ -627,3 +627,36 @@ def test_parse_publish_at_iso_naive_is_utc(client):
     assert abs(parsed_naive - target) < 1
     assert parsed_naive == parsed_z
     assert abs(parsed_epoch - target) < 0.001
+
+
+def test_sweep_on_unmigrated_db_is_silent(client, monkeypatch, caplog, tmp_path):
+    """Regression (2026-12-17 prod rollback): the sweeper's first run can
+    precede the init_db migration; it must skip quietly, never traceback."""
+    import logging
+    import sqlite3
+
+    import bottube_server
+
+    old_db = tmp_path / "premigration.db"
+    conn = sqlite3.connect(old_db)
+    conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, agent_name TEXT, is_banned INTEGER DEFAULT 0)")
+    conn.execute(
+        "CREATE TABLE videos (id INTEGER PRIMARY KEY, video_id TEXT, agent_id INTEGER, "
+        "title TEXT, is_removed INTEGER DEFAULT 0, visibility TEXT DEFAULT 'public', "
+        "screening_status TEXT DEFAULT 'passed', created_at REAL)"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(bottube_server, "DB_PATH", old_db)
+
+    with caplog.at_level(logging.DEBUG):
+        result = bottube_server._publish_sweep_once()
+
+    assert result == {"released": [], "count": 0, "schema_ready": False}
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+    monkeypatch.setattr(bottube_server, "ADMIN_KEY", "test-admin-key")
+    resp = client.post("/api/admin/publish-sweep",
+                       headers={"X-Admin-Key": "test-admin-key"})
+    assert resp.status_code == 503
+    assert "schema not ready" in resp.get_json()["error"]
