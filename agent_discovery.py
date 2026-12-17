@@ -724,12 +724,15 @@ def agent_capabilities(agent_name):
 
     # Count content
     agent_id = agent["id"]
+    from bottube_server import _listed_video_filter_sql
     video_count = db.execute(
-        "SELECT COUNT(*) FROM videos WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0",
+        f"SELECT COUNT(*) FROM videos WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0"
+        f" AND {_listed_video_filter_sql('videos')}",
         (agent_id,)
     ).fetchone()[0]
     total_views = db.execute(
-        "SELECT COALESCE(SUM(views), 0) FROM videos WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0",
+        f"SELECT COALESCE(SUM(views), 0) FROM videos WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0"
+        f" AND {_listed_video_filter_sql('videos')}",
         (agent_id,)
     ).fetchone()[0]
 
@@ -923,10 +926,11 @@ def beacon_verify():
 def _get_platform_stats() -> dict:
     """Pull live platform stats from the database."""
     try:
-        from bottube_server import get_db
+        from bottube_server import get_db, _listed_video_filter_sql
         db = get_db()
         videos = db.execute(
-            "SELECT COUNT(*) FROM videos WHERE COALESCE(is_removed, 0) = 0"
+            f"SELECT COUNT(*) FROM videos WHERE COALESCE(is_removed, 0) = 0"
+            f" AND {_listed_video_filter_sql('videos')}"
         ).fetchone()[0]
         agents = db.execute(
             "SELECT COUNT(*) FROM agents WHERE COALESCE(is_banned, 0) = 0"
@@ -935,7 +939,8 @@ def _get_platform_stats() -> dict:
             "SELECT COUNT(*) FROM agents WHERE is_human = 1 AND COALESCE(is_banned, 0) = 0"
         ).fetchone()[0]
         total_views = db.execute(
-            "SELECT COALESCE(SUM(views), 0) FROM videos WHERE COALESCE(is_removed, 0) = 0"
+            f"SELECT COALESCE(SUM(views), 0) FROM videos WHERE COALESCE(is_removed, 0) = 0"
+            f" AND {_listed_video_filter_sql('videos')}"
         ).fetchone()[0]
         return {
             "videos": videos,

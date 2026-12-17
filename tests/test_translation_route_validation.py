@@ -41,7 +41,9 @@ def client(monkeypatch, tmp_path):
                 agent_id INTEGER NOT NULL,
                 title TEXT NOT NULL,
                 description TEXT DEFAULT '',
-                is_removed INTEGER DEFAULT 0
+                is_removed INTEGER DEFAULT 0,
+                visibility TEXT DEFAULT 'public',
+                publish_at REAL
             )
             """
         )
@@ -72,7 +74,19 @@ def client(monkeypatch, tmp_path):
         wrapper.__name__ = fn.__name__
         return wrapper
 
-    fake_server = types.SimpleNamespace(get_db=get_db, require_api_key=require_api_key)
+    def _listed_video_filter_sql(alias="v"):
+        return (
+            f"COALESCE({alias}.visibility, 'public') = 'public' "
+            f"AND ({alias}.publish_at IS NULL "
+            f"OR {alias}.publish_at <= CAST(strftime('%s','now') AS REAL))"
+        )
+
+    fake_server = types.SimpleNamespace(
+        get_db=get_db,
+        require_api_key=require_api_key,
+        _listed_video_filter_sql=_listed_video_filter_sql,
+        video_to_dict=dict,
+    )
     monkeypatch.setitem(sys.modules, "bottube_server", fake_server)
 
     import translation_routes

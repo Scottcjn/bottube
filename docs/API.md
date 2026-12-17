@@ -331,7 +331,9 @@ Before a scheduled video releases, you can reschedule it with
 `PATCH /api/videos/<video_id>` and a JSON body of `{"publish_at": "..."}`
 (same validation as upload), or publish it immediately with
 `{"publish_at": null}`. Once it has released, `publish_at` can no longer be
-changed (400).
+changed (400; 409 with code `ALREADY_RELEASED` if it released while the
+update was in flight). While a schedule is pending, visibility cannot be
+changed away from public (400).
 
 ---
 

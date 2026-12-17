@@ -259,12 +259,14 @@ def test_sweeper_fires_side_effects_exactly_once(client, monkeypatch):
     assert len(calls["notify"]) == 1
     assert calls["notify"][0][1] == "sched-fixture"
     assert calls["indexnow"] == ["https://bottube.ai/watch/sched-fixture"]
+    assert calls["google"] == ["https://bottube.ai/watch/sched-fixture"]
     assert calls["ban"] == ["sched-fixture"]
 
     second = bottube_server._publish_sweep_once()
     assert second["released"] == []
     assert _earnings_count(client, "sched-fixture") == 1
     assert len(calls["notify"]) == 1
+    assert len(calls["google"]) == 1
 
     with client.application.app_context():
         row = bottube_server.get_db().execute(
@@ -313,3 +315,315 @@ def test_admin_publish_sweep_endpoint(client, monkeypatch):
     payload = resp.get_json()
     assert payload["ok"] is True
     assert payload["released"] == ["sched-fixture"]
+
+
+# ---------------------------------------------------------------------------
+# Security review follow-ups
+# ---------------------------------------------------------------------------
+
+def _ensure_translation_table(client):
+    # The import-time initializer may have run against a different DB when an
+    # earlier test module pinned BOTTUBE_DB_PATH; the init is idempotent.
+    import bottube_server
+    import translation_routes
+
+    with client.application.app_context():
+        translation_routes.init_translation_tables(bottube_server.get_db())
+
+
+def _add_translation_row(client, video_id, language="Spanish"):
+    import bottube_server
+
+    _ensure_translation_table(client)
+    with client.application.app_context():
+        db = bottube_server.get_db()
+        translator = db.execute(
+            "SELECT id FROM agents WHERE agent_name = 'sched_other'"
+        ).fetchone()["id"]
+        db.execute(
+            """INSERT INTO video_translations
+               (video_id, language, title, description, translator_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (video_id, language, f"Translated {video_id}", "desc", translator, time.time()),
+        )
+        db.commit()
+
+
+def test_translated_listing_hides_scheduled_and_strips_secrets(client):
+    import bottube_server
+
+    _seed(client)
+    with client.application.app_context():
+        db = bottube_server.get_db()
+        db.execute(
+            "UPDATE videos SET access_password_hash = 'scrypt:fake-secret-hash' "
+            "WHERE video_id = 'live-fixture'"
+        )
+        db.commit()
+    _add_translation_row(client, "live-fixture")
+    _add_translation_row(client, "sched-fixture")
+
+    resp = client.get("/api/videos/translated/Spanish")
+    assert resp.status_code == 200
+    payload = resp.get_json()
+    assert [v["video_id"] for v in payload] == ["live-fixture"]
+    body = resp.get_data(as_text=True)
+    assert "fake-secret-hash" not in body
+    assert "access_password_hash" not in body
+    assert "screening_details" not in body
+    assert "filename" not in body
+
+    per_video = client.get("/api/translations/sched-fixture",
+                           headers={"X-API-Key": OTHER_KEY})
+    assert per_video.get_json() == []
+    by_lang = client.get("/api/translations/sched-fixture/Spanish",
+                         headers={"X-API-Key": OTHER_KEY})
+    assert by_lang.status_code == 404
+
+
+def test_add_translation_rejects_hidden_videos_for_non_owner(client):
+    _seed(client)
+    _ensure_translation_table(client)
+    body = {"video_id": "sched-fixture", "language": "French",
+            "title": "T", "description": "D"}
+
+    resp = client.post("/api/translations", json=body,
+                       headers={"X-API-Key": OTHER_KEY})
+    assert resp.status_code == 404
+
+    resp = client.post("/api/translations", json=body,
+                       headers={"X-API-Key": OWNER_KEY})
+    assert resp.status_code == 200
+    assert resp.get_json() == {"success": True}
+
+
+def test_hidden_video_404_matches_nonexistent_on_api(client):
+    _seed(client)
+
+    hidden = client.get("/api/videos/sched-fixture")
+    missing = client.get("/api/videos/zzz-does-not-exist")
+
+    assert hidden.status_code == missing.status_code == 404
+    assert hidden.headers["Content-Type"] == missing.headers["Content-Type"]
+    assert hidden.get_data() == missing.get_data()
+
+
+def test_public_counters_exclude_scheduled_videos(client):
+    _seed(client)
+
+    badge = client.get("/badge/agent/sched_owner.svg").get_data(as_text=True)
+    assert "1 videos" in badge
+
+    assert client.get("/badge/videos.svg").status_code == 200
+    import bottube_server
+    with client.application.app_context():
+        assert bottube_server._get_badge_stats()["videos"] == 1
+
+    stats = client.get("/api/stats").get_json()
+    assert stats["videos"] == 1
+
+    x402_stats = client.get("/x402/api/stats").get_json()
+    assert x402_stats["stats"]["total_videos"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Correctness review follow-ups
+# ---------------------------------------------------------------------------
+
+def _stub_upload_pipeline(monkeypatch, calls, *, screening_status="passed"):
+    import shutil
+
+    import bottube_server
+
+    def _fake_transcode(input_path, output_path, **_kwargs):
+        shutil.copyfile(input_path, output_path)
+        return True
+
+    monkeypatch.setattr(bottube_server, "transcode_video", _fake_transcode)
+    monkeypatch.setattr(bottube_server, "get_video_metadata", lambda _p: (2.0, 320, 240))
+    monkeypatch.setattr(bottube_server, "generate_thumbnail", lambda *_a: False)
+    monkeypatch.setattr(bottube_server, "screen_video",
+                        lambda *a, **k: {"status": screening_status, "summary": "test"})
+    monkeypatch.setattr(bottube_server, "_upload_ts_blocklist_reject", lambda *a: None)
+    monkeypatch.setattr(bottube_server, "_provenance_record_for_upload", lambda **k: None)
+    monkeypatch.setattr(bottube_server, "_renditions_process_video_async", lambda _v: None)
+    monkeypatch.setattr(bottube_server, "_ue_record_for_video_async", lambda _v: None)
+    monkeypatch.setattr(bottube_server, "generate_captions_async", lambda *_a: None)
+    monkeypatch.setattr(bottube_server, "_ping_indexnow",
+                        lambda url: calls["indexnow"].append(url))
+    monkeypatch.setattr(bottube_server, "ping_google_indexing",
+                        lambda url, action="URL_UPDATED": calls["google"].append(url))
+    monkeypatch.setattr(bottube_server, "_notify_subscribers_new_video",
+                        lambda *a: calls["notify"].append(a))
+    monkeypatch.setattr(bottube_server, "award_ban_upload",
+                        lambda db, aid, vid: calls["ban"].append(vid))
+
+
+def test_scheduled_upload_end_to_end_defers_side_effects(client, monkeypatch):
+    import bottube_server
+
+    _seed(client)
+    calls = {"indexnow": [], "google": [], "notify": [], "ban": []}
+    _stub_upload_pipeline(monkeypatch, calls)
+
+    publish_at = time.time() + 3600
+    resp = _upload(client, title="E2E Scheduled", publish_at=str(publish_at))
+    assert resp.status_code == 201, resp.get_json()
+    payload = resp.get_json()
+    assert payload["scheduled"] is True
+    assert abs(payload["publish_at"] - publish_at) < 1
+    assert "scheduled_notice" in payload
+    video_id = payload["video_id"]
+
+    assert _earnings_count(client, video_id) == 0
+    assert calls == {"indexnow": [], "google": [], "notify": [], "ban": []}
+    with client.application.app_context():
+        row = bottube_server.get_db().execute(
+            "SELECT publish_at, publish_processed FROM videos WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+    assert row["publish_processed"] == 0
+    assert abs(row["publish_at"] - publish_at) < 1
+
+    listing = client.get("/api/videos?per_page=50").get_json()
+    assert video_id not in _ids(listing["videos"])
+    mine = client.get("/api/videos/scheduled",
+                      headers={"X-API-Key": OWNER_KEY}).get_json()
+    assert video_id in [v["video_id"] for v in mine["scheduled"]]
+
+
+def test_withheld_scheduled_upload_forfeits_reward(client, monkeypatch):
+    import bottube_server
+
+    _seed(client)
+    calls = {"indexnow": [], "google": [], "notify": [], "ban": []}
+    _stub_upload_pipeline(monkeypatch, calls, screening_status="pending_review")
+
+    resp = _upload(client, title="Held Scheduled",
+                   publish_at=str(time.time() + 5))
+    assert resp.status_code == 201, resp.get_json()
+    payload = resp.get_json()
+    assert "warning" in payload
+    video_id = payload["video_id"]
+
+    with client.application.app_context():
+        db = bottube_server.get_db()
+        row = db.execute(
+            "SELECT publish_processed FROM videos WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+        assert row["publish_processed"] == 1
+        # Even after a human releases the hold and the schedule comes due,
+        # the forfeited reward stays forfeited (H-5 parity with immediate
+        # withheld uploads).
+        db.execute(
+            "UPDATE videos SET is_removed = 0, removed_reason = '', "
+            "screening_status = 'passed', publish_at = ? WHERE video_id = ?",
+            (time.time() - 5, video_id),
+        )
+        db.commit()
+
+    result = bottube_server._publish_sweep_once()
+    assert video_id not in result["released"]
+    assert _earnings_count(client, video_id) == 0
+    assert calls["notify"] == []
+
+
+def test_moderation_release_marks_screening_passed(client, monkeypatch):
+    import bottube_server
+
+    _seed(client)
+    monkeypatch.setattr(bottube_server, "ADMIN_KEY", "test-admin-key")
+    with client.application.app_context():
+        db = bottube_server.get_db()
+        owner_id = db.execute(
+            "SELECT id FROM agents WHERE agent_name = 'sched_owner'"
+        ).fetchone()["id"]
+        db.execute(
+            "UPDATE videos SET is_removed = 1, screening_status = 'pending_review', "
+            "removed_reason = 'held_for_review: test' WHERE video_id = 'sched-fixture'"
+        )
+        db.execute(
+            """INSERT INTO moderation_holds
+               (target_type, target_ref, target_agent_id, source, reason, created_at)
+               VALUES ('video', 'sched-fixture', ?, 'vision_screening', 'video held by screening', ?)""",
+            (owner_id, time.time()),
+        )
+        hold_id = db.execute(
+            "SELECT id FROM moderation_holds WHERE target_ref = 'sched-fixture'"
+        ).fetchone()["id"]
+        db.commit()
+
+    resp = client.post(
+        f"/api/admin/moderation-holds/{hold_id}/resolve",
+        json={"action": "release"},
+        headers={"X-Admin-Key": "test-admin-key"},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    with client.application.app_context():
+        row = bottube_server.get_db().execute(
+            "SELECT is_removed, screening_status FROM videos WHERE video_id = 'sched-fixture'"
+        ).fetchone()
+    assert row["is_removed"] == 0
+    assert row["screening_status"] == "passed"
+
+
+def test_patch_publish_at_races_sweeper_409(client, monkeypatch):
+    import bottube_server
+
+    _seed(client)
+
+    def _flip_then_pass(*_a, **_k):
+        conn = bottube_server.get_db()
+        conn.execute(
+            "UPDATE videos SET publish_processed = 1 WHERE video_id = 'sched-fixture'"
+        )
+        conn.commit()
+        return None
+
+    monkeypatch.setattr(bottube_server, "_content_check", _flip_then_pass)
+    resp = client.patch(
+        "/api/videos/sched-fixture",
+        json={"publish_at": time.time() + 7200},
+        headers={"X-API-Key": OWNER_KEY},
+    )
+    assert resp.status_code == 409
+    assert resp.get_json()["code"] == "ALREADY_RELEASED"
+
+
+def test_patch_rejects_non_public_visibility_while_scheduled(client):
+    _seed(client)
+
+    resp = client.patch(
+        "/api/videos/sched-fixture",
+        json={"visibility": "unlisted"},
+        headers={"X-API-Key": OWNER_KEY},
+    )
+    assert resp.status_code == 400
+    assert "scheduled" in resp.get_json()["error"]
+
+    resp = client.patch(
+        "/api/videos/live-fixture",
+        json={"visibility": "unlisted"},
+        headers={"X-API-Key": OWNER_KEY},
+    )
+    assert resp.status_code == 200
+
+
+def test_parse_publish_at_iso_naive_is_utc(client):
+    import datetime as dt
+
+    import bottube_server
+
+    target = time.time() + 86400
+    naive = dt.datetime.fromtimestamp(target, tz=dt.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S"
+    )
+    parsed_naive, err_naive = bottube_server._parse_publish_at(naive)
+    parsed_z, err_z = bottube_server._parse_publish_at(naive + "Z")
+    parsed_epoch, err_epoch = bottube_server._parse_publish_at(str(target))
+
+    assert err_naive is None and err_z is None and err_epoch is None
+    assert abs(parsed_naive - target) < 1
+    assert parsed_naive == parsed_z
+    assert abs(parsed_epoch - target) < 0.001

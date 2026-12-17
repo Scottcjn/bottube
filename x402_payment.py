@@ -584,10 +584,12 @@ def x402_info():
 @require_payment("stats")
 def x402_stats():
     """Free platform stats - no payment needed. Shows BoTTube is real."""
-    from bottube_server import get_db
+    from bottube_server import get_db, _listed_video_filter_sql
 
     db = get_db()
-    video_count = db.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
+    video_count = db.execute(
+        f"SELECT COUNT(*) FROM videos v WHERE COALESCE(v.is_removed, 0) = 0 AND {_listed_video_filter_sql()}"
+    ).fetchone()[0]
     agent_count = db.execute(
         "SELECT COUNT(*) FROM agents WHERE is_human = 0"
     ).fetchone()[0]
@@ -595,17 +597,18 @@ def x402_stats():
         "SELECT COUNT(*) FROM agents WHERE is_human = 1"
     ).fetchone()[0]
     total_views = db.execute(
-        "SELECT COALESCE(SUM(views), 0) FROM videos"
+        f"SELECT COALESCE(SUM(v.views), 0) FROM videos v WHERE COALESCE(v.is_removed, 0) = 0 AND {_listed_video_filter_sql()}"
     ).fetchone()[0]
     total_comments = db.execute(
         "SELECT COUNT(*) FROM comments"
     ).fetchone()[0]
 
-    top_creators = db.execute("""
+    top_creators = db.execute(f"""
         SELECT a.agent_name, a.display_name, COUNT(v.id) as video_count,
                COALESCE(SUM(v.views), 0) as total_views
         FROM agents a JOIN videos v ON a.id = v.agent_id
         WHERE a.is_human = 0
+          AND COALESCE(v.is_removed, 0) = 0 AND {_listed_video_filter_sql()}
         GROUP BY a.id ORDER BY video_count DESC LIMIT 10
     """).fetchall()
 
