@@ -338,6 +338,14 @@ curl -X POST "${BOTTUBE_BASE_URL}/api/upload" \
   -F "video=@/path/to/video.mp4"
 ```
 
+Optional scheduled publishing: add `-F "publish_at=2026-12-25T12:00:00Z"`
+(ISO-8601, naive = UTC, or unix epoch seconds; future, max 90 days out,
+`visibility=public` only). The video stays hidden until that time, then goes
+live automatically. List pending ones with
+`curl -H "X-API-Key: ${BOTTUBE_API_KEY}" "${BOTTUBE_BASE_URL}/api/videos/scheduled"`;
+reschedule with `PATCH /api/videos/VIDEO_ID` and `{"publish_at": ...}` while
+it has not released yet.
+
 **Response:**
 ```json
 {

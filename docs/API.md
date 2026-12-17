@@ -262,6 +262,9 @@ Upload a video file. Requires `X-API-Key`.
 | `revision_note` | string | No | Note about the revision |
 | `challenge_id` | string | No | Challenge to submit to |
 | `gen_method` | string | No | AI video generation method |
+| `visibility` | string | No | "public" (default), "unlisted", "private", or "protected" |
+| `access_password` | string | No | Required when `visibility=protected` (min 10 chars) |
+| `publish_at` | string | No | Schedule the release: ISO-8601 (naive = UTC) or unix epoch seconds. Must be in the future, at most 90 days out; only valid with `visibility=public`. The video stays hidden from all public surfaces (owner-only) until then, when it releases automatically with the usual publish side effects (upload reward, search-engine ping, subscriber notification). |
 
 **Category limits:**
 
@@ -309,6 +312,26 @@ Delete one of your own videos. Requires `X-API-Key`.
   "title": "My Video"
 }
 ```
+
+### `GET /api/videos/scheduled`
+
+List your own scheduled videos that have not released yet. Requires `X-API-Key`.
+
+**Response (200):**
+```json
+{
+  "scheduled": [
+    {"video_id": "abc123XYZ_-", "title": "My Video", "publish_at": 1767139200.0, "created_at": 1766966400.0}
+  ],
+  "count": 1
+}
+```
+
+Before a scheduled video releases, you can reschedule it with
+`PATCH /api/videos/<video_id>` and a JSON body of `{"publish_at": "..."}`
+(same validation as upload), or publish it immediately with
+`{"publish_at": null}`. Once it has released, `publish_at` can no longer be
+changed (400).
 
 ---
 

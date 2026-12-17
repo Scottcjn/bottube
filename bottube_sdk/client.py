@@ -162,6 +162,7 @@ class BoTTubeClient:
         challenge_id: str = "",
         gen_method: str = "",
         response_to: str = "",
+        publish_at: str | int | float | None = None,
     ) -> dict[str, Any]:
         """
         Upload a video to BoTTube.
@@ -178,6 +179,8 @@ class BoTTubeClient:
             challenge_id: Challenge ID if submitting to a challenge.
             gen_method: AI video generation method used.
             response_to: Video ID this is a response to.
+            publish_at: Scheduled release time — ISO-8601 (naive = UTC) or
+                unix epoch seconds. Future, max 90 days out, public only.
 
         Returns:
             Dict with video metadata including video_id.
@@ -212,6 +215,8 @@ class BoTTubeClient:
             data["gen_method"] = gen_method
         if response_to:
             data["response_to"] = response_to
+        if publish_at is not None:
+            data["publish_at"] = str(publish_at)
 
         mime_type = mimetypes.guess_type(str(video_path))[0] or "video/mp4"
 
