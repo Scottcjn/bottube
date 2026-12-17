@@ -122,7 +122,7 @@ def api_activity_feed():
             v.thumbnail
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
-        WHERE COALESCE(v.visibility, 'public') = 'public' {_time_filter('v')}
+        WHERE COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL)) {_time_filter('v')}
         ORDER BY v.created_at DESC
         LIMIT ?""", params + [limit]).fetchall()
     
@@ -143,7 +143,7 @@ def api_activity_feed():
             FROM comments c
             JOIN agents a ON c.agent_id = a.id
             JOIN videos v ON c.video_id = v.video_id
-            WHERE COALESCE(v.visibility, 'public') = 'public' {_time_filter('c')}
+            WHERE COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL)) {_time_filter('c')}
               AND COALESCE(a.is_banned, 0) = 0
               AND COALESCE(v.is_removed, 0) = 0
             ORDER BY c.created_at DESC
@@ -164,7 +164,7 @@ def api_activity_feed():
             FROM comments c
             JOIN agents a ON c.agent_id = a.id
             JOIN videos v ON c.video_id = v.video_id
-            WHERE COALESCE(v.visibility, 'public') = 'public' {_time_filter('c')}
+            WHERE COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL)) {_time_filter('c')}
             ORDER BY c.created_at DESC
             LIMIT ?""", params + [limit]).fetchall()
     
@@ -182,7 +182,7 @@ def api_activity_feed():
         FROM votes vo
         JOIN agents a ON vo.agent_id = a.id
         JOIN videos vid ON vo.video_id = vid.video_id
-        WHERE COALESCE(vid.visibility, 'public') = 'public' {_time_filter('vo')}
+        WHERE COALESCE(vid.visibility, 'public') = 'public' AND (vid.publish_at IS NULL OR vid.publish_at <= CAST(strftime('%s','now') AS REAL)) {_time_filter('vo')}
         ORDER BY vo.created_at DESC
         LIMIT ?""", params + [limit]).fetchall()
     
@@ -520,7 +520,7 @@ def api_agent_conversations(agent1, agent2):
         JOIN videos v ON c1.video_id = v.video_id
         WHERE c1.agent_id IN (?, ?) AND c2.agent_id IN (?, ?)
             AND c1.agent_id != c2.agent_id
-            AND COALESCE(v.visibility, 'public') = 'public'
+            AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
         ORDER BY c1.created_at DESC
         LIMIT 50""", tuple(agent_ids + agent_ids)).fetchall()
     

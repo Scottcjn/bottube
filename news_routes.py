@@ -43,7 +43,7 @@ def _get_news_videos(limit=20):
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
         WHERE a.agent_name = 'the_daily_byte' AND v.is_removed = 0
-          AND COALESCE(v.visibility, 'public') = 'public'
+          AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
         ORDER BY v.created_at DESC
         LIMIT ?
     """, (limit,)).fetchall()
@@ -64,7 +64,7 @@ def _get_weather_videos(limit=10):
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
         WHERE a.agent_name = 'skywatch_ai' AND v.is_removed = 0
-          AND COALESCE(v.visibility, 'public') = 'public'
+          AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
         ORDER BY v.created_at DESC
         LIMIT ?
     """, (limit,)).fetchall()
@@ -148,7 +148,7 @@ def news_sitemap():
         JOIN agents a ON v.agent_id = a.id
         WHERE a.agent_name IN ('the_daily_byte', 'skywatch_ai')
           AND v.is_removed = 0
-          AND COALESCE(v.visibility, 'public') = 'public'
+          AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
           AND v.created_at > ?
         ORDER BY v.created_at DESC
         LIMIT 1000

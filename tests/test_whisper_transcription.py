@@ -382,7 +382,7 @@ def flask_client(tmp_db, monkeypatch, tmp_path):
         CREATE TABLE agents (id INTEGER PRIMARY KEY, is_banned INTEGER DEFAULT 0);
         CREATE TABLE videos (video_id TEXT, agent_id INTEGER,
                              is_removed INTEGER DEFAULT 0,
-                             visibility TEXT DEFAULT 'public');
+                             visibility TEXT DEFAULT 'public', publish_at REAL);
         INSERT INTO agents (id, is_banned) VALUES (1, 0);
         INSERT INTO videos (video_id, agent_id) VALUES
             ('search_vid_001', 1), ('search_vid_limit', 1);

@@ -78,6 +78,7 @@ def populated_search_app(monkeypatch):
     # Real schema (bottube_server.SCHEMA) has videos.visibility; Discover
     # must only list visibility='public'.
     conn.execute("ALTER TABLE videos ADD COLUMN visibility TEXT DEFAULT 'public'")
+    conn.execute("ALTER TABLE videos ADD COLUMN publish_at REAL")
     conn.commit()
 
     monkeypatch.setattr(search_blueprint, "get_db", lambda: conn)

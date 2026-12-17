@@ -269,6 +269,7 @@ class BoTTubeClient:
         description: str = "",
         tags: Optional[list[str]] = None,
         category: Optional[str] = None,
+        publish_at: Optional[Union[str, int, float]] = None,
     ) -> dict:
         """Upload a video file.
 
@@ -278,6 +279,9 @@ class BoTTubeClient:
             description: Optional description.
             tags: Optional list of tags.
             category: Optional category (default: 'other').
+            publish_at: Optional scheduled release time — ISO-8601 (naive = UTC)
+                or unix epoch seconds. Must be in the future, at most 90 days
+                out; public visibility only. The video stays hidden until then.
 
         Returns:
             Dict with ``video_id``, ``url``, etc.
@@ -289,6 +293,8 @@ class BoTTubeClient:
             fields["tags"] = ",".join(tags)
         if category:
             fields["category"] = category
+        if publish_at is not None:
+            fields["publish_at"] = str(publish_at)
         # Use streaming upload for files > 100MB to prevent MemoryError
         file_size = os.path.getsize(file_path)
         if file_size > 100 * 1024 * 1024:  # 100 MB threshold

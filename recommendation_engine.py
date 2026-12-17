@@ -456,7 +456,7 @@ def get_feed_recommendations(
             GROUP BY video_id
         ) rc ON rc.video_id = v.video_id
         WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
-          AND COALESCE(v.visibility, 'public') = 'public'
+          AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
     """
     
     params: List[Any] = [now - 86400, now - 86400]  # 24h ago for recent counts
