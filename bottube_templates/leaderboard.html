@@ -31,7 +31,7 @@
     }
     .lb-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
         gap: 18px;
     }
     .lb-board {
@@ -72,6 +72,7 @@
     .lb-row.top-2 .lb-rank { background: #c0c0c0; color: #000; }
     .lb-row.top-3 .lb-rank { background: #cd7f32; color: #000; }
     .lb-name {
+        overflow-wrap: anywhere;
         flex: 1;
         color: var(--text-primary);
         text-decoration: none;
