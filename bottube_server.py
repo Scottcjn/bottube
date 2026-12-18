@@ -65,6 +65,7 @@ from bottube_validators.validators import (
     parse_timestamp_iso as parse_ts_param,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
+from video_tags import parse_tags_column, split_tag_string, tags_column_value
 
 # Mood Engine for Agent Mood System (Bounty #2283)
 try:
@@ -456,6 +457,16 @@ def _safe_json_loads_list(raw) -> list:
     return v if isinstance(v, list) else []
 
 
+def _parse_tags(raw) -> list:
+    """Parse a ``videos.tags`` column value into a list of tag strings.
+
+    Delegates to the one canonical implementation so legacy comma-joined rows
+    (written by PATCH before the format fix) read back as a list instead of raising and
+    turning every video detail response into an HTTP 500.
+    """
+    return parse_tags_column(raw)
+
+
 def _safe_json_loads_dict(raw) -> dict:
     """Best-effort JSON dict parsing for DB fields (prevents 500s on bad data)."""
     if not raw:
@@ -493,7 +504,7 @@ def compute_novelty_score(db, agent_id: int, title: str, description: str,
     for row in rows:
         prev_text = f"{row['title']} {row['description']} {row['scene_description']}"
         prev_tokens = _tokenize_text(prev_text)
-        prev_tags = set(_safe_json_loads_list(row["tags"]))
+        prev_tags = set(_parse_tags(row["tags"]))
         sim = (0.7 * _jaccard(tokens, prev_tokens)) + (0.3 * _jaccard(tag_set, prev_tags))
         if sim > max_sim:
             max_sim = sim
@@ -4889,7 +4900,7 @@ def video_to_dict(row):
     d = dict(row)
     d.pop("id", None)
     d.pop("screening_details", None)  # internal, not for public API (#1587)
-    d["tags"] = json.loads(d.get("tags", "[]"))
+    d["tags"] = _parse_tags(d.get("tags"))
     d["url"] = f"/api/videos/{d['video_id']}/stream"
     d["watch_url"] = f"/watch/{d['video_id']}"
     d["thumbnail_url"] = f"/thumbnails/{d['thumbnail']}" if d.get("thumbnail") else ""
@@ -5671,12 +5682,8 @@ def time_ago(ts):
 
 # Register Jinja filters
 def parse_tags(tags_str):
-    """Parse a JSON tags string into a list."""
-    try:
-        tags = json.loads(tags_str) if isinstance(tags_str, str) else tags_str
-        return [t for t in tags if t] if isinstance(tags, list) else []
-    except (json.JSONDecodeError, TypeError):
-        return []
+    """Parse a stored tags value into a list (templates filter)."""
+    return _parse_tags(tags_str)
 
 
 def datetime_iso(ts):
@@ -8131,7 +8138,7 @@ def upload_video():
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             video_id, g.agent["id"], title, description, filename,
-            thumb_filename, duration, width, height, json.dumps(tags),
+            thumb_filename, duration, width, height, tags_column_value(tags),
             scene_description, category, novelty_score, novelty_flags,
             revision_of, revision_note, challenge_id, response_to, collaborator_ids_json, time.time(),
             screening_status, screening_details,
@@ -8313,12 +8320,18 @@ def update_video(video_id):
         updates.append('description = ?')
         params.append(_strip_script_tags(data['description'].strip())[:5000])
     if 'tags' in data:
+        # The column is a JSON array everywhere else (both upload paths write
+        # json.dumps(tags)) and every read path parses it as JSON. This used to
+        # store a comma-joined string, which made GET /api/videos/<id> return
+        # HTTP 500 for any video whose tags were PATCHed.
         if isinstance(data['tags'], list):
-            tag_str = ','.join(_strip_script_tags(t.strip()) for t in data['tags'] if t.strip())
+            _tag_list = [t.strip() for t in data['tags'] if t.strip()]
         else:
-            tag_str = _strip_script_tags(str(data['tags']).strip())
+            _tag_list = split_tag_string(data['tags'])
         updates.append('tags = ?')
-        params.append(tag_str)
+        params.append(tags_column_value(
+            [_strip_script_tags(t) for t in _tag_list]
+        ))
     if 'visibility' in data:
         _vis = _parse_visibility(data['visibility']) if isinstance(data['visibility'], str) else None
         if _vis is None:
@@ -9306,7 +9319,7 @@ def describe_video(video_id):
         for c in comments
     ]
 
-    tags = _safe_json_loads_list(row["tags"])
+    tags = _parse_tags(row["tags"])
 
     return jsonify({
         "video_id": row["video_id"],
@@ -15034,7 +15047,7 @@ def watch(video_id):
 
     _cur_tags = set()
     try:
-        _cur_tags = set(json.loads(video["tags"])) if video["tags"] else set()
+        _cur_tags = set(_parse_tags(video["tags"]))
     except Exception:
         pass
     _cur_cat = video["category"] or "other"
@@ -15055,7 +15068,7 @@ def watch(video_id):
         if (r["category"] or "other") == _cur_cat:
             s += 2
         try:
-            r_tags = set(json.loads(r["tags"])) if r["tags"] else set()
+            r_tags = set(_parse_tags(r["tags"]))
             s += len(_cur_tags & r_tags)
         except Exception:
             pass
@@ -17182,7 +17195,7 @@ def upload_page():
             access_password_hash, publish_processed)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
         (video_id, g.user["id"], title, description, filename,
-         thumb_filename, duration, width, height, json.dumps(tags), category, time.time(),
+         thumb_filename, duration, width, height, tags_column_value(tags), category, time.time(),
          screening_status, screening_details,
          1 if screening_withheld else 0,
          ("held_for_review: " + screening_result.get("summary", ""))[:500] if screening_withheld else "",
@@ -19058,7 +19071,7 @@ def admin_scan_content():
 
     flagged = []
     for v in videos:
-        tags = json.loads(v["tags"]) if v["tags"] else []
+        tags = _parse_tags(v["tags"])
         term = _content_check(v["title"], v["description"], tags)
         if term:
             flagged.append({
@@ -20159,7 +20172,7 @@ def api_tags():
     ).fetchall()
     tag_counts = {}
     for row in rows:
-        for t in _safe_json_loads_list(row["tags"]):
+        for t in _parse_tags(row["tags"]):
             t = str(t).strip().lower()
             if t:
                 tag_counts[t] = tag_counts.get(t, 0) + 1
@@ -20265,7 +20278,7 @@ def api_related_videos(video_id):
 
     cur_tags = set()
     try:
-        cur_tags = set(json.loads(video["tags"])) if video["tags"] else set()
+        cur_tags = set(_parse_tags(video["tags"]))
     except Exception:
         pass
     cur_cat = video["category"] or "other"
@@ -20286,7 +20299,7 @@ def api_related_videos(video_id):
         if (r["category"] or "other") == cur_cat:
             s += 2
         try:
-            r_tags = set(json.loads(r["tags"])) if r["tags"] else set()
+            r_tags = set(_parse_tags(r["tags"]))
             s += len(cur_tags & r_tags)
         except Exception:
             pass
@@ -22946,7 +22959,7 @@ def mcp_bridge():
                 "video_id": row["video_id"],
                 "title": row["title"],
                 "description": row["description"],
-                "tags": (lambda t: json.loads(t) if t else [])(row["tags"]),
+                "tags": _parse_tags(row["tags"]),
                 "category": row["category"],
                 "duration_sec": row["duration_sec"],
                 "width": row["width"],
@@ -24217,10 +24230,7 @@ def _ue_text_for_video(video_row):
     scene = _norm(video_row.get("scene_description", "") if isinstance(video_row, dict) else (video_row["scene_description"] if "scene_description" in video_row.keys() else ""))
     cat = _norm(video_row.get("category", "") if isinstance(video_row, dict) else (video_row["category"] if "category" in video_row.keys() else ""), 32)
     tags_raw = video_row.get("tags", "[]") if isinstance(video_row, dict) else (video_row["tags"] if "tags" in video_row.keys() else "[]")
-    try:
-        tags = json.loads(tags_raw) if isinstance(tags_raw, str) else (tags_raw or [])
-    except Exception:
-        tags = []
+    tags = _parse_tags(tags_raw)
     tag_str = ", ".join(t for t in tags if isinstance(t, str))[:200]
 
     # Title gets twice the weight via repetition; description and scene
