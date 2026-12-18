@@ -97,7 +97,9 @@ def test_update_video_allows_clearing_description_and_tags(client):
         row = db.execute(
             "SELECT description, tags FROM videos WHERE video_id = 'metadata-video'"
         ).fetchone()
-    assert row == ("", "")
+    # Cleared tags are stored as an empty JSON array: the column is parsed as
+    # JSON by every read path.
+    assert row == ("", "[]")
 
 
 def test_update_video_reports_only_fields_actually_updated(client):

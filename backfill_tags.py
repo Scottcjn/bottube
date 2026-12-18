@@ -8,6 +8,8 @@ import json
 import re
 from collections import Counter
 
+from video_tags import parse_tags_column, tags_column_value
+
 DB = "/root/bottube/bottube.db"
 
 # Category → base tags
@@ -176,14 +178,9 @@ def main():
         existing_tags_raw = row["tags"] or ""
         agent = row["agent_name"] or ""
 
-        # Parse existing tags
-        try:
-            existing = json.loads(existing_tags_raw) if existing_tags_raw else []
-        except (json.JSONDecodeError, TypeError):
-            existing = []
-
-        if not isinstance(existing, list):
-            existing = []
+        # Parse existing tags (tolerates legacy comma-joined rows so the
+        # backfill enriches them instead of treating them as untagged).
+        existing = parse_tags_column(existing_tags_raw)
 
         # Generate new tags
         new_tags = extract_keywords(title, desc, cat, agent)
@@ -204,7 +201,7 @@ def main():
             skipped += 1
             continue
 
-        tags_json = json.dumps(final_tags)
+        tags_json = tags_column_value(final_tags)
         db.execute("UPDATE videos SET tags = ? WHERE video_id = ?", (tags_json, vid))
 
         if updated + enriched <= 20:
