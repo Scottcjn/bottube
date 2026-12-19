@@ -21,23 +21,39 @@ jobs:
     # clear "exceeded the maximum execution time" annotation instead of
     # silently waiting (the default is 360 minutes).
     timeout-minutes: 10
+    outputs:
+      classification: ${{ steps.classify.outputs.classification }}
+      culprit: ${{ steps.classify.outputs.culprit }}
     steps:
+    - name: Runner boot marker
+      # First step of every job (#16472): if a job log has no boot
+      # marker, the runner never booted (platform side). If it does,
+      # later failures are attributable to steps below.
+      run: |
+        echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+        curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
+      timeout-minutes: 1
+
     - uses: actions/checkout@v7
+      id: checkout
       timeout-minutes: 3
 
     - name: Set up Python
+      id: setup-python
       uses: actions/setup-python@v6
       with:
         python-version: '3.11'
       timeout-minutes: 5
 
     - name: Install dependencies
+      id: install
       run: |
-        python -m pip install --upgrade pip --timeout 30
-        pip install --timeout 30 flake8 pylint
+        python3 .github/scripts/pip_install.py --upgrade pip
+        python3 .github/scripts/pip_install.py flake8 pylint
       timeout-minutes: 8
 
     - name: Lint with flake8
+      id: flake8
       run: |
         # Stop the build if there are Python syntax errors or undefined names
         flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
@@ -48,29 +64,55 @@ jobs:
     # Advisory only: reports pylint errors (E/F) in the job log and shows the
     # step as failed, but does not fail the lint job. flake8 above is the gate.
     - name: Lint with pylint (advisory, non-blocking)
+      id: pylint
       continue-on-error: true
       run: |
         pylint bottube_server.py --disable=C,R,W
       timeout-minutes: 5
 
+    - name: Classify job outcome (timeout vs failure)
+      id: classify
+      if: always()
+      env:
+        STEPS_JSON: ${{ toJSON(steps) }}
+        JOB_STATUS: ${{ job.status }}
+        JOB_NAME: lint
+      run: python3 .github/scripts/ci_classify.py || echo "::warning::outcome classifier unavailable (checkout incomplete); see step outcomes above"
+      timeout-minutes: 1
+
   test:
     runs-on: ubuntu-latest
     # The suite takes ~8 min locally without coverage; leave headroom.
     timeout-minutes: 20
+    outputs:
+      classification: ${{ steps.classify.outputs.classification }}
+      culprit: ${{ steps.classify.outputs.culprit }}
     steps:
+    - name: Runner boot marker
+      # First step of every job (#16472): if a job log has no boot
+      # marker, the runner never booted (platform side). If it does,
+      # later failures are attributable to steps below.
+      run: |
+        echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+        curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
+      timeout-minutes: 1
+
     - uses: actions/checkout@v7
+      id: checkout
       timeout-minutes: 3
 
     - name: Set up Python
+      id: setup-python
       uses: actions/setup-python@v6
       with:
         python-version: '3.11'
       timeout-minutes: 5
 
     - name: Install dependencies
+      id: install
       run: |
-        python -m pip install --upgrade pip --timeout 30
-        pip install --timeout 30 -r requirements-ci.txt
+        python3 .github/scripts/pip_install.py --upgrade pip
+        python3 .github/scripts/pip_install.py -r requirements-ci.txt
       timeout-minutes: 8
 
     # Fail closed: a failing test fails this job. Known pre-existing failures
@@ -79,14 +121,26 @@ jobs:
     # that starts passing also fails the job, so the list can only shrink.
     # --timeout turns a hung test into a failure instead of eating the step.
     - name: Run tests
+      id: run-tests
       run: |
         pytest tests/ -v --timeout=120 --cov=. --cov-report=xml
       timeout-minutes: 18
 
     - name: Upload coverage
+      id: coverage
       uses: codecov/codecov-action@v7
       if: always()
       timeout-minutes: 5
+
+    - name: Classify job outcome (timeout vs failure)
+      id: classify
+      if: always()
+      env:
+        STEPS_JSON: ${{ toJSON(steps) }}
+        JOB_STATUS: ${{ job.status }}
+        JOB_NAME: test
+      run: python3 .github/scripts/ci_classify.py || echo "::warning::outcome classifier unavailable (checkout incomplete); see step outcomes above"
+      timeout-minutes: 1
 
   # 2026-09-07: deployment-drift was added after the timeout hardening in
   # #1742.  Without explicit timeouts it inherits the 360-minute default and
@@ -97,51 +151,94 @@ jobs:
   deployment-drift:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      classification: ${{ steps.classify.outputs.classification }}
+      culprit: ${{ steps.classify.outputs.culprit }}
     steps:
+    - name: Runner boot marker
+      # First step of every job (#16472): if a job log has no boot
+      # marker, the runner never booted (platform side). If it does,
+      # later failures are attributable to steps below.
+      run: |
+        echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+        curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
+      timeout-minutes: 1
+
     - uses: actions/checkout@v7
+      id: checkout
       timeout-minutes: 3
 
     - name: Set up Python
+      id: setup-python
       uses: actions/setup-python@v6
       with:
         python-version: '3.11'
       timeout-minutes: 5
 
     - name: Install drift check dependencies
+      id: install
       run: |
-        python -m pip install --upgrade pip --timeout 30
-        pip install --timeout 30 pytest PyYAML
+        python3 .github/scripts/pip_install.py --upgrade pip
+        python3 .github/scripts/pip_install.py pytest PyYAML
       timeout-minutes: 8
 
     - name: Test deployment drift sentinel
+      id: drift-tests
       run: python -m pytest tests/test_deployment_drift.py tests/test_openapi_contract_preservation.py -q
       timeout-minutes: 5
 
     - name: Check OpenAPI and Flask route drift
+      id: drift-check
       run: python deployment_drift.py --config deployment-drift.json
       timeout-minutes: 5
+
+    - name: Classify job outcome (timeout vs failure)
+      id: classify
+      if: always()
+      env:
+        STEPS_JSON: ${{ toJSON(steps) }}
+        JOB_STATUS: ${{ job.status }}
+        JOB_NAME: deployment-drift
+      run: python3 .github/scripts/ci_classify.py || echo "::warning::outcome classifier unavailable (checkout incomplete); see step outcomes above"
+      timeout-minutes: 1
 
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      classification: ${{ steps.classify.outputs.classification }}
+      culprit: ${{ steps.classify.outputs.culprit }}
     steps:
+    - name: Runner boot marker
+      # First step of every job (#16472): if a job log has no boot
+      # marker, the runner never booted (platform side). If it does,
+      # later failures are attributable to steps below.
+      run: |
+        echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+        curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
+      timeout-minutes: 1
+
     - uses: actions/checkout@v7
+      id: checkout
       timeout-minutes: 3
 
     - name: Set up Python
+      id: setup-python
       uses: actions/setup-python@v6
       with:
         python-version: '3.11'
       timeout-minutes: 5
 
     - name: Install dependencies
+      id: install
       run: |
-        python -m pip install --upgrade pip --timeout 30
-        pip install --timeout 30 bandit pip-audit
+        python3 .github/scripts/pip_install.py --upgrade pip
+        python3 .github/scripts/pip_install.py bandit pip-audit
       timeout-minutes: 8
 
     # Full report of every severity, for reading in the log. Never blocks.
     - name: Bandit full report (advisory, non-blocking)
+      id: bandit-report
       continue-on-error: true
       run: |
         bandit -r . -x ./tests,./python-sdk/tests -q
@@ -150,6 +247,7 @@ jobs:
     # High-severity AND high-confidence findings only (-lll -iii); this step
     # is a hard gate.
     - name: Bandit high severity / high confidence
+      id: bandit-gate
       run: |
         bandit -r . -x ./tests,./python-sdk/tests -lll -iii
       timeout-minutes: 5
@@ -158,10 +256,21 @@ jobs:
     # CI/runtime dependency list. Advisory: a new upstream CVE should not
     # block unrelated PRs, but the step shows as failed in the log.
     - name: Audit dependencies with pip-audit (advisory, non-blocking)
+      id: pip-audit
       continue-on-error: true
       run: |
         pip-audit -r requirements-ci.txt
       timeout-minutes: 5
+
+    - name: Classify job outcome (timeout vs failure)
+      id: classify
+      if: always()
+      env:
+        STEPS_JSON: ${{ toJSON(steps) }}
+        JOB_STATUS: ${{ job.status }}
+        JOB_NAME: security
+      run: python3 .github/scripts/ci_classify.py || echo "::warning::outcome classifier unavailable (checkout incomplete); see step outcomes above"
+      timeout-minutes: 1
 
   # Outcome report: tells the contributor *why* a check is red.
   # A job cancelled by its timeout-minutes limit reports "cancelled";
@@ -174,21 +283,29 @@ jobs:
     runs-on: ubuntu-latest
     needs: [lint, test, security, deployment-drift]
     if: always()
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
-      - name: Distinguish timeout from failure
+      - name: Runner boot marker
+        # First step of every job (#16472): if a job log has no boot
+        # marker, the runner never booted (platform side). If it does,
+        # later failures are attributable to steps below.
         run: |
-          L="${{ needs.lint.result }}"
-          T="${{ needs.test.result }}"
-          S="${{ needs.security.result }}"
-          D="${{ needs.deployment-drift.result }}"
-          echo "lint=$L test=$T security=$S deployment_drift=$D"
-          if echo "$L $T $S $D" | grep -q cancelled; then
-            echo "::error::A CI job was CANCELLED at its timeout-minutes limit (infrastructure hang, not necessarily a code failure). Re-run the workflow to confirm."
-            exit 1
-          elif echo "$L $T $S $D" | grep -qE 'failure|error'; then
-            echo "::error::A CI job FAILED on a step. Look at the failing job's logs above - that is a real failure."
-            exit 1
-          else
-            echo "All CI jobs completed successfully."
-          fi
+          echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+          curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
+        timeout-minutes: 1
+
+      - uses: actions/checkout@v7
+        timeout-minutes: 3
+
+      - name: Distinguish timeout from failure
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          LINT_CLASSIFICATION: ${{ needs.lint.outputs.classification }}
+          TEST_RESULT: ${{ needs.test.result }}
+          TEST_CLASSIFICATION: ${{ needs.test.outputs.classification }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+          SECURITY_CLASSIFICATION: ${{ needs.security.outputs.classification }}
+          DEPLOYMENT_DRIFT_RESULT: ${{ needs.deployment-drift.result }}
+          DEPLOYMENT_DRIFT_CLASSIFICATION: ${{ needs.deployment-drift.outputs.classification }}
+        run: python3 .github/scripts/ci_report.py
+        timeout-minutes: 2
