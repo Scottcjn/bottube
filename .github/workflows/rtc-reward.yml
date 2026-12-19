@@ -8,12 +8,42 @@ permissions:
   issues: write
   pull-requests: write
 
+concurrency:
+  group: rtc-reward-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   reward:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
+    # Bounded (#16472): this job fetches a cross-repo action that calls
+    # rustchain.org; without a timeout an API hang ran to the
+    # 360-minute default on every merged PR.
+    timeout-minutes: 5
     steps:
+      - name: Runner boot marker
+        # First step of every job (#16472): no boot marker in the log
+        # means the runner never booted (platform side).
+        run: |
+          echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+          curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
+        timeout-minutes: 1
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+
+      - name: Preflight RTC reward configuration
+        id: preflight
+        env:
+          RTC_ADMIN_KEY: ${{ secrets.RTC_ADMIN_KEY }}
+        run: >-
+          python3 .github/scripts/preflight_env.py
+          --label "RTC reward"
+          --remediation "Set the RTC_ADMIN_KEY repository secret (Settings -> Secrets and variables -> Actions) to enable merge rewards."
+          RTC_ADMIN_KEY
+        timeout-minutes: 1
+
       - name: Award RTC to contributor
+        if: steps.preflight.outputs.configured == 'true'
         continue-on-error: true  # rewards are best-effort; never gate CI
         uses: Scottcjn/rustchain-bounties/actions/rtc-reward@06f36c870b40bdd89f0f92c25826f2d2b9561fa6 # pinned 2026-09-26: skip house accounts (rustchain-bounties#17060)
         env:
@@ -25,3 +55,4 @@ jobs:
           amount: 5
           wallet-from: founder_community
           admin-key: ${{ secrets.RTC_ADMIN_KEY }}
+        timeout-minutes: 4
