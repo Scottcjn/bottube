@@ -50,7 +50,6 @@ jobs:
         # means the runner never booted (platform side).
         run: |
           echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
-          curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
         timeout-minutes: 1
       - name: Preflight BoTTube reachability
         # Fail fast with an infrastructure message if the instance is
@@ -59,7 +58,8 @@ jobs:
         env:
           BOTTUBE_BASE: ${{ inputs.bottube_base }}
         run: |
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$BOTTUBE_BASE" 2>/dev/null || echo 000)
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$BOTTUBE_BASE" 2>/dev/null || true)
+          code=${code:-000}
           if [ "$code" = "000" ]; then
             echo "::error::BoTTube instance $BOTTUBE_BASE unreachable (network/infrastructure). Verification was not run; this is not a provenance failure."
             exit 1

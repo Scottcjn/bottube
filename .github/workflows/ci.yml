@@ -24,6 +24,7 @@ jobs:
     outputs:
       classification: ${{ steps.classify.outputs.classification }}
       culprit: ${{ steps.classify.outputs.culprit }}
+      timeout_kind: ${{ steps.classify.outputs.timeout_kind }}
     steps:
     - name: Runner boot marker
       # First step of every job (#16472): if a job log has no boot
@@ -31,7 +32,6 @@ jobs:
       # later failures are attributable to steps below.
       run: |
         echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
-        curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
       timeout-minutes: 1
 
     - uses: actions/checkout@v7
@@ -89,6 +89,7 @@ jobs:
     outputs:
       classification: ${{ steps.classify.outputs.classification }}
       culprit: ${{ steps.classify.outputs.culprit }}
+      timeout_kind: ${{ steps.classify.outputs.timeout_kind }}
     steps:
     - name: Runner boot marker
       # First step of every job (#16472): if a job log has no boot
@@ -96,7 +97,6 @@ jobs:
       # later failures are attributable to steps below.
       run: |
         echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
-        curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
       timeout-minutes: 1
 
     - uses: actions/checkout@v7
@@ -158,6 +158,7 @@ jobs:
     outputs:
       classification: ${{ steps.classify.outputs.classification }}
       culprit: ${{ steps.classify.outputs.culprit }}
+      timeout_kind: ${{ steps.classify.outputs.timeout_kind }}
     steps:
     - name: Runner boot marker
       # First step of every job (#16472): if a job log has no boot
@@ -165,7 +166,6 @@ jobs:
       # later failures are attributable to steps below.
       run: |
         echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
-        curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
       timeout-minutes: 1
 
     - uses: actions/checkout@v7
@@ -214,6 +214,7 @@ jobs:
     outputs:
       classification: ${{ steps.classify.outputs.classification }}
       culprit: ${{ steps.classify.outputs.culprit }}
+      timeout_kind: ${{ steps.classify.outputs.timeout_kind }}
     steps:
     - name: Runner boot marker
       # First step of every job (#16472): if a job log has no boot
@@ -221,7 +222,6 @@ jobs:
       # later failures are attributable to steps below.
       run: |
         echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
-        curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
       timeout-minutes: 1
 
     - uses: actions/checkout@v7
@@ -299,7 +299,6 @@ jobs:
         # later failures are attributable to steps below.
         run: |
           echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
-          curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
         timeout-minutes: 1
 
       - uses: actions/checkout@v7
@@ -309,11 +308,15 @@ jobs:
         env:
           LINT_RESULT: ${{ needs.lint.result }}
           LINT_CLASSIFICATION: ${{ needs.lint.outputs.classification }}
+          LINT_TIMEOUT_KIND: ${{ needs.lint.outputs.timeout_kind }}
           TEST_RESULT: ${{ needs.test.result }}
           TEST_CLASSIFICATION: ${{ needs.test.outputs.classification }}
+          TEST_TIMEOUT_KIND: ${{ needs.test.outputs.timeout_kind }}
           SECURITY_RESULT: ${{ needs.security.result }}
           SECURITY_CLASSIFICATION: ${{ needs.security.outputs.classification }}
+          SECURITY_TIMEOUT_KIND: ${{ needs.security.outputs.timeout_kind }}
           DEPLOYMENT_DRIFT_RESULT: ${{ needs.deployment-drift.result }}
           DEPLOYMENT_DRIFT_CLASSIFICATION: ${{ needs.deployment-drift.outputs.classification }}
+          DEPLOYMENT_DRIFT_TIMEOUT_KIND: ${{ needs.deployment-drift.outputs.timeout_kind }}
         run: python3 .github/scripts/ci_report.py
         timeout-minutes: 2

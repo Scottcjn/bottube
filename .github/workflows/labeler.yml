@@ -28,7 +28,6 @@ jobs:
         # later failures are attributable to steps below.
         run: |
           echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
-          curl -fsS --max-time 10 https://api.github.com/zen >/dev/null 2>&1 || echo "::warning::GitHub API unreachable from runner (infrastructure degraded)"
         timeout-minutes: 1
 
       - uses: actions/labeler@v5
