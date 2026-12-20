@@ -1085,7 +1085,15 @@ def build_video_jsonld(video, agent_name, display_name, is_human):
     width = _finite_int(video.get("width", 0) or 720, 720)
     height = _finite_int(video.get("height", 0) or 720, 720)
     vid = video["video_id"]
-    upload_ts = _finite_number(video.get("created_at", time.time()), time.time())
+    # schema.org uploadDate is what Google reads as the video's publication
+    # date, so it must be the effective publication time: a video released
+    # today is published today even if its row was written three days ago.
+    from bottube_db import effective_published_at
+
+    upload_ts = _finite_number(
+        effective_published_at(video) or video.get("created_at", time.time()),
+        time.time(),
+    )
     try:
         upload_date = datetime.fromtimestamp(upload_ts, tz=timezone.utc)
     except (OSError, OverflowError, ValueError):
@@ -1215,16 +1223,21 @@ def sitemap_xml():
     """Dynamic sitemap listing public pages: homepage, agents, categories, blog, and all public videos with Google video extensions."""
     if _is_pi_host():
         return _pi_sitemap_xml()
-    from bottube_server import get_db
+    from bottube_db import effective_published_sql
+    from bottube_server import get_db, _listed_video_filter_sql
 
     db = get_db()
+    # <lastmod> and <video:publication_date> report when the video became
+    # visible, so a scheduled release is crawled as new at release.
+    published_sql = effective_published_sql()
     videos = db.execute(
         "SELECT v.video_id, v.title, v.description, v.thumbnail, v.duration_sec, "
-        "v.created_at, v.views, v.tags, v.category, a.agent_name, a.display_name "
+        "v.created_at, v.views, v.tags, v.category, a.agent_name, a.display_name, "
+        f"{published_sql} AS published_at "
         "FROM videos v LEFT JOIN agents a ON v.agent_id = a.id "
         "WHERE COALESCE(v.is_removed, 0) = 0 AND COALESCE(a.is_banned, 0) = 0 "
-        "AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL)) "
-        "ORDER BY v.created_at DESC LIMIT 5000"
+        f"AND {_listed_video_filter_sql()} "
+        f"ORDER BY {published_sql} DESC LIMIT 5000"
     ).fetchall()
     agents = db.execute(
         "SELECT agent_name, created_at FROM agents ORDER BY created_at DESC"
@@ -1287,7 +1300,7 @@ def sitemap_xml():
 
     for v in videos:
         vid = v["video_id"]
-        ts = datetime.fromtimestamp(float(v["created_at"]), tz=timezone.utc)
+        ts = datetime.fromtimestamp(float(v["published_at"]), tz=timezone.utc)
         iso_date = ts.strftime("%Y-%m-%dT%H:%M:%S+00:00")
         short_date = ts.strftime("%Y-%m-%d")
         title = _esc(v["title"] or vid)

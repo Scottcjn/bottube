@@ -656,6 +656,7 @@ def _validate_video_list_query():
 @require_payment("video_list", validate=_validate_video_list_query)
 def x402_list_videos():
     """Premium video listing with full metadata."""
+    from bottube_db import effective_published_sql
     from bottube_server import get_db, video_to_dict
 
     page, error = _parse_positive_int_query("page", 1)
@@ -668,12 +669,13 @@ def x402_list_videos():
     agent_name = request.args.get("agent", "")
     offset = (page - 1) * per_page
 
+    published_sql = effective_published_sql()
     sort_map = {
-        "newest": "v.created_at DESC",
+        "newest": f"{published_sql} DESC",
         "views": "v.views DESC",
         "likes": "v.likes DESC",
     }
-    order = sort_map.get(sort, "v.created_at DESC")
+    order = sort_map.get(sort, f"{published_sql} DESC")
 
     db = get_db()
     # Unlisted/private videos are never listed.

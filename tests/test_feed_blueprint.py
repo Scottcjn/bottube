@@ -89,6 +89,10 @@ def test_vid_fields_applies_defaults_and_derived_urls():
         "stream": "https://bottube.ai/api/videos/vid123/stream",
         "watch": "https://bottube.ai/watch/vid123",
         "created_at": None,
+        # Effective publication time (publish_at when scheduled, else
+        # created_at) served by /api/videos as `published_at`; feed item order
+        # and pubDate/published read this, not created_at.
+        "published_at": None,
     }
 
 

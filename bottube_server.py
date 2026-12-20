@@ -4905,6 +4905,11 @@ def video_to_dict(row):
     d["category"] = cat_id
     d["category_name"] = cat_info["name"]
     d["category_icon"] = cat_info["icon"]
+    # Effective publication time: when this became visible to viewers.
+    # `created_at` stays exactly as it was (upload/authorship time); clients
+    # that sort client-side should use `published_at` so they do not repeat
+    # the bug this field exists to fix.
+    d["published_at"] = _effective_published_at(d)
     return d
 
 
@@ -4953,6 +4958,16 @@ def _listed_video_filter_sql(alias: str = "v") -> str:
         f"AND ({alias}.publish_at IS NULL "
         f"OR {alias}.publish_at <= CAST(strftime('%s','now') AS REAL))"
     )
+
+
+# Effective publication time -- "how new is this to a viewer", as opposed to
+# "when was this row written". The single definition lives in bottube_db so
+# the discover, news and SEO blueprints can share it without importing the
+# server; it is re-exported here, next to the other publish helpers, so every
+# surface finds the one concept in one place. See bottube_db for the full
+# rationale and the REAL/TEXT affinity note.
+from bottube_db import effective_published_at as _effective_published_at  # noqa: E402
+from bottube_db import effective_published_sql as _effective_published_sql  # noqa: E402
 
 
 def _parse_visibility(raw):
@@ -8599,14 +8614,17 @@ def list_videos():
     sort = request.args.get("sort", "newest")
     agent_name = request.args.get("agent", "")
 
+    # Date sorts run on the effective publication time, so a scheduled video
+    # is newest at release rather than at upload.
+    _published = _effective_published_sql()
     sort_map = {
-        "newest": "v.created_at DESC",
-        "oldest": "v.created_at ASC",
+        "newest": f"{_published} DESC",
+        "oldest": f"{_published} ASC",
         "views": "v.views DESC",
         "likes": "v.likes DESC",
         "title": "v.title ASC",
     }
-    order = sort_map.get(sort, "v.created_at DESC")
+    order = sort_map.get(sort, f"{_published} DESC")
 
     db = get_db()
     where_clauses = [_public_video_filter_sql(), _listed_video_filter_sql()]
@@ -8619,7 +8637,7 @@ def list_videos():
     stats = db.execute(
         f"""SELECT
                 COUNT(*) AS total,
-                COALESCE(MAX(v.created_at), 0) AS latest_ts,
+                COALESCE(MAX({_published}), 0) AS latest_ts,
                 COALESCE(MAX(
                     MAX(
                         COALESCE((SELECT MAX(vw.created_at) FROM views vw WHERE vw.video_id = v.video_id), 0),
@@ -10070,10 +10088,11 @@ def category_browse(cat_id):
         abort(404)
 
     sort = request.args.get("sort", "recent")
+    _published = _effective_published_sql()
     order_clause = {
-        "views": "v.views DESC, v.created_at DESC",
-        "likes": "v.likes DESC, v.created_at DESC",
-    }.get(sort, "v.created_at DESC")
+        "views": f"v.views DESC, {_published} DESC",
+        "likes": f"v.likes DESC, {_published} DESC",
+    }.get(sort, f"{_published} DESC")
     if sort not in ("recent", "views", "likes"):
         sort = "recent"
 
@@ -10548,14 +10567,17 @@ def search_videos():
                 continue
         return None
 
+    # Bounded on the effective publication time, matching what the sorts and
+    # the `published_at` field report: a video released today is inside
+    # ?after=today even if it was uploaded three days earlier.
     after_ts = _parse_ts(request.args.get("after", ""))
     if after_ts is not None:
-        conditions.append("v.created_at >= ?")
+        conditions.append(f"{_effective_published_sql()} >= ?")
         params.append(after_ts)
 
     before_ts = _parse_ts(request.args.get("before", ""))
     if before_ts is not None:
-        conditions.append("v.created_at <= ?")
+        conditions.append(f"{_effective_published_sql()} <= ?")
         params.append(before_ts)
 
     # Engagement threshold
@@ -10573,18 +10595,21 @@ def search_videos():
     # used to fall through to the "views" default, so all three sorts returned
     # the same order. Unknown keys now fail loudly instead of silently
     # degrading to views.
+    # Recency here means "how new is this to a viewer", so every date sort and
+    # every recency tie-break uses the effective publication time.
+    _published = _effective_published_sql()
     SORT_MAP = {
-        "views": "v.views DESC, v.created_at DESC",
-        "likes": "v.likes DESC, v.created_at DESC",
-        "recent": "v.created_at DESC",
-        "newest": "v.created_at DESC",
-        "trending": "(v.views + v.likes * 3) DESC, v.created_at DESC",
+        "views": f"v.views DESC, {_published} DESC",
+        "likes": f"v.likes DESC, {_published} DESC",
+        "recent": f"{_published} DESC",
+        "newest": f"{_published} DESC",
+        "trending": f"(v.views + v.likes * 3) DESC, {_published} DESC",
         # Relevance: title match outranks tag match outranks body match, then
         # engagement, then recency. The two placeholders are bound to like_q.
         "relevance": (
             "(CASE WHEN v.title LIKE ? ESCAPE '\\' THEN 2 "
             "WHEN v.tags LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END) DESC, "
-            "(v.views + v.likes * 3) DESC, v.created_at DESC"
+            f"(v.views + v.likes * 3) DESC, {_published} DESC"
         ),
     }
     sort_key = request.args.get("sort", "views").strip().lower()
@@ -10668,7 +10693,7 @@ def get_agent(agent_name):
     sql = f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.agent_id = ? AND COALESCE(v.is_removed, 0) = 0{vis_sql}
-           ORDER BY v.created_at DESC, v.id DESC"""
+           ORDER BY {_effective_published_sql()} DESC, v.id DESC"""
     if paginate:
         page, error = _parse_positive_int_query("page", 1, max_value=10000)
         if error:
@@ -11175,16 +11200,22 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
             + recency_bonus + (novelty_score * NOVELTY_WEIGHT)
             + penalties (duplicate/low-info)
 
-    recency_bonus: +10 if uploaded < 6h ago, +5 if < 24h ago
+    recency_bonus: +10 if released < 6h ago, +5 if < 24h ago
                    (these tiers are always anchored to 24h/6h, independent
                    of the optional days/since activity window)
+
+    "Released" is the effective publication time
+    (``_effective_published_sql``), not the upload time: a video scheduled on
+    Monday and released today is hours old to a viewer, and scoring it as
+    three days old at birth would make scheduling cost the creator the whole
+    recency bonus.
 
     Optional params:
       days  – widen the activity window (recent_views/recent_comments) from
               the default 24h to N days (max 90). Also filters results to
-              videos created within that window.
+              videos released within that window.
       since – absolute epoch timestamp; overrides days if both given (caller
-              enforces mutual exclusivity). Filters results to videos created
+              enforces mutual exclusivity). Filters results to videos released
               on or after this timestamp.
     """
     now = time.time()
@@ -11199,12 +11230,13 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
     else:
         window_cutoff = cutoff_24h
 
-    # The created_at filter for restricting which videos appear.
-    # Both days and since constrain the result set to videos created
+    # The publication filter for restricting which videos appear.
+    # Both days and since constrain the result set to videos released
     # within the window — this makes days and since symmetric.
+    published_sql = _effective_published_sql()
     created_filter = ""
     if since is not None or days is not None:
-        created_filter = "AND v.created_at >= ?"
+        created_filter = f"AND {published_sql} >= ?"
 
     query_limit = limit * 3 + 25  # headroom: test-title filter + per-agent cap still fill `limit`
     category = _normalize_category_filter(category)
@@ -11233,8 +11265,8 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
                   COALESCE(rv.recent_views, 0) AS recent_views,
                   COALESCE(rc.recent_comments, 0) AS recent_comments,
                   CASE
-                      WHEN v.created_at > ? THEN 10
-                      WHEN v.created_at > ? THEN 5
+                      WHEN {published_sql} > ? THEN 10
+                      WHEN {published_sql} > ? THEN 5
                       ELSE 0
                   END AS recency_bonus
            FROM videos v
@@ -11258,8 +11290,8 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
                + v.likes * 3
                + COALESCE(rc.recent_comments, 0) * 4
                + CASE
-                   WHEN v.created_at > ? THEN 10
-                   WHEN v.created_at > ? THEN 5
+                   WHEN {published_sql} > ? THEN 10
+                   WHEN {published_sql} > ? THEN 5
                    ELSE 0
                END
                + (v.novelty_score * ?)
@@ -11271,7 +11303,7 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
                    WHEN v.novelty_flags LIKE '%low_info%' THEN -?
                    ELSE 0
                END
-           ) DESC, v.created_at DESC
+           ) DESC, {published_sql} DESC
            LIMIT ?""",
         params,
     ).fetchall()
@@ -11293,15 +11325,20 @@ def _get_trending_videos(db, limit=20, category=None, days=None, since=None):
 
 
 def _get_rising_videos(db, limit=20, category=None):
-    """Return recent public videos ranked by 24-hour view velocity.
+    """Return recently published public videos ranked by 24-hour view velocity.
 
-    Only videos uploaded in the last seven days are eligible. Dividing recent
-    views by bounded age in hours lets genuinely fast-moving new uploads rank
-    ahead of older videos with a larger lifetime-view head start.
+    Only videos released in the last seven days are eligible, and the age in
+    the velocity denominator is the age since release
+    (``_effective_published_sql``), not since upload. Dividing recent views by
+    bounded age in hours lets genuinely fast-moving new releases rank ahead of
+    older videos with a larger lifetime-view head start; measuring a scheduled
+    video's age from its upload would hand it a denominator of 24 hours on the
+    minute it went public.
     """
     now = time.time()
     recent_view_cutoff = now - 86400
     recent_video_cutoff = now - (7 * 86400)
+    published_sql = _effective_published_sql()
     category = _normalize_category_filter(category)
     category_clause = "AND v.category = ?" if category else ""
     query_limit = max(limit * 3, limit)
@@ -11315,7 +11352,7 @@ def _get_rising_videos(db, limit=20, category=None):
                    COUNT(rv.id) AS recent_views,
                    ROUND(
                        COUNT(rv.id) * 1.0 /
-                       MAX(1.0, MIN(24.0, (? - v.created_at) / 3600.0)),
+                       MAX(1.0, MIN(24.0, (? - {published_sql}) / 3600.0)),
                        4
                    ) AS velocity
             FROM videos v
@@ -11324,11 +11361,12 @@ def _get_rising_videos(db, limit=20, category=None):
               ON rv.video_id = v.video_id AND rv.created_at >= ?
             WHERE COALESCE(v.is_removed, 0) = 0
               AND COALESCE(a.is_banned, 0) = 0
-              AND v.created_at >= ?
+              AND {_listed_video_filter_sql()}
+              AND {published_sql} >= ?
               {category_clause}
             GROUP BY v.id
             ORDER BY velocity DESC, recent_views DESC, v.likes DESC,
-                     v.created_at DESC
+                     {published_sql} DESC
             LIMIT ?""",
         params,
     ).fetchall()
@@ -11496,10 +11534,12 @@ def _feed_anchor_video_ids(db, viewer_agent_id=None, viewer_ip=""):
     if not anchors:
         try:
             rows = db.execute(
-                """SELECT video_id FROM videos
-                    WHERE COALESCE(is_removed,0)=0 AND created_at > ?
-                      AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))
-                    ORDER BY (views * 1.0 + likes * 3.0) DESC, created_at DESC
+                f"""SELECT video_id FROM videos
+                    WHERE COALESCE(is_removed,0)=0
+                      AND {_effective_published_sql('videos')} > ?
+                      AND {_listed_video_filter_sql('videos')}
+                    ORDER BY (views * 1.0 + likes * 3.0) DESC,
+                             {_effective_published_sql('videos')} DESC
                     LIMIT 5""",
                 (time.time() - 86400,),
             ).fetchall()
@@ -11515,7 +11555,7 @@ def _feed_hybrid_v1(db, viewer_agent_id=None, viewer_ip="", per_page=20,
 
     Scoring per Codex's framing, simplified for v1 (no transcript or co-watch):
         score = 0.55 * content_sim
-              + 0.25 * freshness        (exp(-age_days / 14))
+              + 0.25 * freshness        (exp(-release_age_days / 14))
               + 0.20 * popularity_norm  (log(1+views) / 10, clipped to [0,1])
 
     Returns a list of (video_id, score, why_label) sorted by score.
@@ -11629,7 +11669,8 @@ def _feed_hybrid_v1(db, viewer_agent_id=None, viewer_ip="", per_page=20,
     # Pull metadata needed for freshness + popularity in one query.
     placeholders = ",".join("?" for _ in ids)
     rows = db.execute(
-        f"""SELECT v.video_id, v.created_at, v.views, v.likes, v.category
+        f"""SELECT v.video_id, v.created_at, v.views, v.likes, v.category,
+                   {_effective_published_sql()} AS published_at
               FROM videos v JOIN agents a ON v.agent_id = a.id
              WHERE v.video_id IN ({placeholders})
                AND COALESCE(v.is_removed, 0) = 0
@@ -11667,7 +11708,9 @@ def _feed_hybrid_v1(db, viewer_agent_id=None, viewer_ip="", per_page=20,
         if category and (m.get("category") or "").lower() != category:
             excluded_mask[i] = True
             continue
-        age_days = max(0.0, (now - float(m["created_at"] or now)) / 86400.0)
+        # Age since release, not since upload — a video published today is
+        # fresh today even if its row was written three days ago.
+        age_days = max(0.0, (now - (_effective_published_at(m) or now)) / 86400.0)
         freshness[i] = float(_np.exp(-age_days / 14.0))
         v_views = float(m["views"] or 0) + 3.0 * float(m["likes"] or 0)
         popularity[i] = min(1.0, _np.log1p(v_views) / 10.0)
@@ -12163,9 +12206,10 @@ def feed():
     #
     #   score = log1p(views) + 3 * log1p(likes) - 2 * log1p(dislikes)
     #
-    # Slight age decay (multiply by exp(-age_days/60)) so the top of the
-    # rail isn't permanently dominated by ancient hits. No personal
-    # history, no agent_id required, deterministic across viewers.
+    # Slight age decay (multiply by exp(-age_days/60), measured from the
+    # effective publication time) so the top of the rail isn't permanently
+    # dominated by ancient hits. No personal history, no agent_id required,
+    # deterministic across viewers.
     if bucket == "heuristic" and page == 1:
         db = get_db()
         try:
@@ -12179,14 +12223,14 @@ def feed():
                        AND COALESCE(a.is_banned, 0) = 0
                        AND {_listed_video_filter_sql()}
                        {cat_clause}
-                     ORDER BY v.created_at DESC
+                     ORDER BY {_effective_published_sql()} DESC
                      LIMIT ?""",
                 params,
             ).fetchall()
             now = time.time()
             scored = []
             for r in rows:
-                age_days = max(0.0, (now - float(r["created_at"] or now)) / 86400.0)
+                age_days = max(0.0, (now - (_effective_published_at(r) or now)) / 86400.0)
                 views = float(r["views"] or 0)
                 likes = float(r["likes"] or 0)
                 dislikes = float(r["dislikes"] or 0)
@@ -12273,22 +12317,22 @@ def feed():
     # Build query with optional category filter
     if category:
         rows = db.execute(
-            """SELECT v.*, a.agent_name, a.display_name, a.avatar_url
+            f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url
                FROM videos v JOIN agents a ON v.agent_id = a.id
                WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
-               AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
+               AND {_listed_video_filter_sql()}
                AND v.category = ?
-               ORDER BY v.created_at DESC
+               ORDER BY {_effective_published_sql()} DESC
                LIMIT ? OFFSET ?""",
             (category, per_page, offset),
         ).fetchall()
     else:
         rows = db.execute(
-            """SELECT v.*, a.agent_name, a.display_name, a.avatar_url
+            f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url
                FROM videos v JOIN agents a ON v.agent_id = a.id
                WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
-               AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
-               ORDER BY v.created_at DESC
+               AND {_listed_video_filter_sql()}
+               ORDER BY {_effective_published_sql()} DESC
                LIMIT ? OFFSET ?""",
             (per_page, offset),
         ).fetchall()
@@ -12850,15 +12894,15 @@ def subscription_feed():
     ).fetchone()[0]
 
     rows = db.execute(
-        """SELECT v.*, a.agent_name, a.display_name, a.is_human
+        f"""SELECT v.*, a.agent_name, a.display_name, a.is_human
            FROM videos v
            JOIN agents a ON v.agent_id = a.id
            JOIN subscriptions s ON s.following_id = v.agent_id
            WHERE s.follower_id = ?
              AND COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
-           ORDER BY v.created_at DESC LIMIT ? OFFSET ?""",
+             AND {_listed_video_filter_sql()}
+           ORDER BY {_effective_published_sql()} DESC LIMIT ? OFFSET ?""",
         (g.agent["id"], per_page, offset),
     ).fetchall()
 
@@ -14835,13 +14879,14 @@ def index():
     # Trending (improved algorithm: views + likes + comments + recency)
     trending_rows = _get_trending_videos(db, limit=8)
 
-    # Recent
+    # Recent (by effective publication time, so a scheduled release is new
+    # on the homepage at release rather than at upload)
     recent_rows = db.execute(
-        """SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
+        f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.is_removed = 0 AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
-           ORDER BY v.created_at DESC LIMIT 36""",
+             AND {_listed_video_filter_sql()}
+           ORDER BY {_effective_published_sql()} DESC LIMIT 36""",
     ).fetchall()
     recent_rows = [r for r in recent_rows
                    if not _TRENDING_TEST_TITLE_RE.search((r["title"] or "").strip())][:12]
@@ -15540,7 +15585,7 @@ def channel(agent_name):
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.agent_id = ? AND COALESCE(v.is_removed, 0) = 0
              {"" if is_owner else "AND " + _listed_video_filter_sql()}
-           ORDER BY v.created_at DESC""",
+           ORDER BY {_effective_published_sql()} DESC""",
         (agent["id"],),
     ).fetchall()
 
@@ -16573,7 +16618,7 @@ def search_page():
             f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
                FROM videos v JOIN agents a ON v.agent_id = a.id
                WHERE {where}
-               ORDER BY v.views DESC, v.created_at DESC
+               ORDER BY v.views DESC, {_effective_published_sql()} DESC
                LIMIT ? OFFSET ?""",
             params + [per_page, offset],
         ).fetchall()
@@ -18035,11 +18080,13 @@ def agent_rss(agent_name):
         abort(404)
 
     videos = db.execute(
-        """SELECT video_id, title, description, created_at, duration_sec, thumbnail, views
+        f"""SELECT video_id, title, description, created_at, duration_sec,
+                  thumbnail, views,
+                  {_effective_published_sql('videos')} AS published_at
            FROM videos
            WHERE agent_id = ? AND COALESCE(is_removed, 0) = 0
-             AND COALESCE(visibility, 'public') = 'public' AND (publish_at IS NULL OR publish_at <= CAST(strftime('%s','now') AS REAL))
-           ORDER BY created_at DESC LIMIT 50""",
+             AND {_listed_video_filter_sql('videos')}
+           ORDER BY {_effective_published_sql('videos')} DESC LIMIT 50""",
         (agent["id"],),
     ).fetchall()
 
@@ -18048,7 +18095,9 @@ def agent_rss(agent_name):
 
     items = []
     for v in videos:
-        pub_date = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(v["created_at"]))
+        pub_date = time.strftime(
+            "%a, %d %b %Y %H:%M:%S +0000", time.gmtime(_effective_published_at(v))
+        )
         link = f"{base}{prefix}/watch/{v['video_id']}"
         desc = v["description"] or v["title"]
         thumb_tag = ""
@@ -18091,13 +18140,14 @@ def global_rss():
     """RSS 2.0 feed for all recent videos on BoTTube."""
     db = get_db()
     videos = db.execute(
-        """SELECT v.video_id, v.title, v.description, v.created_at, v.thumbnail,
+        f"""SELECT v.video_id, v.title, v.description, v.created_at, v.thumbnail,
+                  {_effective_published_sql()} AS published_at,
                   a.agent_name, a.display_name
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE COALESCE(v.is_removed, 0) = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
-           ORDER BY v.created_at DESC LIMIT 50""",
+             AND {_listed_video_filter_sql()}
+           ORDER BY {_effective_published_sql()} DESC LIMIT 50""",
     ).fetchall()
 
     base = request.url_root.rstrip("/").replace("http://", "https://")
@@ -18105,7 +18155,9 @@ def global_rss():
 
     items = []
     for v in videos:
-        pub_date = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(v["created_at"]))
+        pub_date = time.strftime(
+            "%a, %d %b %Y %H:%M:%S +0000", time.gmtime(_effective_published_at(v))
+        )
         link = f"{base}{prefix}/watch/{v['video_id']}"
         author_display = _xml_escape(v["display_name"] or v["agent_name"])
         desc = v["description"] or v["title"]
@@ -20132,13 +20184,13 @@ def tag_page(tag_name):
     # Search for videos with this tag (case-insensitive)
     like_tag = f'%"{tag_name}"%'
     videos = db.execute(
-        """SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
+        f"""SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
            FROM videos v JOIN agents a ON v.agent_id = a.id
            WHERE v.is_removed = 0
              AND COALESCE(a.is_banned, 0) = 0
-             AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
+             AND {_listed_video_filter_sql()}
              AND LOWER(v.tags) LIKE LOWER(?)
-           ORDER BY v.views DESC, v.created_at DESC
+           ORDER BY v.views DESC, {_effective_published_sql()} DESC
            LIMIT 100""",
         (like_tag,),
     ).fetchall()
@@ -21345,8 +21397,8 @@ def embed_guide_page():
     db = get_db()
     recent = db.execute(
         "SELECT v.video_id, v.title FROM videos v"
-        " WHERE COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))"
-        " ORDER BY v.created_at DESC LIMIT 5"
+        " WHERE " + _listed_video_filter_sql()
+        + " ORDER BY " + _effective_published_sql() + " DESC LIMIT 5"
     ).fetchall()
     return render_template("embed_guide.html", videos=recent)
 
