@@ -77,6 +77,8 @@ jobs:
         STEPS_JSON: ${{ toJSON(steps) }}
         JOB_STATUS: ${{ job.status }}
         JOB_NAME: lint
+        GH_TOKEN: ${{ github.token }}
+        WORKFLOW_PATH: .github/workflows/ci.yml
       run: python3 .github/scripts/ci_classify.py || echo "::warning::outcome classifier unavailable (checkout incomplete); see step outcomes above"
       timeout-minutes: 1
 
@@ -139,6 +141,8 @@ jobs:
         STEPS_JSON: ${{ toJSON(steps) }}
         JOB_STATUS: ${{ job.status }}
         JOB_NAME: test
+        GH_TOKEN: ${{ github.token }}
+        WORKFLOW_PATH: .github/workflows/ci.yml
       run: python3 .github/scripts/ci_classify.py || echo "::warning::outcome classifier unavailable (checkout incomplete); see step outcomes above"
       timeout-minutes: 1
 
@@ -199,6 +203,8 @@ jobs:
         STEPS_JSON: ${{ toJSON(steps) }}
         JOB_STATUS: ${{ job.status }}
         JOB_NAME: deployment-drift
+        GH_TOKEN: ${{ github.token }}
+        WORKFLOW_PATH: .github/workflows/ci.yml
       run: python3 .github/scripts/ci_classify.py || echo "::warning::outcome classifier unavailable (checkout incomplete); see step outcomes above"
       timeout-minutes: 1
 
@@ -269,6 +275,8 @@ jobs:
         STEPS_JSON: ${{ toJSON(steps) }}
         JOB_STATUS: ${{ job.status }}
         JOB_NAME: security
+        GH_TOKEN: ${{ github.token }}
+        WORKFLOW_PATH: .github/workflows/ci.yml
       run: python3 .github/scripts/ci_classify.py || echo "::warning::outcome classifier unavailable (checkout incomplete); see step outcomes above"
       timeout-minutes: 1
 

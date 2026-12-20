@@ -51,6 +51,8 @@ def test_every_step_has_timeout():
 
 def test_every_job_starts_with_boot_marker():
     for name, workflow in load_workflows().items():
+        if name == "rtc-reward.yml":
+            continue  # payout workflow: timeouts only (maintainer review)
         for job_id, job in jobs_of(workflow).items():
             steps = job.get("steps") or []
             assert steps, f"{name}: job '{job_id}' has no steps"
@@ -79,14 +81,15 @@ def test_ci_report_consumes_classifications():
     assert "ci_report.py" in run_text
 
 
-def test_rtc_reward_is_bounded_and_preflighted():
+def test_rtc_reward_is_bounded_timeouts_only():
+    # Maintainer review (PR #2403): rtc-reward gets time limits and
+    # nothing else in this PR — payout gating changes belong in
+    # their own PR. No boot marker, no preflight, no concurrency.
     workflow = load_workflows()["rtc-reward.yml"]
+    assert "concurrency" not in workflow
     job = jobs_of(workflow)["reward"]
     assert job.get("timeout-minutes"), "rtc-reward job lost its timeout"
     steps = job.get("steps") or []
-    preflight = [s for s in steps if s.get("id") == "preflight"]
-    assert preflight, "rtc-reward lost its preflight step"
-    reward = [s for s in steps if s.get("name") == "Award RTC to contributor"]
-    assert reward and "preflight" in str(reward[0].get("if", "")), (
-        "rtc-reward step must be gated on the preflight output"
-    )
+    assert len(steps) == 1, "rtc-reward must keep its single award step"
+    assert steps[0].get("name") == "Award RTC to contributor"
+    assert steps[0].get("timeout-minutes"), "rtc-reward step lost its timeout"

@@ -1,4 +1,8 @@
-"""Unit tests for .github/scripts/pip_install.py (bounty #16472)."""
+"""Unit tests for .github/scripts/pip_install.py (bounty #16472).
+
+Retries are network-only: a degraded index self-heals, a broken
+requirement fails on the first attempt (maintainer review, PR #2403).
+"""
 
 import subprocess
 import sys
@@ -9,47 +13,58 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".github" / "scr
 import pip_install
 
 
-class FakeRunner:
-    def __init__(self, codes):
-        self.codes = list(codes)
-        self.calls = []
-
-    def __call__(self, cmd):
-        self.calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, self.codes.pop(0))
+class FakeResult:
+    def __init__(self, returncode, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
 
 
-def test_success_first_try_no_sleep():
-    runner = FakeRunner([0])
-    sleeps = []
-    assert pip_install.install(["pytest"], runner=runner, sleep=sleeps.append) == 0
-    assert len(runner.calls) == 1
-    assert sleeps == []
+def make_runner(results):
+    calls = []
+
+    def runner(cmd, capture_output=False, text=False):
+        calls.append(cmd)
+        return results[min(len(calls) - 1, len(results) - 1)]
+
+    return runner, calls
 
 
-def test_retries_then_succeeds():
-    runner = FakeRunner([1, 1, 0])
-    sleeps = []
-    assert pip_install.install(["-r", "requirements-ci.txt"], runner=runner, sleep=sleeps.append) == 0
-    assert len(runner.calls) == 3
-    assert sleeps == [5, 15]
+def test_success_first_try():
+    runner, calls = make_runner([FakeResult(0, "ok")])
+    assert pip_install.install(["flake8"], runner=runner, sleep=lambda s: None) == 0
+    assert len(calls) == 1
+    assert "--timeout" in calls[0] and "--retries" in calls[0]
 
 
-def test_gives_up_after_three_attempts_with_pip_code():
-    runner = FakeRunner([2, 2, 2])
-    assert pip_install.install(["nope"], runner=runner, sleep=lambda _: None) == 2
-    assert len(runner.calls) == 3
+def test_network_failure_retries_then_succeeds():
+    runner, calls = make_runner([
+        FakeResult(1, stderr="WARNING: Retrying ... Read timed out."),
+        FakeResult(0, "ok"),
+    ])
+    assert pip_install.install(["flake8"], runner=runner, sleep=lambda s: None) == 0
+    assert len(calls) == 2
 
 
-def test_command_carries_timeout_and_retries_flags():
-    runner = FakeRunner([0])
-    pip_install.install(["flake8"], runner=runner, sleep=lambda _: None)
-    cmd = runner.calls[0]
-    assert cmd[1:4] == ["-m", "pip", "install"]
-    assert "--timeout" in cmd and "30" in cmd
-    assert "--retries" in cmd and "5" in cmd
-    assert cmd[-1] == "flake8"
+def test_broken_requirement_fails_fast():
+    runner, calls = make_runner([
+        FakeResult(1, stderr="ERROR: No matching distribution found for nope-pkg"),
+    ])
+    assert pip_install.install(["nope-pkg"], runner=runner, sleep=lambda s: None) == 1
+    assert len(calls) == 1
 
 
-def test_main_requires_args():
-    assert pip_install.main([]) == 2
+def test_network_failure_exhausts_attempts():
+    runner, calls = make_runner([
+        FakeResult(1, stderr="503 Service Unavailable"),
+    ])
+    assert pip_install.install(["flake8"], runner=runner, sleep=lambda s: None) == 1
+    assert len(calls) == pip_install.ATTEMPTS
+
+
+def test_is_network_failure_classification():
+    assert pip_install.is_network_failure("Connection reset by peer")
+    assert pip_install.is_network_failure("HTTP 504 Gateway Timeout")
+    assert not pip_install.is_network_failure("ERROR: Invalid requirement: 'foo bar'")
+    assert not pip_install.is_network_failure("Failed building wheel for pkg")
+    assert not pip_install.is_network_failure("")

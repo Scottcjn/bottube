@@ -23,12 +23,20 @@ concurrency:
 jobs:
   test:
     name: Python SDK (${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
+        include:
+          # 3.9 has no setup-python build for Ubuntu 26.04
+          # (ubuntu-latest); pin it to 22.04, which python-versions
+          # still publishes, so the >=3.9 support claim stays tested.
+          - {python-version: '3.9', os: ubuntu-22.04}
+          - {python-version: '3.10', os: ubuntu-latest}
+          - {python-version: '3.11', os: ubuntu-latest}
+          - {python-version: '3.12', os: ubuntu-latest}
+          - {python-version: '3.13', os: ubuntu-latest}
     defaults:
       run:
         shell: bash
