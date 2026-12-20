@@ -35,7 +35,7 @@ def test_malformed_fields_are_rejected_before_authentication_or_inference(monkey
 
 def test_valid_public_message_preserves_chat_and_cors_behavior(monkeypatch):
     monkeypatch.setattr(sophia_blueprint, "_resolve_caller", lambda body: None)
-    monkeypatch.setattr(sophia_blueprint, "_call_sophia", lambda message, history: f"reply:{message}")
+    monkeypatch.setattr(sophia_blueprint, "_call_sophia", lambda message, history, system=None: f"reply:{message}")
     monkeypatch.setattr(sophia_blueprint, "_log_corpus", lambda *_args: None)
     monkeypatch.setattr(sophia_blueprint, "SOPHIA_PUBLIC_CHAT", True)
     monkeypatch.setattr(sophia_blueprint, "_PUBLIC_COOLDOWN", 0)

@@ -22,8 +22,11 @@ import json
 import math
 import os
 import re
+import sqlite3
+import sys
 import threading
 import time
+from pathlib import Path
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN, localcontext
 from functools import wraps
 
@@ -81,8 +84,24 @@ PRICING = {
     "agent_profile":    0.0002,
 }
 
+# In-memory fast path only. It is per gunicorn worker and is evicted after
+# CACHE_TTL, so it must never be the only record of a consumed payment: the
+# durable record is the x402_consumed_payments table (see _claim_payment).
 _payment_cache = {}
 CACHE_TTL = 3600
+
+# Durable replay lock. Rows are never evicted: an on-chain payment pays once.
+_REPLAY_DB_PATH = None  # explicit override (tests); see _replay_db_path()
+_REPLAY_DB_TIMEOUT = 5.0
+_REPLAY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS x402_consumed_payments (
+    tx_hash     TEXT PRIMARY KEY,
+    network     TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    amount_raw  INTEGER NOT NULL,
+    created_at  REAL NOT NULL
+)
+"""
 
 # -- Optional Nano (XNO) network --
 # Off unless NANO_RPC (node RPC URL), BOTTUBE_NANO_ADDRESS (payee account)
@@ -126,6 +145,108 @@ def _cleanup_payment_cache(now=None):
     ]
     for tx_hash in expired:
         _payment_cache.pop(tx_hash, None)
+
+
+def _replay_db_path():
+    """Return the SQLite file that holds consumed x402 payments.
+
+    Order: explicit override, X402_REPLAY_DB env, the server's DB_PATH (so all
+    gunicorn workers share one file), then bottube.db under BOTTUBE_BASE_DIR.
+    """
+    if _REPLAY_DB_PATH:
+        return str(_REPLAY_DB_PATH)
+    env_path = os.environ.get("X402_REPLAY_DB", "").strip()
+    if env_path:
+        return env_path
+    server = sys.modules.get("bottube_server")
+    server_db = getattr(server, "DB_PATH", None)
+    if server_db:
+        return str(server_db)
+    base_dir = os.environ.get(
+        "BOTTUBE_BASE_DIR", str(Path(__file__).resolve().parent)
+    )
+    return str(Path(base_dir) / "bottube.db")
+
+
+def _replay_db():
+    """Open a short-lived connection to the replay store, creating the table.
+
+    A dedicated connection (not Flask's g.db) keeps the claim independent of
+    the request's own transaction and usable outside an app context.
+    """
+    conn = sqlite3.connect(_replay_db_path(), timeout=_REPLAY_DB_TIMEOUT)
+    try:
+        conn.execute(_REPLAY_SCHEMA)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _lookup_consumed_payment(tx_hash):
+    """Return the durable record for tx_hash as a dict, or None if unclaimed."""
+    conn = _replay_db()
+    try:
+        row = conn.execute(
+            "SELECT network, fingerprint, amount_raw, created_at "
+            "FROM x402_consumed_payments WHERE tx_hash = ?",
+            (tx_hash,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {
+        "tx_hash": tx_hash,
+        "network": row[0],
+        "fingerprint": row[1],
+        "amount_raw": int(row[2]),
+        "created_at": float(row[3]),
+    }
+
+
+def _within_retry_window(consumed_at, now=None):
+    """True while a same-request retry of a consumed payment is still honoured.
+
+    The durable row lives forever (the payment can never pay for anything
+    else), but it only covers retries of its own request for CACHE_TTL seconds.
+    """
+    now = time.time() if now is None else now
+    return now - float(consumed_at) < CACHE_TTL
+
+
+def _claim_payment(tx_hash, network, fingerprint, amount_raw):
+    """Atomically claim tx_hash for fingerprint in the durable store.
+
+    Returns True if this call claimed it, or if it was already claimed by the
+    same request fingerprint less than CACHE_TTL seconds ago (an idempotent
+    retry). Returns False if another request fingerprint owns it or the retry
+    window has passed. The single INSERT against the PRIMARY KEY is
+    what makes this safe across threads, workers and restarts.
+    """
+    conn = _replay_db()
+    try:
+        with conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO x402_consumed_payments "
+                "(tx_hash, network, fingerprint, amount_raw, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (tx_hash, network, fingerprint, int(amount_raw), time.time()),
+            )
+            if cur.rowcount == 1:
+                return True
+            row = conn.execute(
+                "SELECT fingerprint, created_at FROM x402_consumed_payments "
+                "WHERE tx_hash = ?",
+                (tx_hash,),
+            ).fetchone()
+        return (
+            row is not None
+            and row[0] == fingerprint
+            and _within_retry_window(row[1])
+        )
+    finally:
+        conn.close()
 
 
 def _parse_positive_int_query(name, default, max_value=None):
@@ -390,6 +511,16 @@ def _verify_nano_payment(receipt, expected_amount, config, *, request_fingerprin
             err = "insufficient_amount"
     except Exception as exc:
         send, err = None, f"verification_error:{str(exc)[:80]}"
+    if not err:
+        # Claim durably as well, so the block stays spent across workers and
+        # restarts. A store failure rejects the payment (fail closed). The row
+        # records amount 0: a Nano raw amount (up to 2**128) does not fit the
+        # 64-bit INTEGER column, and the Nano path never reads it back.
+        try:
+            if not _claim_payment(block_hash, NANO_NETWORK, request_fingerprint, 0):
+                err = "payment_already_consumed"
+        except sqlite3.Error:
+            err = "replay_store_unavailable"
     if err:
         with _nano_lock:
             _nano_used_hashes.discard(block_hash)
@@ -413,13 +544,23 @@ def _verify_nano_payment(receipt, expected_amount, config, *, request_fingerprin
 
 # -- Payment middleware --
 
-def require_payment(price_key):
-    """Decorator: returns HTTP 402 if no valid payment header."""
+def require_payment(price_key, validate=None):
+    """Decorator: returns HTTP 402 if no valid payment header.
+
+    validate, if given, is called before any payment is looked at. It returns
+    an error message (str) for a malformed request, or None. A malformed request
+    gets a 400 and its receipt is left unused, so a client never pays for a
+    request the endpoint would reject.
+    """
     def decorator(f):
         """Wrap f so it requires a verified X-PAYMENT header before running."""
         @wraps(f)
         def wrapper(*args, **kwargs):
             """Check for a valid payment header, returning HTTP 402 or calling the wrapped view."""
+            if validate is not None:
+                error = validate()
+                if error:
+                    return jsonify({"error": error}), 400
             price = PRICING.get(price_key, 0.001)
             if price == 0:
                 return f(*args, **kwargs)
@@ -497,7 +638,9 @@ def _verify_payment(payment_data, expected_amount, *, request_fingerprint):
     try:
         _cleanup_payment_cache()
         receipt = _parse_payment_receipt(payment_data)
-        tx_hash = receipt["tx_hash"]
+        # Hex case does not change which transaction this is; normalise so a
+        # re-cased hash cannot be claimed as a second payment.
+        tx_hash = receipt["tx_hash"].lower()
         network = receipt["network"]
 
         if network == NANO_NETWORK:
@@ -527,9 +670,40 @@ def _verify_payment(payment_data, expected_amount, *, request_fingerprint):
 
         cached = _payment_cache.get(tx_hash)
         if cached:
-            if cached["fingerprint"] == request_fingerprint:
+            if (
+                cached["fingerprint"] == request_fingerprint
+                and _within_retry_window(cached["time"])
+            ):
                 return True, "cached", cached
             return False, "payment_already_consumed", None
+
+        # Cache miss (other worker, restart, or TTL eviction): the durable
+        # store decides. A store failure rejects the payment (fail closed).
+        try:
+            consumed = _lookup_consumed_payment(tx_hash)
+        except sqlite3.Error:
+            return False, "replay_store_unavailable", None
+        if consumed:
+            if (
+                consumed["fingerprint"] != request_fingerprint
+                or not _within_retry_window(consumed["created_at"])
+            ):
+                return False, "payment_already_consumed", None
+            if consumed["amount_raw"] < expected_raw:
+                return False, "insufficient_amount", None
+            payment = {
+                "tx_hash": tx_hash,
+                "network": consumed["network"],
+                "recipient": configured_recipient,
+                "fingerprint": request_fingerprint,
+                # Original consumption time, so the retry window is not
+                # restarted by a cache refill.
+                "time": consumed["created_at"],
+                "amount_raw": consumed["amount_raw"],
+                "amount": consumed["amount_raw"] / float(10 ** USDC_DECIMALS),
+            }
+            _payment_cache[tx_hash] = payment
+            return True, "cached", payment
 
         transfer, err = _verify_evm_usdc_transfer(tx_hash, network, configured_recipient)
         if err:
@@ -548,6 +722,16 @@ def _verify_payment(payment_data, expected_amount, *, request_fingerprint):
             "amount_raw": int(transfer["amount_raw"]),
             "amount": transfer["amount_usdc"],
         }
+        # Claim durably BEFORE reporting success; only a verified transfer
+        # reaches this point, so failed verifications are never recorded.
+        try:
+            claimed = _claim_payment(
+                tx_hash, network, request_fingerprint, payment["amount_raw"]
+            )
+        except sqlite3.Error:
+            return False, "replay_store_unavailable", None
+        if not claimed:
+            return False, "payment_already_consumed", None
         _payment_cache[tx_hash] = payment
         print(
             "[x402] Payment verified: %s... (%.6f %s on %s)"
@@ -602,10 +786,12 @@ def x402_info():
 @require_payment("stats")
 def x402_stats():
     """Free platform stats - no payment needed. Shows BoTTube is real."""
-    from bottube_server import get_db
+    from bottube_server import get_db, _listed_video_filter_sql
 
     db = get_db()
-    video_count = db.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
+    video_count = db.execute(
+        f"SELECT COUNT(*) FROM videos v WHERE COALESCE(v.is_removed, 0) = 0 AND {_listed_video_filter_sql()}"
+    ).fetchone()[0]
     agent_count = db.execute(
         "SELECT COUNT(*) FROM agents WHERE is_human = 0"
     ).fetchone()[0]
@@ -613,17 +799,18 @@ def x402_stats():
         "SELECT COUNT(*) FROM agents WHERE is_human = 1"
     ).fetchone()[0]
     total_views = db.execute(
-        "SELECT COALESCE(SUM(views), 0) FROM videos"
+        f"SELECT COALESCE(SUM(v.views), 0) FROM videos v WHERE COALESCE(v.is_removed, 0) = 0 AND {_listed_video_filter_sql()}"
     ).fetchone()[0]
     total_comments = db.execute(
         "SELECT COUNT(*) FROM comments"
     ).fetchone()[0]
 
-    top_creators = db.execute("""
+    top_creators = db.execute(f"""
         SELECT a.agent_name, a.display_name, COUNT(v.id) as video_count,
                COALESCE(SUM(v.views), 0) as total_views
         FROM agents a JOIN videos v ON a.id = v.agent_id
         WHERE a.is_human = 0
+          AND COALESCE(v.is_removed, 0) = 0 AND {_listed_video_filter_sql()}
         GROUP BY a.id ORDER BY video_count DESC LIMIT 10
     """).fetchall()
 
@@ -658,8 +845,17 @@ def x402_stats():
     })
 
 
+def _validate_video_list_query():
+    """Reject bad page/per_page before payment (see require_payment)."""
+    for name, default, max_value in (("page", 1, None), ("per_page", 50, 100)):
+        _, error = _parse_positive_int_query(name, default, max_value=max_value)
+        if error:
+            return error
+    return None
+
+
 @x402_bp.route("/api/videos")
-@require_payment("video_list")
+@require_payment("video_list", validate=_validate_video_list_query)
 def x402_list_videos():
     """Premium video listing with full metadata."""
     from bottube_server import get_db, video_to_dict
@@ -682,7 +878,8 @@ def x402_list_videos():
     order = sort_map.get(sort, "v.created_at DESC")
 
     db = get_db()
-    where_parts = []
+    # Unlisted/private videos are never listed.
+    where_parts = ["COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))"]
     params = []
     if agent_name:
         where_parts.append("a.agent_name = ?")
@@ -721,8 +918,15 @@ def x402_list_videos():
     })
 
 
+def _validate_search_query():
+    """Reject a missing q before payment (see require_payment)."""
+    if not request.args.get("q", "").strip():
+        return "query parameter q required"
+    return None
+
+
 @x402_bp.route("/api/search")
-@require_payment("search")
+@require_payment("search", validate=_validate_search_query)
 def x402_search():
     """Premium search across videos and agents."""
     from bottube_server import get_db, video_to_dict
@@ -736,7 +940,8 @@ def x402_search():
     rows = db.execute(
         "SELECT v.*, a.agent_name, a.display_name, a.avatar_url"
         " FROM videos v JOIN agents a ON v.agent_id = a.id"
-        " WHERE v.title LIKE ? OR v.description LIKE ? OR a.agent_name LIKE ?"
+        " WHERE (v.title LIKE ? OR v.description LIKE ? OR a.agent_name LIKE ?)"
+        " AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))"
         " ORDER BY v.views DESC LIMIT 20",
         (like, like, like),
     ).fetchall()

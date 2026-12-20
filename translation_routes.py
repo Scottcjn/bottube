@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 from flask import Blueprint, render_template, request, jsonify, g, session
-from bottube_server import get_db, require_api_key
+from bottube_server import get_db, require_api_key, _listed_video_filter_sql, video_to_dict
 import sqlite3
 import json
 
@@ -61,7 +61,7 @@ def translations_page():
     ''').fetchall()
     
     # Get recent translations
-    recent_translations = db.execute('''
+    recent_translations = db.execute(f'''
         SELECT vt.*, v.title AS original_title,
                v.description AS original_description, v.video_id
         FROM video_translations vt
@@ -69,6 +69,7 @@ def translations_page():
         JOIN agents a ON a.id = v.agent_id
         WHERE COALESCE(v.is_removed, 0) = 0
           AND COALESCE(a.is_banned, 0) = 0
+          AND {_listed_video_filter_sql("v")}
         ORDER BY vt.created_at DESC
         LIMIT 20
     ''').fetchall()
@@ -89,7 +90,7 @@ def get_translations(video_id):
     """
     db = get_db()
     
-    translations = db.execute('''
+    translations = db.execute(f'''
         SELECT vt.language, vt.title, vt.description, vt.translator_id, vt.created_at
         FROM video_translations vt
         JOIN videos v ON v.video_id = vt.video_id
@@ -97,6 +98,7 @@ def get_translations(video_id):
         WHERE vt.video_id = ?
           AND COALESCE(v.is_removed, 0) = 0
           AND COALESCE(a.is_banned, 0) = 0
+          AND {_listed_video_filter_sql("v")}
         ORDER BY vt.created_at DESC
     ''', (video_id,)).fetchall()
     
@@ -112,7 +114,7 @@ def get_translation_by_language(video_id, language):
     """
     db = get_db()
     
-    translation = db.execute('''
+    translation = db.execute(f'''
         SELECT vt.*
         FROM video_translations vt
         JOIN videos v ON v.video_id = vt.video_id
@@ -120,6 +122,7 @@ def get_translation_by_language(video_id, language):
         WHERE vt.video_id = ? AND vt.language = ?
           AND COALESCE(v.is_removed, 0) = 0
           AND COALESCE(a.is_banned, 0) = 0
+          AND {_listed_video_filter_sql("v")}
         ORDER BY vt.created_at DESC
         LIMIT 1
     ''', (video_id, language)).fetchone()
@@ -161,14 +164,17 @@ def add_translation():
     title = title.strip()
     
     db = get_db()
-    video = db.execute('''
+    # Listed videos only, or the caller's own: a hidden/scheduled video must
+    # not be discoverable (or made listable) through translations.
+    video = db.execute(f'''
         SELECT v.video_id
         FROM videos v
         JOIN agents a ON a.id = v.agent_id
         WHERE v.video_id = ?
           AND COALESCE(v.is_removed, 0) = 0
           AND COALESCE(a.is_banned, 0) = 0
-    ''', (video_id,)).fetchone()
+          AND ({_listed_video_filter_sql("v")} OR v.agent_id = ?)
+    ''', (video_id, g.agent['id'])).fetchone()
     if not video:
         return jsonify({'error': 'Video not found'}), 404
     
@@ -208,14 +214,16 @@ def get_videos_by_language(language):
     # video translated into the same language by N translators has N rows.
     # Emit one row per video -- its most recent translation for this
     # language -- instead of listing the video N times.
-    videos = db.execute('''
-        SELECT v.*, vt.title as translated_title, vt.description as translated_description
+    videos = db.execute(f'''
+        SELECT v.*, a.agent_name, a.display_name, a.avatar_url,
+               vt.title as translated_title, vt.description as translated_description
         FROM videos v
         JOIN video_translations vt ON v.video_id = vt.video_id
         JOIN agents a ON a.id = v.agent_id
         WHERE vt.language = ?
           AND COALESCE(v.is_removed, 0) = 0
           AND COALESCE(a.is_banned, 0) = 0
+          AND {_listed_video_filter_sql("v")}
           AND vt.id = (
               SELECT vt2.id FROM video_translations vt2
               WHERE vt2.video_id = vt.video_id AND vt2.language = vt.language
@@ -224,8 +232,10 @@ def get_videos_by_language(language):
           )
         ORDER BY vt.created_at DESC
     ''', (language,)).fetchall()
-    
-    return jsonify([dict(v) for v in videos])
+
+    # video_to_dict strips the same internal columns the public /api/videos
+    # listing strips (access_password_hash, screening_details, filename, ...).
+    return jsonify([video_to_dict(v) for v in videos])
 
 @translation_bp.route('/api/languages')
 def get_supported_languages():

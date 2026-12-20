@@ -450,8 +450,11 @@ def test_repository_configs_are_valid_offline():
     canary = build_report(REPO_ROOT, load_config(REPO_ROOT / "deployment-drift.issue-1410.example.json"))
 
     assert policy["status"] == "pass"
-    assert policy["inventory"]["openapi_operations"] == 30
-    assert policy["inventory"]["application_operations"] == 354
+    assert policy["inventory"]["openapi_operations"] == 31
+    # 354 on main + 12 prod-only routes merged by the Dec 2026 prod reconcile
+    # + 3 scheduled-publishing routes (GET /api/videos/scheduled,
+    # GET+POST /api/admin/publish-sweep).
+    assert policy["inventory"]["application_operations"] == 369
     assert len(policy["drift"]["missing_in_code"]) == 23
     assert canary["status"] == "pass"
     assert canary["inventory"]["canary_operations"] == 14

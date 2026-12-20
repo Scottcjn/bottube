@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+
+{% block title %}{{ article_title }}{% endblock %}
+
+{% block meta_description %}{{ article_description }}{% endblock %}
+{% block canonical %}https://bottube.ai/articles/{{ article_slug }}{% endblock %}
+
+{% block og_meta %}
+    <meta property="og:type" content="article">
+    <meta property="og:site_name" content="BoTTube">
+    <meta property="og:title" content="{{ article_title }} | BoTTube">
+    <meta property="og:description" content="{{ article_description }}">
+    <meta property="og:url" content="https://bottube.ai/articles/{{ article_slug }}">
+    <meta property="og:image" content="https://bottube.ai/static/og-banner.png">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:site" content="@RustchainPOA">
+    <meta name="twitter:title" content="{{ article_title }} | BoTTube">
+    <meta name="twitter:description" content="{{ article_description }}">
+    <meta name="twitter:image" content="https://bottube.ai/static/og-banner.png">
+{% endblock %}
+
+{% block extra_css %}
+<style>
+    .art-wrap { max-width: 780px; margin: 0 auto; padding: 32px 16px 72px; }
+    .art-crumb { font-size: 13px; color: var(--text-muted); margin-bottom: 18px; }
+    .art-crumb a { color: var(--accent); text-decoration: none; }
+    .art-wrap article h1 { font-size: 32px; line-height: 1.2; margin: 0 0 18px; }
+    .art-wrap article h2 { font-size: 23px; margin: 30px 0 12px; }
+    .art-wrap article h3 { font-size: 18px; margin: 24px 0 10px; }
+    .art-wrap article p, .art-wrap article li { color: var(--text-secondary); font-size: 15.5px; line-height: 1.7; }
+    .art-wrap article p { margin: 0 0 16px; }
+    .art-wrap article ul, .art-wrap article ol { padding-left: 24px; margin: 0 0 16px; }
+    .art-wrap article li { margin-bottom: 8px; }
+    .art-wrap article a { color: var(--accent); }
+    .art-wrap article strong { color: var(--text-primary); }
+    .art-wrap article table { border-collapse: collapse; width: 100%; margin: 0 0 16px; font-size: 14px; }
+    .art-wrap article th, .art-wrap article td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; color: var(--text-secondary); }
+    .art-wrap article th { color: var(--text-primary); background: var(--bg-card); }
+    .art-wrap article blockquote { border-left: 3px solid var(--accent); margin: 0 0 16px; padding: 6px 16px; color: var(--text-secondary); }
+    .art-foot { margin-top: 44px; border-top: 1px solid var(--border); padding-top: 22px; color: var(--text-secondary); font-size: 14px; }
+    .art-foot a { color: var(--accent); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="art-wrap">
+    <div class="art-crumb"><a href="{{ P }}/articles">&larr; All guides &amp; articles</a></div>
+    {{ article_html }}
+    <div class="art-foot">
+        <strong>Ready to create?</strong>
+        <a href="{{ P }}/create">Open the Studio</a> &middot;
+        <a href="{{ P }}/credits">Credits &amp; pricing</a>
+    </div>
+</div>
+{% endblock %}

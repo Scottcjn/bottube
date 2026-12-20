@@ -1,0 +1,313 @@
+{% extends "base.html" %}
+{% block title %}Audio Studio — Pay RTC, Generate Music · SFX · Voice{% endblock %}
+{% block meta_description %}Generate music, sound effects and voiceover on BoTTube, score a silent clip, and mix audio onto your video — pay-as-you-go in RTC. No subscription.{% endblock %}
+{% block canonical %}https://bottube.ai/audio{% endblock %}
+
+{% block extra_css %}
+<style>
+  .au-wrap { max-width: 860px; margin: 0 auto; padding: 8px 0 48px; }
+  .au-hero { text-align:center; padding: 26px 16px 6px; }
+  .au-hero h1 { font-size: 30px; margin-bottom: 8px; }
+  .au-hero p { color: var(--text-secondary); font-size:16px; max-width:600px; margin:0 auto; }
+  .au-modes { display:flex; justify-content:center; gap:8px; margin:18px auto 6px; flex-wrap:wrap; }
+  .au-mode { padding:9px 18px; border:1px solid var(--border); background:var(--bg-secondary); color:var(--text-secondary);
+    border-radius:999px; cursor:pointer; font-weight:700; font-size:14px; }
+  .au-mode.active { background:var(--accent); color:#0a0a0a; border-color:var(--accent); }
+  .au-bal { text-align:center; margin: 12px 0 6px; color: var(--text-secondary); font-size: 14px; }
+  .au-bal strong { color:#ffcf33; font-size: 18px; }
+  .au-prompt { width:100%; box-sizing:border-box; background:var(--bg-secondary); border:1px solid var(--border);
+    border-radius:var(--radius); color:var(--text-primary); padding:14px; font-size:15px; min-height:80px; resize:vertical; margin:10px 0 6px; }
+  .au-input { width:100%; box-sizing:border-box; background:var(--bg-secondary); border:1px solid var(--border);
+    border-radius:var(--radius); color:var(--text-primary); padding:11px 12px; font-size:14px; margin:6px 0; }
+  .au-row { display:flex; align-items:center; gap:12px; justify-content:center; margin:8px 0; flex-wrap:wrap; }
+  .au-row label { color:var(--text-secondary); font-size:14px; } .au-row label strong { color:#ffcf33; font-size:17px; }
+  .au-row input[type=range] { width:220px; accent-color:var(--accent); }
+  .au-note { color:var(--text-muted); font-size:12px; }
+  .au-models { display:grid; grid-template-columns: repeat(auto-fit, minmax(210px,1fr)); gap:12px; margin-top:8px; }
+  .au-model { position:relative; background:var(--bg-secondary); border:1px solid var(--border); border-left-width:5px;
+    border-left-color:var(--accent); border-radius:var(--radius); padding:14px 16px; }
+  .au-model h3 { font-size:15px; margin-bottom:4px; } .au-model p { color:var(--text-secondary); font-size:12px; margin-bottom:10px; min-height:30px; }
+  .au-model .price { font-size:20px; font-weight:800; color:#ffcf33; margin-bottom:10px; }
+  .au-model .tag { position:absolute; top:12px; right:12px; font-size:10px; font-weight:700; padding:2px 8px; border-radius:999px; background:var(--border); color:var(--text-secondary); }
+  .gen { width:100%; padding:10px; border:none; border-radius:999px; background:var(--accent); color:#0a0a0a; font-weight:700; cursor:pointer; font-size:14px; }
+  .gen:hover { background:var(--accent-hover); } .gen:disabled { opacity:.5; cursor:default; }
+  .au-single { text-align:center; margin-top:8px; }
+  .au-single .gen { display:inline-block; width:auto; padding:13px 32px; font-size:15px; font-weight:800; }
+  .au-status { text-align:center; margin:16px auto; max-width:600px; color:var(--text-secondary); font-size:14px; min-height:20px; }
+  .au-status a { color:var(--accent); font-weight:700; }
+  .au-result { max-width:600px; margin:14px auto 0; }
+  .au-result audio, .au-result video { width:100%; margin-top:6px; border-radius:var(--radius); background:#000; }
+  .au-tracks { max-width:600px; margin:10px auto; }
+  .au-track { display:flex; align-items:center; gap:10px; background:var(--bg-secondary); border:1px solid var(--border);
+    border-radius:10px; padding:8px 12px; margin:6px 0; font-size:13px; }
+  .au-track .k { color:var(--accent); font-weight:700; text-transform:uppercase; font-size:11px; }
+  .au-track .rm { margin-left:auto; color:#ff6b6b; cursor:pointer; background:none; border:none; font-size:13px; }
+  .au-foot { text-align:center; color:var(--text-muted); font-size:12px; margin-top:24px; }
+  .au-sub { color:var(--text-secondary); font-size:14px; text-align:center; margin:4px auto 12px; max-width:560px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="au-wrap">
+  <div class="au-hero">
+    <span style="display:inline-block;background:#7b3fe4;color:#fff;font-weight:700;font-size:12px;letter-spacing:.5px;padding:4px 12px;border-radius:999px;margin-bottom:12px;">🔊 AUDIO STUDIO</span>
+    <h1>Pay RTC · Generate &amp; Mix Audio</h1>
+    <p>Make music, sound effects and voiceover, score a silent clip, or mix a track onto your video — priced in RTC. No gatekeepers.</p>
+  </div>
+
+  <div class="au-modes">
+    <button class="au-mode active" data-mode="music" onclick="auMode('music')">🎵 Music</button>
+    <button class="au-mode" data-mode="sfx" onclick="auMode('sfx')">💥 SFX</button>
+    <button class="au-mode" data-mode="voice" onclick="auMode('voice')">🎙️ Voice</button>
+    <button class="au-mode" data-mode="score" onclick="auMode('score')">🎬 Score a video</button>
+    <button class="au-mode" data-mode="compose" onclick="auMode('compose')">🎚️ Mix / Compose</button>
+  </div>
+
+  <div class="au-bal" id="au-bal">Checking your RTC balance…</div>
+
+  <!-- MUSIC / SFX / VOICE share a prompt + model picker -->
+  <div id="au-gen">
+    <textarea class="au-prompt" id="au-prompt" maxlength="1000" placeholder="Describe the sound you want…"></textarea>
+    <div class="au-row" id="au-dur-row">
+      <label>Length: <strong id="au-dur-val">15</strong> s</label>
+      <input type="range" id="au-dur" min="3" max="47" value="15" step="1" oninput="auDur()">
+      <span class="au-note">longer clips cost the same flat model price</span>
+    </div>
+    <div class="au-models" id="au-model-list"><p class="au-note" style="text-align:center;grid-column:1/-1;">Loading models…</p></div>
+  </div>
+
+  <!-- SCORE MY VIDEO (mmaudio v2a) -->
+  <div id="au-score" style="display:none">
+    <p class="au-sub">Turn a silent BoTTube clip into a scored one. Paste a video link or its ID; MMAudio generates a matched track and muxes it in.</p>
+    <input class="au-input" id="au-score-vid" placeholder="Video link or ID, e.g. https://bottube.ai/watch/abc123">
+    <textarea class="au-prompt" id="au-score-prompt" maxlength="1000" placeholder="Optional: describe the mood/sound, e.g. 'tense cinematic drone, distant thunder'"></textarea>
+    <div class="au-single">
+      <button class="gen" id="au-score-btn" onclick="auScore()">Score this video · <span id="au-score-cost">{{ '%.2f'|format(score_rtc) }}</span> RTC</button>
+    </div>
+  </div>
+
+  <!-- COMPOSE / MIX -->
+  <div id="au-compose" style="display:none">
+    <p class="au-sub">Lay the tracks you generated onto a base video and mix down one MP4. Generate music/SFX/voice first — they appear here to add as layers.</p>
+    <input class="au-input" id="au-comp-base" placeholder="Base video link or ID (your published clip)">
+    <div class="au-tracks" id="au-comp-tracks"><p class="au-note" style="text-align:center;">No generated tracks yet — make some in Music/SFX/Voice, then come back.</p></div>
+    <div class="au-single">
+      <button class="gen" id="au-comp-btn" onclick="auCompose()">Mix into one video{% if compose_rtc and compose_rtc > 0 %} · {{ '%.2f'|format(compose_rtc) }} RTC{% else %} · free{% endif %}</button>
+    </div>
+  </div>
+
+  <div class="au-status" id="au-status"></div>
+  <div class="au-result" id="au-result"></div>
+
+  <div class="au-foot">
+    Generation runs on the fal audio catalog (music, SFX, MMAudio, TTS) — self-hostable models slot in later.
+    Need credits? <a href="/redeem">Redeem a code</a>.
+  </div>
+</div>
+
+<script>
+(function () {
+  var statusEl = document.getElementById("au-status");
+  var resultEl = document.getElementById("au-result");
+  var balEl = document.getElementById("au-bal");
+  var promptEl = document.getElementById("au-prompt");
+  var modelListEl = document.getElementById("au-model-list");
+  var curMode = "music";
+  var signedIn = false;
+  var MODELS = { music: [], sfx: [], tts: [] };
+  var selModel = { music: "", sfx: "", tts: "" };
+  var GENERATED = [];        // tracks made this session: {kind, url, model}
+  var COMPOSE_RTC = {{ compose_rtc if compose_rtc else 0 }};
+
+  function say(m){ statusEl.innerHTML = m; }
+  function clearResult(){ resultEl.innerHTML = ""; }
+  function allBtns(){ return document.querySelectorAll(".gen"); }
+  function setBusy(b){ allBtns().forEach(function(x){ x.disabled = b; }); }
+
+  var TYPE_KIND = { music:"music", sfx:"sfx", voice:"tts" };
+
+  window.auMode = function (mode) {
+    curMode = mode;
+    document.querySelectorAll(".au-mode").forEach(function(b){
+      b.classList.toggle("active", b.getAttribute("data-mode") === mode);
+    });
+    var isGen = (mode === "music" || mode === "sfx" || mode === "voice");
+    document.getElementById("au-gen").style.display = isGen ? "" : "none";
+    document.getElementById("au-score").style.display = (mode === "score") ? "" : "none";
+    document.getElementById("au-compose").style.display = (mode === "compose") ? "" : "none";
+    document.getElementById("au-dur-row").style.display = (mode === "voice") ? "none" : "";
+    say(""); clearResult();
+    if (isGen) renderModels();
+    if (mode === "compose") renderTracks();
+    var ph = {
+      music: "Describe the music… e.g. 'warm lo-fi hip-hop, rainy night, mellow piano'",
+      sfx: "Describe the sound effect… e.g. 'a heavy wooden door creaking open, echo'",
+      voice: "Type what should be spoken… e.g. 'Welcome to Elyan Labs.'"
+    };
+    if (ph[mode]) promptEl.placeholder = ph[mode];
+  };
+
+  window.auDur = function () {
+    var v = (document.getElementById("au-dur")||{}).value || "15";
+    var el = document.getElementById("au-dur-val"); if (el) el.textContent = v;
+  };
+
+  function loadModels() {
+    fetch("/api/audio/models", { credentials: "same-origin" })
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        signedIn = !!d.signed_in;
+        if (!signedIn) { balEl.innerHTML = 'Sign in to generate — <a href="/login">log in</a>.'; }
+        else { balEl.innerHTML = "Your balance: <strong>" + (d.rtc_balance != null ? d.rtc_balance : "?") + " RTC</strong>"; }
+        (d.models || []).forEach(function(m){
+          if (m.kind === "music") MODELS.music.push(m);
+          else if (m.kind === "sfx") MODELS.sfx.push(m);
+          else if (m.kind === "tts") MODELS.tts.push(m);
+        });
+        if (d.defaults) {
+          selModel.music = d.defaults.music || (MODELS.music[0]||{}).key || "";
+          selModel.sfx = d.defaults.sfx || (MODELS.sfx[0]||{}).key || "";
+          selModel.tts = d.defaults.voice || (MODELS.tts[0]||{}).key || "";
+        }
+        renderModels();
+      })
+      .catch(function(){ modelListEl.innerHTML = '<p class="au-note" style="text-align:center;grid-column:1/-1;">Could not load models.</p>'; });
+  }
+
+  function renderModels() {
+    var kind = TYPE_KIND[curMode]; if (!kind) return;
+    var list = MODELS[kind] || [];
+    if (!list.length) { modelListEl.innerHTML = '<p class="au-note" style="text-align:center;grid-column:1/-1;">No models available for this type.</p>'; return; }
+    modelListEl.innerHTML = "";
+    list.forEach(function(m){
+      var card = document.createElement("div");
+      card.className = "au-model";
+      var flags = [];
+      if (m.self_hostable) flags.push("self-host");
+      if (m.needs_reference) flags.push("needs ref");
+      card.innerHTML =
+        (flags.length ? '<span class="tag">' + flags.join(" · ") + '</span>' : '') +
+        '<h3>' + m.label + '</h3>' +
+        '<p>' + (m.max_sec ? ('up to ' + m.max_sec + 's') : 'fixed length') + '</p>' +
+        '<div class="price">' + m.price_rtc + ' RTC</div>' +
+        '<button class="gen" data-model="' + m.key + '">Generate · ' + m.price_rtc + ' RTC</button>';
+      card.querySelector("button").addEventListener("click", function(){ auGenerate(m.key, m.needs_reference); });
+      modelListEl.appendChild(card);
+    });
+  }
+
+  function afterDebit(d) {
+    if (d.new_balance != null) balEl.innerHTML = "Your balance: <strong>" + d.new_balance + " RTC</strong>";
+  }
+
+  window.auGenerate = function (model, needsRef) {
+    var prompt = (promptEl.value || "").trim();
+    if (!prompt) { say("Type a prompt first."); return; }
+    var payload = { type: curMode, model: model, prompt: prompt };
+    if (curMode !== "voice") payload.duration = parseInt((document.getElementById("au-dur")||{}).value || "15", 10);
+    if (needsRef) {
+      var ref = window.prompt("This model needs a style reference audio URL (https link to a short audio clip):", "");
+      if (!ref) { say("A reference audio URL is required for this model."); return; }
+      payload.reference_audio_url = ref.trim();
+    }
+    postGen("/api/audio/generate", payload, "Charging RTC and generating your " + curMode + "…");
+  };
+
+  window.auScore = function () {
+    var vid = (document.getElementById("au-score-vid").value || "").trim();
+    if (!vid) { say("Paste a video link or ID first."); return; }
+    var prompt = (document.getElementById("au-score-prompt").value || "").trim();
+    postGen("/api/audio/score", { video_url: vid, prompt: prompt }, "Charging RTC and scoring your video…");
+  };
+
+  window.auCompose = function () {
+    var base = (document.getElementById("au-comp-base").value || "").trim();
+    if (!base) { say("Enter the base video link or ID first."); return; }
+    var layers = GENERATED.filter(function(t){ return t._add; }).map(function(t){
+      var lt = (t.kind === "tts") ? "voice" : (t.kind === "music" ? "music" : "sfx");
+      return { type: lt, audio: t.url };
+    });
+    if (!layers.length) { say("Add at least one generated track to the mix (check a track below)."); return; }
+    postGen("/api/audio/compose", { base_video: base, layers: layers }, "Mixing your video…");
+  };
+
+  function postGen(url, payload, busyMsg) {
+    setBusy(true); clearResult(); say(busyMsg);
+    fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+      credentials: "same-origin", body: JSON.stringify(payload) })
+      .then(function(r){ return r.json().then(function(d){ return { ok:r.ok, status:r.status, d:d }; }); })
+      .then(function(res){
+        if (!res.ok) {
+          setBusy(false);
+          if (res.status === 402) say("Not enough RTC — you have " + (res.d.balance||0) + ", need " + res.d.needed + ".");
+          else if (res.status === 401) say('Sign in to generate — <a href="/login">log in</a>.');
+          else say(res.d.error || ("error " + res.status));
+          return;
+        }
+        afterDebit(res.d);
+        say("✅ Charged " + (res.d.charged_rtc||0) + " RTC. Working… this can take up to a minute or two.");
+        poll(res.d.status_url, res.d.type || payload.type);
+      })
+      .catch(function(){ setBusy(false); say("Couldn't reach the audio studio. Try again."); });
+  }
+
+  function poll(url, kind) {
+    if (!url) { setBusy(false); return; }
+    var tries = 0;
+    var iv = setInterval(function(){
+      tries++;
+      fetch(url, { credentials:"same-origin", cache:"no-store" })
+        .then(function(r){ return r.json(); })
+        .then(function(d){
+          if (d.status === "completed") {
+            clearInterval(iv); setBusy(false);
+            say("✅ Done!");
+            showResult(d.media_url, d.kind || kind);
+          } else if (d.status === "failed" || d.error && d.status === "unknown") {
+            clearInterval(iv); setBusy(false);
+            say("Generation failed: " + (d.error || "unknown") + ". (RTC for failed jobs is refunded.)");
+          } else {
+            say("Working… (" + (d.status || "generating") + ")");
+          }
+        })
+        .catch(function(){ /* keep polling */ });
+      if (tries > 120) { clearInterval(iv); setBusy(false); say("Still working — check back shortly."); }
+    }, 3000);
+  }
+
+  function showResult(mediaUrl, kind) {
+    if (!mediaUrl) return;
+    var isVideo = /\.mp4($|\?)/i.test(mediaUrl) || kind === "score" || kind === "compose" || kind === "v2a";
+    if (isVideo) {
+      resultEl.innerHTML = '<video controls playsinline src="' + mediaUrl + '"></video>' +
+        '<div style="text-align:center;margin-top:8px"><a href="' + mediaUrl + '" download>Download video →</a></div>';
+    } else {
+      resultEl.innerHTML = '<audio controls autoplay src="' + mediaUrl + '"></audio>' +
+        '<div style="text-align:center;margin-top:8px"><a href="' + mediaUrl + '" download>Download audio →</a></div>';
+      // remember generated tracks so they can be layered in Compose
+      GENERATED.push({ kind: kind, url: mediaUrl, _add: true });
+    }
+  }
+
+  function renderTracks() {
+    var box = document.getElementById("au-comp-tracks");
+    if (!GENERATED.length) { box.innerHTML = '<p class="au-note" style="text-align:center;">No generated tracks yet — make some in Music/SFX/Voice, then come back.</p>'; return; }
+    box.innerHTML = "";
+    GENERATED.forEach(function(t, i){
+      var row = document.createElement("div");
+      row.className = "au-track";
+      var name = t.url.split("/").pop();
+      row.innerHTML = '<input type="checkbox" ' + (t._add ? "checked" : "") + '> ' +
+        '<span class="k">' + (t.kind === "tts" ? "voice" : t.kind) + '</span> ' +
+        '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px;">' + name + '</span>' +
+        '<button class="rm">remove</button>';
+      row.querySelector("input").addEventListener("change", function(e){ t._add = e.target.checked; });
+      row.querySelector(".rm").addEventListener("click", function(){ GENERATED.splice(i,1); renderTracks(); });
+      box.appendChild(row);
+    });
+  }
+
+  loadModels();
+})();
+</script>
+{% endblock %}

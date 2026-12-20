@@ -18,7 +18,10 @@ STATIC_DIR = ROOT / "bottube_static"
 TEMPLATES = ROOT / "bottube_templates"
 CHECKED = ("activity_feed.html", "discover.html", "news_article.html")
 
-STATIC_REF = re.compile(r"""(?:/static/|https?://bottube\.ai/static/)([^"'`\s()?#]+)""")
+# A path ends at a quote, space, bracket, query/fragment, or a Jinja tag ("{%"),
+# so host-branded refs like "/static/favicon.ico{% endif %}" resolve to the file.
+# Comments that mention "/static/*.js" are not file references.
+STATIC_REF = re.compile(r"""(?:/static/|https?://bottube\.ai/static/)([^"'`\s()?#{}*]+)""")
 
 
 def _refs(name: str) -> list[str]:

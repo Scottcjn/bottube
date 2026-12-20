@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a new green BoTTube main every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target

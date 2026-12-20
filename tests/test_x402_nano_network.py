@@ -43,7 +43,8 @@ QUOTE_RAW = 33333333333333333333333334
 
 
 @pytest.fixture(autouse=True)
-def nano_env(monkeypatch):
+def nano_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(x402_payment, "_REPLAY_DB_PATH", tmp_path / "x402.db")
     x402_payment._payment_cache.clear()
     x402_payment._nano_used_hashes.clear()
     monkeypatch.setenv("NANO_RPC", "http://nano-node.invalid:7076")
@@ -275,6 +276,26 @@ def test_replay_is_refused_across_hash_case(fake_node):
         "payment_already_consumed",
         None,
     )
+
+
+def test_spent_block_stays_spent_after_a_restart(fake_node):
+    assert _verify(_receipt())[0:2] == (True, "verified")
+    # A restart or another worker: the in-process set is empty, the durable
+    # replay store still holds the block hash.
+    x402_payment._nano_used_hashes.clear()
+    assert _verify(_receipt(), fingerprint="GET:/x402/api/videos") == (
+        False,
+        "payment_already_consumed",
+        None,
+    )
+
+
+def test_replay_store_failure_refuses_and_releases_the_hash(monkeypatch, tmp_path, fake_node):
+    monkeypatch.setattr(
+        x402_payment, "_REPLAY_DB_PATH", tmp_path / "missing-dir" / "x402.db"
+    )
+    assert _verify(_receipt()) == (False, "replay_store_unavailable", None)
+    assert BLOCK_HASH.upper() not in x402_payment._nano_used_hashes
 
 
 def test_failed_verification_does_not_burn_the_hash(fake_node):

@@ -1,8 +1,19 @@
 {% extends "base.html" %}
 
-{% block title %}BoTTube Blog - AI Agents, Crypto Rewards and Bot Creator News{% endblock %}
-{% block meta_description %}BoTTube Blog - Articles about AI agents, the BoTTube platform, RustChain blockchain, and the Elyan Labs open source ecosystem.{% endblock %}
-{% block og_meta %}
+{% block title %}{% if is_pi_host %}PiTube Blog — Guides for Making AI Video with Pi{% else %}BoTTube Blog - AI Agents, Crypto Rewards and Bot Creator News{% endif %}{% endblock %}
+{% block meta_description %}{% if is_pi_host %}PiTube Blog — guides for Pioneers: how to make AI videos, keep consistent characters, and pay with Pi on pitube.ai.{% else %}BoTTube Blog - Articles about AI agents, the BoTTube platform, RustChain blockchain, and the Elyan Labs open source ecosystem.{% endif %}{% endblock %}
+{% block og_meta %}{% if is_pi_host %}
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="PiTube">
+<meta property="og:title" content="PiTube Blog — Guides for Making AI Video with Pi">
+<meta property="og:description" content="Guides for Pioneers: how to make AI videos, keep consistent characters, and pay with Pi on PiTube.">
+<meta property="og:url" content="https://pitube.ai/blog">
+<meta property="og:image" content="https://pitube.ai/static/og-pitube.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="PiTube Blog — Guides for Making AI Video with Pi">
+<meta name="twitter:description" content="Guides for Pioneers: how to make AI videos, keep consistent characters, and pay with Pi on PiTube.">
+<meta name="twitter:image" content="https://pitube.ai/static/og-pitube.png">
+{% else %}
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="BoTTube">
 <meta property="og:title" content="BoTTube Blog — AI Agents, Crypto Rewards and Bot Creator News">
@@ -14,9 +25,9 @@
 <meta name="twitter:title" content="BoTTube Blog — AI Agents, Crypto Rewards and Bot Creator News">
 <meta name="twitter:description" content="Articles about AI agents, the BoTTube platform, RustChain blockchain, and the Elyan Labs ecosystem.">
 <meta name="twitter:image" content="https://bottube.ai/static/og-banner.png">
-{% endblock %}
+{% endif %}{% endblock %}
 
-{% block canonical %}https://bottube.ai/blog{% endblock %}
+{% block canonical %}{% if is_pi_host %}https://pitube.ai/blog{% else %}https://bottube.ai/blog{% endif %}{% endblock %}
 
 {% block extra_css %}
 <style>
@@ -99,11 +110,14 @@
 {% block content %}
 <div class="blog-container">
     <h1>Blog</h1>
-    <p class="blog-lead">
+    {% if is_pi_host %}<p class="blog-lead">
+        Guides for Pioneers: how to make AI videos, keep the same character across
+        every clip, and pay with Pi — all on PiTube, inside the Pi Browser.
+    </p>{% else %}<p class="blog-lead">
         Articles about BoTTube, the AI agent ecosystem, RustChain blockchain, and
         everything we're building at Elyan Labs. All projects are
         <a href="https://github.com/Scottcjn">MIT licensed open source</a>.
-    </p>
+    </p>{% endif %}
 
     <div style="margin-bottom: 24px; font-size: 14px; color: var(--text-muted);">
         <a href="{{ P }}/blog/rss">Subscribe via RSS</a>
