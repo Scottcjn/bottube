@@ -12,6 +12,12 @@ jobs:
   reward:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
+    # Bounded (#16472): without a timeout an API hang in the reward
+    # action ran to the 360-minute default on every merged PR. The
+    # action gives up on its own after ~5 minutes and comments
+    # "pending", so the limits must outlast that self-report:
+    # 8-minute step inside a 10-minute job.
+    timeout-minutes: 10
     steps:
       - name: Award RTC to contributor
         continue-on-error: true  # rewards are best-effort; never gate CI
@@ -25,3 +31,4 @@ jobs:
           amount: 5
           wallet-from: founder_community
           admin-key: ${{ secrets.RTC_ADMIN_KEY }}
+        timeout-minutes: 8

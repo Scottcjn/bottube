@@ -45,6 +45,27 @@ jobs:
     # job limit and blaming the caller.
     timeout-minutes: 15
     steps:
+      - name: Runner boot marker
+        # First step of every job (#16472): no boot marker in the log
+        # means the runner never booted (platform side).
+        run: |
+          echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+        timeout-minutes: 1
+      - name: Preflight BoTTube reachability
+        # Fail fast with an infrastructure message if the instance is
+        # unreachable, instead of hanging per video until the step
+        # timeout and blaming the caller's provenance (#16472).
+        env:
+          BOTTUBE_BASE: ${{ inputs.bottube_base }}
+        run: |
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$BOTTUBE_BASE" 2>/dev/null || true)
+          code=${code:-000}
+          if [ "$code" = "000" ]; then
+            echo "::error::BoTTube instance $BOTTUBE_BASE unreachable (network/infrastructure). Verification was not run; this is not a provenance failure."
+            exit 1
+          fi
+          echo "BoTTube instance reachable (HTTP $code)."
+        timeout-minutes: 2
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -53,12 +74,26 @@ jobs:
 
       - name: Install bottube-verify
         run: |
-          python -m pip install --upgrade pip --timeout 30
-          # Install from the repo until the PyPI publish lands. Pinned to
-          # the v0.4.0 tag so a malicious branch tip can't change verifier
-          # logic mid-build.
-          pip install --timeout 30 "git+https://github.com/Scottcjn/bottube@v0.4.0-verifier#egg=bottube-verify" || \
-            pip install --timeout 30 "git+https://github.com/Scottcjn/bottube@main#egg=bottube-verify"
+          # Retry the whole install on transient index/network failures
+          # (this reusable workflow runs in caller repos, so the retry
+          # loop is inline rather than .github/scripts/pip_install.py).
+          install_verifier() {
+            python -m pip install --upgrade pip --timeout 30 --retries 5 || return 1
+            # Install from the repo until the PyPI publish lands. Pinned to
+            # the v0.4.0 tag so a malicious branch tip can't change verifier
+            # logic mid-build.
+            pip install --timeout 30 --retries 5 "git+https://github.com/Scottcjn/bottube@v0.4.0-verifier#egg=bottube-verify" || \
+              pip install --timeout 30 --retries 5 "git+https://github.com/Scottcjn/bottube@main#egg=bottube-verify"
+          }
+          for attempt in 1 2 3; do
+            if install_verifier; then break; fi
+            if [ "$attempt" = "3" ]; then
+              echo "::error::verifier install failed after 3 attempts (package index/network infrastructure, not the caller)"
+              exit 1
+            fi
+            echo "::warning::verifier install attempt $attempt failed; retrying in 10s"
+            sleep 10
+          done
         timeout-minutes: 10
 
       - name: Run verifier on each video
@@ -78,7 +113,16 @@ jobs:
             if [ "${{ inputs.check_asset }}" = "true" ]; then
               ARGS="$ARGS --check-asset --asset-max-mb ${{ inputs.asset_max_mb }}"
             fi
-            if ! bottube-verify $ARGS; then
+            # Per-video bound: a hung fetch is an infrastructure
+            # timeout, reported distinctly from a provenance failure.
+            set +e
+            timeout 180 bottube-verify $ARGS
+            rc=$?
+            set -e
+            if [ "$rc" = "124" ]; then
+              echo "::error::TIMEOUT on $vid after 180s (network/infrastructure stall, not a provenance failure)"
+              FAILED=$((FAILED + 1))
+            elif [ "$rc" != "0" ]; then
               echo "::error::FAIL on $vid"
               FAILED=$((FAILED + 1))
             fi

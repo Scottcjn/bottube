@@ -22,6 +22,14 @@ jobs:
     # outage that never ran any step).
     timeout-minutes: 5
     steps:
+      - name: Runner boot marker
+        # First step of every job (#16472): if a job log has no boot
+        # marker, the runner never booted (platform side). If it does,
+        # later failures are attributable to steps below.
+        run: |
+          echo "::notice::runner-booted $(date -u +%FT%TZ) job=${{ github.job }} run=${{ github.run_id }} attempt=${{ github.run_attempt }}"
+        timeout-minutes: 1
+
       - uses: actions/labeler@v5
         with:
           repo-token: "${{ secrets.GITHUB_TOKEN }}"
