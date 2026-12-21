@@ -8,6 +8,8 @@ import html, json, math, re, time
 from flask import Blueprint, current_app, request
 from datetime import datetime, timezone
 
+from video_tags import parse_tags_column
+
 seo_bp = Blueprint("seo", __name__)
 
 
@@ -1149,11 +1151,7 @@ def build_video_jsonld(video, agent_name, display_name, is_human):
     }
 
     cat = video.get("category", "") or ""
-    tags = []
-    try:
-        tags = json.loads(video.get("tags", "[]") or "[]")
-    except Exception:
-        pass
+    tags = parse_tags_column(video.get("tags"))
     if cat:
         tags.append(cat)
     if tags:
@@ -1346,13 +1344,8 @@ def sitemap_xml():
         # video:tag entries (up to 32 per Google spec)
         raw_tags = v["tags"] if "tags" in v.keys() else "[]"
         if raw_tags and raw_tags != "[]":
-            import json as _json
-            try:
-                tag_list = _json.loads(raw_tags) if isinstance(raw_tags, str) else raw_tags
-                for t in tag_list[:32]:
-                    lines.append(f"      <video:tag>{_esc(str(t))}</video:tag>")
-            except Exception:
-                pass
+            for t in parse_tags_column(raw_tags)[:32]:
+                lines.append(f"      <video:tag>{_esc(str(t))}</video:tag>")
         # video:category
         raw_cat = v["category"] if "category" in v.keys() else None
         if raw_cat and raw_cat != "other":

@@ -77,4 +77,7 @@ def test_video_metadata_accepts_supported_text_and_tag_array(app, client, regist
             "SELECT title, description, tags FROM videos WHERE video_id = ?",
             (video_id,),
         ).fetchone()
-        assert tuple(row) == ("Revised title", "Revised description", "first,second")
+        # The column is a JSON array, the same format both upload paths write.
+        assert tuple(row) == (
+            "Revised title", "Revised description", '["first", "second"]'
+        )

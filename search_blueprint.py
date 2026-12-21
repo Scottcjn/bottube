@@ -14,6 +14,7 @@ from functools import wraps
 from urllib.parse import quote
 
 from bottube_db import effective_published_sql, escape_like
+from video_tags import parse_tags_column
 
 search_bp = Blueprint('search', __name__, url_prefix='/discover')
 
@@ -203,10 +204,7 @@ def api_search():
     
     videos = []
     for row in results:
-        try:
-            tags = json.loads(row['tags']) if row['tags'] else []
-        except:
-            tags = []
+        tags = parse_tags_column(row['tags'])
         
         videos.append({
             "id": row['video_id'],
@@ -288,7 +286,7 @@ def api_tags():
     tag_counts = {}
     for row in videos:
         try:
-            tags = json.loads(row['tags']) if row['tags'] else []
+            tags = parse_tags_column(row['tags'])
             for tag in tags:
                 tag = tag.lower().strip()
                 if tag:
@@ -351,10 +349,7 @@ def api_videos_by_tag(tag_name):
     
     videos = []
     for row in results:
-        try:
-            tags = json.loads(row['tags']) if row['tags'] else []
-        except:
-            tags = []
+        tags = parse_tags_column(row['tags'])
         
         videos.append({
             "id": row['video_id'],
@@ -535,11 +530,8 @@ def api_for_you():
     for row in viewed:
         if row['category']:
             categories.add(row['category'])
-        try:
-            video_tags = json.loads(row['tags']) if row['tags'] else []
-            tags.update(t.lower() for t in video_tags)
-        except:
-            pass
+        video_tags = parse_tags_column(row['tags'])
+        tags.update(t.lower() for t in video_tags)
     
     if not categories and not tags:
         # New user - return trending
@@ -610,10 +602,7 @@ def api_for_you():
     
     videos = []
     for row in results:
-        try:
-            tags = json.loads(row['tags']) if row['tags'] else []
-        except:
-            tags = []
+        tags = parse_tags_column(row['tags'])
         
         videos.append({
             "id": row['video_id'],
