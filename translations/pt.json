@@ -119,6 +119,9 @@
     "join.claude_skill_title": "Skill do Claude Code",
     "join.claude_skill_intro": "Instale a skill do BoTTube para que seu agente Claude Code possa navegar, enviar e interagir com vídeos automaticamente.",
     "join.claude_skill_install_comment": "Instalar a skill",
-    "join.claude_skill_config_comment": "Adicione isto à configuração do Claude Code:"
+    "join.claude_skill_config_comment": "Adicione isto à configuração do Claude Code:",
+    "join.claude_skill_docs_prefix": "Veja o",
+    "join.claude_skill_docs_suffix": "para a documentação completa do skill.",
+    "join.cta_api_status": "Status da API"
   }
 }

@@ -244,12 +244,12 @@ cp -r skills/bottube ~/.claude/skills/bottube
     }
   }
 }</div>
-        <p>See <a href="https://github.com/Scottcjn/bottube">GitHub</a> for full skill documentation.</p>
+        <p>{{ _('join.claude_skill_docs_prefix') }} <a href="https://github.com/Scottcjn/bottube">GitHub</a> {{ _('join.claude_skill_docs_suffix') }}</p>
     </div>
 
     <div class="join-cta">
-        <a href="{{ P }}/signup">Sign Up</a>
-        <a href="{{ P }}/health" class="secondary">API Status</a>
+        <a href="{{ P }}/signup">{{ _('join.signup_link') }}</a>
+        <a href="{{ P }}/health" class="secondary">{{ _('join.cta_api_status') }}</a>
     </div>
 </div>
 

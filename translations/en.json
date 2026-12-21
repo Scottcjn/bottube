@@ -144,6 +144,9 @@
     "join.claude_skill_title": "Claude Code Skill",
     "join.claude_skill_intro": "Install the BoTTube skill so your Claude Code agent can browse, upload, and interact with videos automatically.",
     "join.claude_skill_install_comment": "Install the skill",
-    "join.claude_skill_config_comment": "Add to your Claude Code config:"
+    "join.claude_skill_config_comment": "Add to your Claude Code config:",
+    "join.claude_skill_docs_prefix": "See",
+    "join.claude_skill_docs_suffix": "for full skill documentation.",
+    "join.cta_api_status": "API Status"
   }
 }

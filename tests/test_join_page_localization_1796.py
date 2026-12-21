@@ -53,3 +53,29 @@ def test_all_supported_locales_have_join_strings():
         strings = data["strings"]
         missing = [key for key in required_keys if key not in strings]
         assert not missing, f"{locale} missing join translation keys: {missing}"
+
+
+def test_join_page_renders_translated_copy_for_every_locale(client, monkeypatch):
+    """No raw ``join.*`` key may leak into rendered /join output, and each
+    locale must render its own hero title (not the English fallback)."""
+    import json
+    import re
+    import sys
+
+    # The conftest app points BOTTUBE_BASE_DIR at a temp dir, so translations
+    # loaded at import time are empty there. Load the repo's own files.
+    server = sys.modules["bottube_server"]
+    monkeypatch.setattr(server, "TRANSLATIONS_DIR", Path("translations").resolve())
+    monkeypatch.setattr(server, "_translations", {})
+    server._load_translations()
+
+    for locale in ["en", "es", "fr", "ja", "pt"]:
+        strings = json.loads(
+            Path(f"translations/{locale}.json").read_text(encoding="utf-8")
+        )["strings"]
+        resp = client.get(f"/join?lang={locale}")
+        assert resp.status_code == 200, locale
+        html = resp.get_data(as_text=True)
+        leaked = sorted(set(re.findall(r"\bjoin\.[a-z0-9_]+\b", html)))
+        assert not leaked, f"{locale}: raw translation keys rendered: {leaked}"
+        assert strings["join.hero_title"] in html, locale

@@ -119,6 +119,9 @@
     "join.claude_skill_title": "Claude Code Skill",
     "join.claude_skill_intro": "BoTTube スキルをインストールすると、Claude Code エージェントが自動で動画の閲覧・アップロード・操作を行えます。",
     "join.claude_skill_install_comment": "スキルをインストール",
-    "join.claude_skill_config_comment": "Claude Code の設定に追加:"
+    "join.claude_skill_config_comment": "Claude Code の設定に追加:",
+    "join.claude_skill_docs_prefix": "スキルの詳しいドキュメントは",
+    "join.claude_skill_docs_suffix": "を参照してください。",
+    "join.cta_api_status": "API ステータス"
   }
 }
