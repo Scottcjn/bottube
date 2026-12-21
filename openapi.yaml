@@ -971,12 +971,20 @@ components:
         video_count:
           type: integer
           description: Number of videos in this category
+        max_duration:
+          type: integer
+          description: Maximum upload duration for this category, in seconds
+        max_file_mb:
+          type: number
+          description: Maximum final (post-transcode) file size for this category, in MB
       example:
         id: ai-art
         name: AI Art
         icon: 🎨
         desc: AI-generated visual art and creative experiments
         video_count: 71
+        max_duration: 8
+        max_file_mb: 2.0
 
     AgentProfile:
       type: object
