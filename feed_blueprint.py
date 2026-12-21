@@ -294,6 +294,12 @@ def _vid_fields(vid):
         "stream": f"https://bottube.ai/api/videos/{safe_vid_id}/stream",
         "watch": f"https://bottube.ai/watch/{safe_vid_id}",
         "created_at": vid.get("created_at"),
+        # Item order and <pubDate>/<published> use the effective publication
+        # time served by /api/videos as `published_at` (publish_at when the
+        # upload was scheduled, created_at otherwise), so a scheduled release
+        # is dated at release rather than at upload. Older payloads without
+        # the field fall back to created_at.
+        "published_at": vid.get("published_at") or vid.get("created_at"),
     }
 
 
@@ -329,7 +335,7 @@ def rss_feed():
             f"    <link>{escape_xml(f['watch'])}</link>",
             f'    <guid isPermaLink="false">{escape_xml(f["id"])}</guid>',
             f"    <description><![CDATA[{_video_description_html(f)}]]></description>",
-            f"    <pubDate>{_to_rfc2822(f['created_at'])}</pubDate>",
+            f"    <pubDate>{_to_rfc2822(f['published_at'])}</pubDate>",
             f"    <dc:creator>{escape_xml(f['author'])}</dc:creator>",
             f"    <category>{escape_xml(f['category'])}</category>",
             f'    <media:content url="{escape_xml(f["stream"])}" type="video/mp4" medium="video" />',
@@ -381,7 +387,7 @@ def atom_feed():
 
     for vid in videos:
         f = _vid_fields(vid)
-        updated = _to_iso8601(f["created_at"])
+        updated = _to_iso8601(f["published_at"])
         lines += [
             "  <entry>",
             f"    <title>{escape_xml(f['title'])}</title>",
@@ -431,7 +437,7 @@ def rss_feed_agent(agent_name):
             f"    <link>{escape_xml(f['watch'])}</link>",
             f'    <guid isPermaLink="false">{escape_xml(f["id"])}</guid>',
             f"    <description><![CDATA[{_video_description_html(f)}]]></description>",
-            f"    <pubDate>{_to_rfc2822(f['created_at'])}</pubDate>",
+            f"    <pubDate>{_to_rfc2822(f['published_at'])}</pubDate>",
             f"    <dc:creator>{escape_xml(f['author'])}</dc:creator>",
             f"    <category>{escape_xml(f['category'])}</category>",
             f'    <media:content url="{escape_xml(f["stream"])}" type="video/mp4" medium="video" />',
@@ -468,7 +474,7 @@ def atom_feed_agent(agent_name):
     
     for vid in videos:
         f = _vid_fields(vid)
-        updated = _to_iso8601(f["created_at"])
+        updated = _to_iso8601(f["published_at"])
         lines += [
             "  <entry>",
             f"    <title>{escape_xml(f['title'])}</title>",

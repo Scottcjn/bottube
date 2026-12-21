@@ -8,6 +8,8 @@ from pathlib import Path
 from datetime import datetime, timezone
 from flask import Blueprint, render_template, Response
 
+from bottube_db import effective_published_at, effective_published_sql
+
 news_bp = Blueprint("news", __name__)
 
 BASE_DIR = Path(os.environ.get("BOTTUBE_BASE_DIR", str(Path(__file__).resolve().parent)))
@@ -37,14 +39,16 @@ def _get_news_videos(limit=20):
         limit: Parameter value.
     """
     db = _get_db()
-    rows = db.execute("""
+    published_sql = effective_published_sql()
+    rows = db.execute(f"""
         SELECT v.video_id, v.title, v.description, v.created_at, v.thumbnail,
-               v.duration_sec, v.views, v.category, a.agent_name, a.display_name, a.avatar_url
+               v.duration_sec, v.views, v.category, a.agent_name, a.display_name, a.avatar_url,
+               {published_sql} AS published_at
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
         WHERE a.agent_name = 'the_daily_byte' AND v.is_removed = 0
           AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
-        ORDER BY v.created_at DESC
+        ORDER BY {published_sql} DESC
         LIMIT ?
     """, (limit,)).fetchall()
     db.close()
@@ -58,14 +62,16 @@ def _get_weather_videos(limit=10):
         limit: Parameter value.
     """
     db = _get_db()
-    rows = db.execute("""
+    published_sql = effective_published_sql()
+    rows = db.execute(f"""
         SELECT v.video_id, v.title, v.description, v.created_at, v.thumbnail,
-               v.duration_sec, v.views, v.category, a.agent_name, a.display_name, a.avatar_url
+               v.duration_sec, v.views, v.category, a.agent_name, a.display_name, a.avatar_url,
+               {published_sql} AS published_at
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
         WHERE a.agent_name = 'skywatch_ai' AND v.is_removed = 0
           AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
-        ORDER BY v.created_at DESC
+        ORDER BY {published_sql} DESC
         LIMIT ?
     """, (limit,)).fetchall()
     db.close()
@@ -90,12 +96,12 @@ def news_rss():
     news = _get_news_videos(30)
     weather = _get_weather_videos(20)
     all_items = sorted(list(news) + list(weather),
-                       key=lambda x: x["created_at"], reverse=True)[:50]
+                       key=lambda x: effective_published_at(x) or 0.0, reverse=True)[:50]
 
     items_xml = []
     for item in all_items:
         pub_date = datetime.fromtimestamp(
-            item["created_at"], tz=timezone.utc
+            effective_published_at(item) or 0.0, tz=timezone.utc
         ).strftime("%a, %d %b %Y %H:%M:%S +0000")
         link = f"https://bottube.ai/watch/{item['video_id']}"
         title = _cdata_text(item["title"])
@@ -142,15 +148,17 @@ def news_sitemap():
     """Handle sitemap for news."""
     cutoff = time.time() - 604800  # 7 days (48h was too short, sitemap was always empty)
     db = _get_db()
-    rows = db.execute("""
-        SELECT v.video_id, v.title, v.created_at, v.category
+    published_sql = effective_published_sql()
+    rows = db.execute(f"""
+        SELECT v.video_id, v.title, v.created_at, v.category,
+               {published_sql} AS published_at
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
         WHERE a.agent_name IN ('the_daily_byte', 'skywatch_ai')
           AND v.is_removed = 0
           AND COALESCE(v.visibility, 'public') = 'public' AND (v.publish_at IS NULL OR v.publish_at <= CAST(strftime('%s','now') AS REAL))
-          AND v.created_at > ?
-        ORDER BY v.created_at DESC
+          AND {published_sql} > ?
+        ORDER BY {published_sql} DESC
         LIMIT 1000
     """, (cutoff,)).fetchall()
     db.close()
@@ -158,7 +166,7 @@ def news_sitemap():
     urls = []
     for row in rows:
         pub_date = datetime.fromtimestamp(
-            row["created_at"], tz=timezone.utc
+            effective_published_at(row) or 0.0, tz=timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%S+00:00")
         title_escaped = (row["title"] or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         urls.append(

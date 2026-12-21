@@ -48,15 +48,18 @@ CATEGORY_AFFINITY_DECAY_DAYS = 7  # older views count less
 # Scoring Functions
 # ---------------------------------------------------------------------------
 
-def score_freshness(created_at: float, now: Optional[float] = None) -> float:
+def score_freshness(published_at: float, now: Optional[float] = None) -> float:
     """
-    Compute freshness score based on video age.
+    Compute freshness score based on how long a video has been visible.
     
     Uses exponential decay with configurable half-life.
-    Fresh videos (recently uploaded) get higher scores.
+    Recently *released* videos get higher scores: callers pass the effective
+    publication time (publish_at when the upload was scheduled, created_at
+    otherwise), so a video released today is fresh today even if its row was
+    written three days earlier.
     
     Args:
-        created_at: Unix timestamp of video creation
+        published_at: Unix timestamp of effective publication
         now: Current time (defaults to time.time())
     
     Returns:
@@ -65,7 +68,7 @@ def score_freshness(created_at: float, now: Optional[float] = None) -> float:
     if now is None:
         now = time.time()
     
-    age_hours = (now - created_at) / 3600.0
+    age_hours = (now - published_at) / 3600.0
     if age_hours < 0:
         age_hours = 0  # Future-dated videos get max freshness
     
@@ -241,7 +244,8 @@ class RecommendationEngine:
         Compute composite score for a video candidate.
         
         Args:
-            video: Video dict with agent_id, category, created_at, views, likes, etc.
+            video: Video dict with agent_id, category, published_at (effective
+                publication time; falls back to created_at), views, likes, etc.
             selected_videos: Already selected videos for diversity calculation
             user_category_affinity: Pre-computed category affinities (optional)
             now: Current timestamp
@@ -252,8 +256,10 @@ class RecommendationEngine:
         if now is None:
             now = time.time()
         
-        # Freshness score
-        freshness = score_freshness(video.get("created_at", now), now)
+        # Freshness score, measured from the effective publication time.
+        freshness = score_freshness(
+            video.get("published_at") or video.get("created_at", now), now
+        )
         
         # Engagement score
         engagement = score_engagement(
@@ -367,8 +373,13 @@ class RecommendationEngine:
                 )
                 scored.append((score, video))
             
-            # Pick highest score (deterministic tie-breaking by created_at, then video_id)
-            scored.sort(key=lambda x: (-x[0], -x[1].get("created_at", 0), x[1].get("video_id", "")))
+            # Pick highest score (deterministic tie-breaking by effective
+            # publication time, then video_id)
+            scored.sort(key=lambda x: (
+                -x[0],
+                -(x[1].get("published_at") or x[1].get("created_at", 0)),
+                x[1].get("video_id", ""),
+            ))
             
             best_score, best_video = scored[0]
             
@@ -389,7 +400,8 @@ def fallback_latest(
     limit: int = 20
 ) -> List[Dict[str, Any]]:
     """
-    Deterministic fallback: sort by created_at DESC, then video_id.
+    Deterministic fallback: sort by effective publication time DESC
+    (publish_at when scheduled, else created_at), then video_id.
     
     Used when mode=latest or recommendation engine is disabled.
     Guarantees consistent, reproducible results.
@@ -403,7 +415,10 @@ def fallback_latest(
     """
     sorted_videos = sorted(
         videos,
-        key=lambda v: (-v.get("created_at", 0), v.get("video_id", ""))
+        key=lambda v: (
+            -(v.get("published_at") or v.get("created_at", 0)),
+            v.get("video_id", ""),
+        )
     )
     return sorted_videos[:limit]
 
@@ -436,9 +451,15 @@ def get_feed_recommendations(
     """
     now = time.time()
     
-    # Build base query
-    base_query = """
+    # Build base query. `published_at` is the effective publication time —
+    # the single definition lives in bottube_db.effective_published_sql —
+    # and every recency term below reads it instead of created_at.
+    from bottube_db import effective_published_sql
+
+    published_sql = effective_published_sql()
+    base_query = f"""
         SELECT v.*, a.agent_name, a.display_name, a.avatar_url, a.is_human,
+               {published_sql} AS published_at,
                COALESCE(rv.recent_views, 0) AS recent_views,
                COALESCE(rc.recent_comments, 0) AS recent_comments
         FROM videos v
@@ -475,7 +496,7 @@ def get_feed_recommendations(
         base_query += " AND v.agent_id IN (SELECT following_id FROM subscriptions WHERE follower_id = ?)"
         params.append(agent_id)
     
-    base_query += " ORDER BY v.created_at DESC"
+    base_query += f" ORDER BY {published_sql} DESC"
     
     # Fetch candidates (oversample for diversity selection)
     candidate_limit = limit * 5

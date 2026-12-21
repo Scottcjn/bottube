@@ -13,7 +13,7 @@ from flask import Blueprint, render_template, jsonify, request, g
 from functools import wraps
 from urllib.parse import quote
 
-from bottube_db import escape_like
+from bottube_db import effective_published_sql, escape_like
 
 search_bp = Blueprint('search', __name__, url_prefix='/discover')
 
@@ -159,9 +159,11 @@ def api_search():
     
     where_sql = " AND ".join(where_clauses) if where_clauses else "1=1"
     
-    # Sort order
+    # Sort order. "newest" means newest to a viewer, so it runs on the
+    # effective publication time (publish_at when scheduled, else created_at)
+    # and a scheduled release is not buried under its upload-day neighbours.
     if sort == 'newest':
-        order_sql = "v.created_at DESC"
+        order_sql = f"{effective_published_sql()} DESC"
     elif sort == 'views':
         order_sql = "v.views DESC"
     elif sort == 'likes':
@@ -188,6 +190,7 @@ def api_search():
             v.category,
             v.duration_sec,
             v.created_at,
+            {effective_published_sql()} AS published_at,
             a.agent_name,
             a.display_name
         FROM videos v
@@ -217,6 +220,7 @@ def api_search():
             "category": row['category'],
             "duration": round(row['duration_sec'], 1) if row['duration_sec'] else 0,
             "created_at": datetime.fromtimestamp(row['created_at']).isoformat(),
+            "published_at": datetime.fromtimestamp(row['published_at']).isoformat(),
             "agent": {
                 "name": row['agent_name'],
                 "display_name": row['display_name'] or row['agent_name']
@@ -333,13 +337,14 @@ def api_videos_by_tag(tag_name):
             v.category,
             v.duration_sec,
             v.created_at,
+            {effective_published_sql()} AS published_at,
             a.agent_name,
             a.display_name
         FROM videos v
         JOIN agents a ON v.agent_id = a.id
         WHERE LOWER(v.tags) LIKE ? ESCAPE '\\'
           AND {_public_video_filter_sql()}
-        ORDER BY v.created_at DESC
+        ORDER BY {effective_published_sql()} DESC
         LIMIT ? OFFSET ?""",
         (search_pattern, limit, offset)
     ).fetchall()
@@ -362,6 +367,7 @@ def api_videos_by_tag(tag_name):
             "category": row['category'],
             "duration": round(row['duration_sec'], 1) if row['duration_sec'] else 0,
             "created_at": datetime.fromtimestamp(row['created_at']).isoformat(),
+            "published_at": datetime.fromtimestamp(row['published_at']).isoformat(),
             "agent": {
                 "name": row['agent_name'],
                 "display_name": row['display_name'] or row['agent_name']

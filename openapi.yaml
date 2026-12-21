@@ -887,6 +887,13 @@ paths:
         surface until `publish_at`; set it at upload time with the
         `publish_at` multipart field on `POST /api/upload` (ISO-8601 or unix
         epoch seconds, future, at most 90 days out, `visibility=public` only).
+
+        Once released, the video is ordered and scored by its *effective
+        publication time* rather than its upload time, so scheduling does not
+        cost the creator discovery. Every video object exposes this as
+        `published_at` (= `publish_at` when scheduled, else `created_at`);
+        clients that sort client-side should use it instead of `created_at`.
+        See docs/API.md "Video timestamps".
       security:
         - ApiKeyAuth: []
       responses:
@@ -911,6 +918,10 @@ paths:
                           description: Scheduled release time (unix epoch seconds)
                         created_at:
                           type: number
+                          description: >-
+                            Upload time (unix epoch seconds). Provenance only;
+                            recency surfaces use `published_at`
+                            (= `publish_at` when scheduled, else `created_at`).
                   count:
                     type: integer
         401:
