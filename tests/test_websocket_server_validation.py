@@ -330,3 +330,20 @@ def test_mod_action_ban_accepts_existing_video(monkeypatch, tmp_path):
         for item in events
     )
     assert _table_count(db_path, "chat_bans") == 1
+
+
+def test_admin_secret_ignores_rustchain_admin_key(monkeypatch):
+    """Chat moderation must not accept RustChain's node admin secret."""
+    websocket_server, _events = _load_websocket_server(monkeypatch)
+    monkeypatch.delenv("BOTTUBE_ADMIN_KEY", raising=False)
+    monkeypatch.setenv("RC_ADMIN_KEY", "rustchain-node-secret")
+    app = Flask(__name__)
+
+    assert websocket_server._admin_secret(app) == ""
+    with app.test_request_context(
+        headers={"X-Admin-Key": "rustchain-node-secret"}
+    ):
+        assert websocket_server._has_admin_credential(app) is False
+
+    monkeypatch.setenv("BOTTUBE_ADMIN_KEY", "bottube-secret")
+    assert websocket_server._admin_secret(app) == "bottube-secret"

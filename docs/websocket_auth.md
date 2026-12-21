@@ -53,7 +53,8 @@ invalid. Already-canonical video IDs retain their existing behavior.
 mod_action is authorized when the authenticated agent owns the target video.
 An authenticated agent may also present X-Admin-Key matching the same admin
 secret supplied to init_socketio through admin_key, configured as
-CHAT_ADMIN_KEY, or resolved from BOTTUBE_ADMIN_KEY / RC_ADMIN_KEY.
+CHAT_ADMIN_KEY, or resolved from BOTTUBE_ADMIN_KEY. RustChain's RC_ADMIN_KEY is
+never accepted here.
 
 Admin elevation never replaces normal identity authentication. This preserves
 an accountable actor: chat_bans.banned_by is populated from the authenticated

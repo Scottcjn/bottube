@@ -40,7 +40,6 @@ def init_socketio(app, db_path="bottube.db", admin_key=None):
         app.config["CHAT_ADMIN_KEY"] = (
             app.config.get("BOTTUBE_ADMIN_KEY")
             or os.environ.get("BOTTUBE_ADMIN_KEY")
-            or os.environ.get("RC_ADMIN_KEY")
             or ""
         )
     return socketio
@@ -187,7 +186,6 @@ def _admin_secret(app):
         app.config.get("CHAT_ADMIN_KEY")
         or app.config.get("BOTTUBE_ADMIN_KEY")
         or os.environ.get("BOTTUBE_ADMIN_KEY")
-        or os.environ.get("RC_ADMIN_KEY")
         or ""
     )
     return str(value) if value else ""
