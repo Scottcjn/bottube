@@ -1647,7 +1647,19 @@ def inject_is_pi_host():
                     is_pi = True
         except Exception:
             pass
-    return {"is_pi_host": is_pi}
+    return {"is_pi_host": is_pi, "pi_sdk_sandbox": _pi_sdk_sandbox()}
+
+
+def _pi_sdk_sandbox():
+    """Browser Pi SDK environment == backend Pi network. Single source of truth is
+    pi_payments.PI_SANDBOX (env PI_SANDBOX), so the frontend and the API key can
+    never be on different networks. Unimportable module => payments are dead
+    anyway; stay on sandbox so no real-Pi payment can be created."""
+    try:
+        import pi_payments
+        return bool(pi_payments.PI_SANDBOX)
+    except Exception:
+        return True
 
 
 def _req_is_pi_host():
@@ -6638,10 +6650,10 @@ def pi_home(allow_registered_origin=False):
          "pi": _PIP.get(k, {}).get("pi", 0), "enabled": k in _pi_enabled}
         for (k, n, d, b) in _ui
     ]
-    # Keep the browser SDK in the same Testnet environment as PI_SANDBOX and the
-    # configured Testnet API key. A sandbox:false payment is created in Pi's
-    # production app environment and cannot be fetched by this backend (404).
-    sdk_sandbox = True
+    # The browser SDK must be on the same Pi network as the server API key: a
+    # payment created in the other environment cannot be fetched by this backend
+    # (404). Single source of truth is pi_payments.PI_SANDBOX (env PI_SANDBOX).
+    sdk_sandbox = _pi_sdk_sandbox()
     resp = make_response(render_template(
         "pi_home.html",
         pi_tiers=pi_tiers,
