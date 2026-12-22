@@ -1036,62 +1036,35 @@ def _paid_like(owner: int, video_id: str, created_at: float) -> None:
         conn.close()
 
 
-def test_paid_likes_without_a_named_voter_mark_the_video(client):
-    """The conservative policy. A paid like reward names the video, never the
-    voter. On such a video an account that already existed at the last
-    pre-ledger payment gets no reward for the owner; a newer account does."""
-    now = time.time()
-    owner = _insert_agent("owner")
-    _insert_agent("oldvoter", created_at=now - 30 * DAY)
-    _insert_agent("newvoter", created_at=now - 5 * DAY)
-    _insert_video(owner, "likeseed02A")
-    _insert_video(owner, "likeseed03A")
-    _paid_like(owner, "likeseed02A", now - 20 * DAY)
-    _paid_like(owner, "likeseed02A", now - 10 * DAY)   # the last one sets the marker time
-    _rebuild_like_ledger()
-
-    assert _query("SELECT video_id, created_at FROM like_reward_events WHERE voter_id = 0") == [
-        ("likeseed02A", pytest.approx(now - 10 * DAY))
-    ]
-    old = _vote(client, "oldvoter", "likeseed02A", 1)
-    assert old["reward"]["awarded"] is False
-    assert "before the reward ledger existed" in old["reward"]["reasons"][0]
-    # The like itself still counts.
-    assert _scalar("SELECT likes FROM videos WHERE video_id = 'likeseed02A'") == 1
-    # A video with no pre-ledger like payment is not affected.
-    assert _vote(client, "oldvoter", "likeseed03A", 1)["reward"]["awarded"] is True
-    # An account created after the last pre-ledger payment cannot be the
-    # unrecorded voter.
-    assert _vote(client, "newvoter", "likeseed02A", 1)["reward"]["awarded"] is True
-    assert _like_earnings(owner) == 4
-
-
-def test_counts_are_not_used_to_guess_who_was_paid(client):
-    """One paid like and one current like on the same video. The old seed
-    compared the two counts and concluded the payment was the current like's.
-    Nothing says so: the video is marked."""
+def test_paid_likes_without_a_named_voter_do_not_block_other_voters(client):
+    """A paid like reward names the video, never the voter, so it adds nothing
+    to the ledger. Other accounts' first likes on that video still pay; only
+    named voters (current likes, holds) are recorded."""
     now = time.time()
     owner = _insert_agent("owner")
     liker = _insert_agent("liker", created_at=now - 30 * DAY)
-    _insert_agent("other", created_at=now - 30 * DAY)
-    _insert_video(owner, "likeseed04A")
+    _insert_agent("oldvoter", created_at=now - 30 * DAY)
+    _insert_video(owner, "likeseed02A")
     conn = sqlite3.connect(bottube_server.DB_PATH)
     try:
         conn.execute(
-            "INSERT INTO votes (agent_id, video_id, vote, created_at) VALUES (?, 'likeseed04A', 1, ?)",
+            "INSERT INTO votes (agent_id, video_id, vote, created_at) VALUES (?, 'likeseed02A', 1, ?)",
             (liker, now - 10 * DAY),
         )
         conn.commit()
     finally:
         conn.close()
-    _paid_like(owner, "likeseed04A", now - 10 * DAY)
+    _paid_like(owner, "likeseed02A", now - 20 * DAY)
+    _paid_like(owner, "likeseed02A", now - 10 * DAY)
     _rebuild_like_ledger()
 
-    assert _scalar("SELECT COUNT(*) FROM like_reward_events WHERE voter_id = 0") == 1
+    assert _scalar("SELECT COUNT(*) FROM like_reward_events WHERE voter_id = 0") == 0
     assert _scalar(
-        "SELECT COUNT(*) FROM like_reward_events WHERE voter_id = ? AND video_id = 'likeseed04A'", (liker,)
+        "SELECT COUNT(*) FROM like_reward_events WHERE voter_id = ? AND video_id = 'likeseed02A'", (liker,)
     ) == 1
-    assert _vote(client, "other", "likeseed04A", 1)["reward"]["awarded"] is False
+    old = _vote(client, "oldvoter", "likeseed02A", 1)
+    assert old["reward"]["awarded"] is True
+    assert _like_earnings(owner) == 3
 
 
 def test_like_ledger_migration_is_atomic(client, monkeypatch):

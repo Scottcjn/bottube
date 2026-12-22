@@ -2616,11 +2616,6 @@ def close_db(exc):
         db.close()
 
 
-# voter_id used in like_reward_events for "this video had like rewards paid
-# before the ledger existed, and nothing recorded who the voters were".
-LIKE_LEDGER_LEGACY_VOTER = 0
-
-
 # Name of the completion marker (schema_migrations.name) for the one-time
 # like-ledger build. The marker, not the table's existence, says it finished.
 LIKE_LEDGER_MIGRATION = "like_reward_ledger_seed_v1"
@@ -2656,30 +2651,12 @@ def _seed_like_reward_ledger(conn):
       * reward_holds: a held like reward names the voter in event_ref
         ("<video_id>:<voter_id>"), including likes since removed.
 
-    The third source does not name anyone. A paid like reward in ``earnings``
-    records the video and the owner who was paid, never the voter, and if that
-    like was later removed there is no votes row either. Nothing in the
-    database can say whose like it was. Counting does not help: the number of
-    paid rewards on a video and the number of known voters are two different
-    populations (known voters include likes that were held or never paid), so
-    comparing them proves nothing in either direction.
-
-    POLICY (chosen on purpose, conservative): only a voter-specific record
-    establishes who was already rewarded. Where the record is not
-    voter-specific, the uncertainty is resolved against paying twice. Every
-    video that had at least one like reward paid before this ledger existed
-    gets a marker row (voter 0) stamped with the time of the LAST such
-    payment. _like_reward_decision then pays nothing for a like on that video
-    from an account that already existed at that time, because that account
-    could be the unrecorded voter. An account created after that last payment
-    cannot be, and is rewarded normally.
-
-    What that costs an honest user: a video owner whose video already earned
-    a like reward before this migration gets no reward (RTC_REWARD_LIKE_RECEIVED)
-    for first-time likes from accounts older than that video's last
-    pre-migration like payment. Likes from newer accounts, and all likes on
-    videos with no pre-migration like payment, pay as before. The voter loses
-    nothing: like rewards go to the owner. The like itself always counts.
+    A paid like reward in ``earnings`` names only the video and the owner,
+    never the voter, so a like that was paid and later removed before this
+    ledger existed is not recorded. That voter could like the video once more
+    and the owner would be paid 0.001 RTC again, once. That exposure is
+    accepted on purpose: guessing the voter would withhold honest rewards on
+    almost every video (measured: ~118k of ~120k in a prod-sized test set).
     """
     conn.execute(
         """
@@ -2690,17 +2667,6 @@ def _seed_like_reward_ledger(conn):
     conn.executemany(
         "INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at) VALUES (?, ?, ?)",
         _like_hold_voters(conn),
-    )
-    # One grouped pass over earnings; no per-video lookups.
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at)
-        SELECT ?, video_id, MAX(created_at)
-        FROM earnings
-        WHERE reason = 'like_received' AND COALESCE(video_id, '') != ''
-        GROUP BY video_id
-        """,
-        (LIKE_LEDGER_LEGACY_VOTER,),
     )
 
 
@@ -4726,25 +4692,6 @@ def _like_reward_decision(
             "risk_score": 0,
             "reasons": ["like reward already decided for this voter and video"],
         }
-
-    # Videos with like rewards paid before the ledger existed, to voters nobody
-    # recorded. The marker carries the time of the last such payment. A voter
-    # whose account already existed then may be one of them, so their like is
-    # not rewarded; an account created later cannot be. This is the deliberate
-    # conservative policy spelled out in _seed_like_reward_ledger.
-    legacy = db.execute(
-        "SELECT created_at FROM like_reward_events WHERE voter_id = ? AND video_id = ?",
-        (LIKE_LEDGER_LEGACY_VOTER, video_id),
-    ).fetchone()
-    if legacy is not None and voter_id != LIKE_LEDGER_LEGACY_VOTER:
-        voter = db.execute("SELECT created_at FROM agents WHERE id = ?", (voter_id,)).fetchone()
-        if voter is None or float(voter[0] or 0) <= float(legacy[0] or 0):
-            return {
-                "awarded": False,
-                "held": False,
-                "risk_score": 0,
-                "reasons": ["like may have been rewarded before the reward ledger existed"],
-            }
 
     if voter_id == owner_id:
         risk += 100
