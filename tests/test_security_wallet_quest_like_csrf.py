@@ -276,9 +276,46 @@ def _quest_reward(quest_key: str) -> float:
     return next(q["reward_rtc"] for q in bottube_server.DEFAULT_QUESTS if q["quest_key"] == quest_key)
 
 
+def _balance(agent_id: int) -> float:
+    return float(_scalar("SELECT rtc_balance FROM agents WHERE id = ?", (agent_id,)))
+
+
+def _deferred(agent_id: int) -> float:
+    return float(_scalar(
+        "SELECT COALESCE(SUM(amount_total - amount_paid), 0) FROM deferred_rewards WHERE agent_id = ?",
+        (agent_id,),
+    ))
+
+
+def _set_agent(agent_id: int, **columns) -> None:
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        for column, value in columns.items():
+            conn.execute(f"UPDATE agents SET {column} = ? WHERE id = ?", (value, agent_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _age_earnings(agent_id: int, seconds: float) -> None:
+    """Pretend this account's past payouts happened `seconds` ago."""
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.execute(
+            "UPDATE earnings SET created_at = created_at - ? WHERE agent_id = ?", (seconds, agent_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+DAY = 86400
+
+
 def test_new_account_quest_rewards_respect_the_cap(client):
     cap = bottube_server.ANTI_FARM_CONFIG["new_account_reward_cap"]
-    assert _quest_reward("profile_complete") > cap  # the premise of this test
+    expected = _quest_reward("profile_complete") + _quest_reward("first_upload")
+    assert expected > cap  # the premise of this test
     newbie = _insert_agent("newbie", created_at=time.time())
     _complete_profile_and_first_upload(client, "newbie", newbie)
 
@@ -286,41 +323,65 @@ def test_new_account_quest_rewards_respect_the_cap(client):
     assert quests["profile_complete"]["completed"] is True
     assert quests["first_upload"]["completed"] is True
 
-    # Completed, but nothing above the cap was minted.
-    assert _quest_earnings(newbie) == 0
-    assert _scalar("SELECT rtc_balance FROM agents WHERE id = ?", (newbie,)) <= cap
-    assert _scalar(
-        "SELECT COUNT(*) FROM agent_quests WHERE agent_id = ? AND rewarded_at > 0", (newbie,)
-    ) == 0
+    # Only the cap was minted. The rest is held, not lost.
+    assert _balance(newbie) == pytest.approx(cap)
+    assert _quest_earnings(newbie) == pytest.approx(cap)
+    assert _deferred(newbie) == pytest.approx(expected - cap)
 
-    # Asking again while still new does not pay either.
+    # Asking again the same day pays nothing more and defers nothing twice.
     _quest_state(client, "newbie")
-    assert _quest_earnings(newbie) == 0
+    assert _balance(newbie) == pytest.approx(cap)
+    assert _deferred(newbie) == pytest.approx(expected - cap)
+
+    earnings = client.get("/api/agents/me/earnings", headers=_key("newbie")).get_json()
+    assert earnings["deferred_rtc"] == pytest.approx(expected - cap)
 
 
-def test_capped_quest_reward_is_paid_once_the_account_is_established(client):
+def test_waiting_a_day_does_not_release_everything(client):
+    """The #2266 hole: an unverified account that simply waits 24 hours must
+    not get the whole quest table. It drips at the probation cap instead."""
+    cfg = bottube_server.REWARD_TRUST_CONFIG
+    expected = _quest_reward("profile_complete") + _quest_reward("first_upload")
+    sybil = _insert_agent("sybil", created_at=time.time())
+    _complete_profile_and_first_upload(client, "sybil", sybil)
+    _quest_state(client, "sybil")
+    first_day = _balance(sybil)
+
+    # Two days later: past the new-account window, still unverified.
+    _set_agent(sybil, created_at=time.time() - 2 * DAY)
+    _age_earnings(sybil, 2 * DAY)
+    _quest_state(client, "sybil")
+    assert _balance(sybil) == pytest.approx(first_day + cfg["probation_daily_cap"])
+    assert _balance(sybil) < expected
+    # Same day again: the day's room is used up.
+    _quest_state(client, "sybil")
+    assert _balance(sybil) == pytest.approx(first_day + cfg["probation_daily_cap"])
+
+    # Past probation the daily room is larger, still not unlimited.
+    _set_agent(sybil, created_at=time.time() - 10 * DAY)
+    _age_earnings(sybil, 2 * DAY)
+    before = _balance(sybil)
+    _quest_state(client, "sybil")
+    assert _balance(sybil) == pytest.approx(before + cfg["seasoning_daily_cap"])
+    assert _deferred(sybil) > 0
+
+
+def test_deferred_rewards_are_paid_in_full_once_verified(client):
+    """Honest users are paid: a verified account past its first day gets
+    everything that was held, exactly once."""
+    expected = _quest_reward("profile_complete") + _quest_reward("first_upload")
     newbie = _insert_agent("newbie", created_at=time.time())
     _complete_profile_and_first_upload(client, "newbie", newbie)
     _quest_state(client, "newbie")
-    assert _quest_earnings(newbie) == 0
+    assert _balance(newbie) < expected
 
-    # The account ages past the new-account window.
-    conn = sqlite3.connect(bottube_server.DB_PATH)
-    try:
-        conn.execute(
-            "UPDATE agents SET created_at = ? WHERE id = ?",
-            (time.time() - bottube_server.ANTI_FARM_CONFIG["new_account_age_secs"] - 60, newbie),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    expected = _quest_reward("profile_complete") + _quest_reward("first_upload")
+    _set_agent(newbie, created_at=time.time() - 2 * DAY, email_verified=1)
     _quest_state(client, "newbie")
+    assert _balance(newbie) == pytest.approx(expected)
     assert _quest_earnings(newbie) == pytest.approx(expected)
-    # ...and exactly once.
+    assert _deferred(newbie) == 0
     _quest_state(client, "newbie")
-    assert _quest_earnings(newbie) == pytest.approx(expected)
+    assert _balance(newbie) == pytest.approx(expected)
 
 
 def test_established_account_quest_rewards_are_unchanged(client):
@@ -330,9 +391,63 @@ def test_established_account_quest_rewards_are_unchanged(client):
     assert _quest_earnings(veteran) == pytest.approx(
         _quest_reward("profile_complete") + _quest_reward("first_upload")
     )
+    assert _deferred(veteran) == 0
+    assert _scalar("SELECT COUNT(*) FROM earnings WHERE agent_id = ?", (veteran,)) == 2
 
 
-def test_award_rtc_enforces_the_cap_for_rewards_only(client):
+@pytest.mark.parametrize(
+    "columns,age_days,expected_cap",
+    [
+        ({}, 0.5, "first_day"),
+        ({"email_verified": 1}, 0.5, "first_day"),       # day one caps everyone
+        ({}, 3, "probation"),
+        ({}, 10, "seasoning"),
+        ({}, 40, None),                                   # seasoned: no cap
+        ({"email_verified": 1}, 3, None),
+        ({"google_id": "g-123"}, 3, None),
+        ({"pi_uid": "pi-123"}, 3, None),
+        ({"claimed": 1, "x_handle": "anyone"}, 3, "probation"),  # self-asserted: not trust
+        ({"eth_address_verified_at": 5.0}, 3, "probation"),      # keys are free: not trust
+        ({"is_banned": 1, "email_verified": 1}, 40, 0.0),
+    ],
+)
+def test_reward_cap_follows_trust_signals(client, columns, age_days, expected_cap):
+    caps = {
+        "first_day": bottube_server.ANTI_FARM_CONFIG["new_account_reward_cap"],
+        "probation": bottube_server.REWARD_TRUST_CONFIG["probation_daily_cap"],
+        "seasoning": bottube_server.REWARD_TRUST_CONFIG["seasoning_daily_cap"],
+    }
+    agent = _insert_agent("subject", created_at=time.time() - age_days * DAY)
+    _set_agent(agent, **columns)
+    with bottube_server.app.app_context():
+        cap = bottube_server._reward_daily_cap(bottube_server.get_db(), agent)
+    assert cap == caps.get(expected_cap, expected_cap)
+
+
+def test_open_anti_farm_holds_put_a_verified_account_back_under_the_cap(client):
+    agent = _insert_agent("flagged", created_at=time.time() - 40 * DAY)
+    _set_agent(agent, email_verified=1)
+    limit = bottube_server.REWARD_TRUST_CONFIG["risk_hold_limit"]
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        assert bottube_server._reward_daily_cap(db, agent) is None
+        for i in range(limit):
+            db.execute(
+                "INSERT INTO reward_holds (agent_id, event_type, event_ref, amount, status, created_at)"
+                " VALUES (?, 'comment', ?, 0.001, 'pending', ?)",
+                (agent, f"c{i}", time.time()),
+            )
+        db.commit()
+        assert bottube_server._reward_daily_cap(db, agent) == pytest.approx(
+            bottube_server.REWARD_TRUST_CONFIG["probation_daily_cap"]
+        )
+        # Resolved holds no longer count.
+        db.execute("UPDATE reward_holds SET status = 'dismissed' WHERE agent_id = ?", (agent,))
+        db.commit()
+        assert bottube_server._reward_daily_cap(db, agent) is None
+
+
+def test_award_rtc_defers_instead_of_dropping(client):
     cap = bottube_server.ANTI_FARM_CONFIG["new_account_reward_cap"]
     newbie = _insert_agent("newbie", created_at=time.time())
     veteran = _insert_agent("veteran", created_at=OLD)
@@ -341,24 +456,75 @@ def test_award_rtc_enforces_the_cap_for_rewards_only(client):
         db = bottube_server.get_db()
         award = bottube_server.award_rtc
 
-        # Fits under the cap: paid, and the amount is returned.
+        # Fits under the cap: paid in full, and the amount is returned.
         assert award(db, newbie, 0.3, "video_upload", apply_streak_bonus=False) == pytest.approx(0.3)
-        # Would go past the cap: nothing paid, nothing logged.
-        assert award(db, newbie, 0.3, "comment", apply_streak_bonus=False) == 0.0
+        # Goes past the cap: the part that fits is paid, the rest is deferred.
+        assert award(db, newbie, 0.3, "comment", apply_streak_bonus=False) == pytest.approx(cap - 0.3)
+        # Cap used up: nothing paid now, all of it deferred.
         assert award(db, newbie, 5.0, "quest_complete:first_upload") == 0.0
-        # What is left of the cap can still be used.
-        assert award(db, newbie, cap - 0.3, "like_received", apply_streak_bonus=False) == pytest.approx(cap - 0.3)
+        assert award(db, newbie, 0.0001, "video_view", apply_streak_bonus=False) == 0.0
         assert award(db, newbie, 0.0001, "video_view", apply_streak_bonus=False) == 0.0
         # An admin-reviewed release is a person's decision, not an automatic
         # reward: the cap does not apply.
         assert award(db, newbie, 2.0, "comment_reviewed", apply_streak_bonus=False) == pytest.approx(2.0)
-        # Established accounts are never limited.
+        # Accounts with no cap are paid in full.
         assert award(db, veteran, 50.0, "quest_complete:first_upload") == pytest.approx(50.0)
         db.commit()
 
-    assert _scalar("SELECT rtc_balance FROM agents WHERE id = ?", (newbie,)) == pytest.approx(cap + 2.0)
-    assert _scalar("SELECT COUNT(*) FROM earnings WHERE agent_id = ?", (newbie,)) == 3
-    assert _scalar("SELECT rtc_balance FROM agents WHERE id = ?", (veteran,)) == pytest.approx(50.0)
+    assert _balance(newbie) == pytest.approx(cap + 2.0)
+    # Nothing was dropped: paid + deferred = everything that was awarded.
+    assert _deferred(newbie) == pytest.approx(0.3 + 0.3 + 5.0 + 0.0002 - cap)
+    # Small rewards of one kind share one deferred row per day.
+    assert _scalar(
+        "SELECT COUNT(*) FROM deferred_rewards WHERE agent_id = ? AND reason = 'video_view'", (newbie,)
+    ) == 1
+    assert _balance(veteran) == pytest.approx(50.0)
+    assert _deferred(veteran) == 0
+
+
+def test_deferred_rewards_drain_oldest_first(client):
+    newbie = _insert_agent("newbie", created_at=time.time())
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        bottube_server.award_rtc(db, newbie, 0.5, "video_upload", apply_streak_bonus=False)
+        bottube_server.award_rtc(db, newbie, 0.2, "comment", apply_streak_bonus=False)
+        bottube_server.award_rtc(db, newbie, 0.4, "like_received", apply_streak_bonus=False)
+        db.commit()
+    assert _balance(newbie) == pytest.approx(0.5)
+    _age_earnings(newbie, 2 * DAY)
+    _set_agent(newbie, created_at=time.time() - 2 * DAY)
+
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        # A new reward arrives; the older deferred ones are paid before it.
+        paid_now = bottube_server.award_rtc(db, newbie, 0.1, "video_view", apply_streak_bonus=False)
+        db.commit()
+    assert paid_now == 0.0
+    paid = dict(_query(
+        "SELECT reason, amount_paid FROM deferred_rewards WHERE agent_id = ?", (newbie,)
+    ))
+    assert paid["comment"] == pytest.approx(0.2)
+    assert paid["like_received"] == pytest.approx(0.3)
+    assert paid["video_view"] == 0
+    assert _balance(newbie) == pytest.approx(1.0)
+
+
+def test_comment_reward_over_the_cap_is_reported_as_deferred(client):
+    owner = _insert_agent("owner")
+    newbie = _insert_agent("newbie", created_at=time.time())
+    _insert_video(owner, "capcomment1A")
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        bottube_server.award_rtc(db, newbie, 0.5, "video_upload", apply_streak_bonus=False)
+        db.commit()
+        result = bottube_server._comment_reward_decision(
+            db, agent_id=newbie, video_id="capcomment1A", comment_id=1,
+            content="a careful and specific note about the pacing of this build",
+        )
+        db.commit()
+    assert result["awarded"] is False
+    assert result["deferred"] is True
+    assert _deferred(newbie) == pytest.approx(bottube_server.RTC_REWARD_COMMENT)
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +616,104 @@ def test_likes_that_predate_the_ledger_cannot_be_replayed(client):
     _vote(client, "voter", "likereplay5A", 0)
     assert _vote(client, "voter", "likereplay5A", 1)["reward"]["awarded"] is False
     assert _like_earnings(owner) == 0
+
+
+def _rebuild_like_ledger():
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.execute("DROP TABLE like_reward_events")
+        conn.commit()
+    finally:
+        conn.close()
+    bottube_server.init_db()
+
+
+def test_ledger_is_seeded_from_held_like_rewards(client):
+    """A like that was held for review and then removed left no votes row,
+    but its hold names the voter: that pair must not be payable again."""
+    owner = _insert_agent("owner")
+    voter = _insert_agent("voter")
+    _insert_video(owner, "likeseed01A")
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO reward_holds (agent_id, event_type, event_ref, amount, status, created_at)"
+            " VALUES (?, 'like_received', ?, 0.001, 'credited', 5.0)",
+            (owner, f"likeseed01A:{voter}"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _rebuild_like_ledger()
+
+    assert _vote(client, "voter", "likeseed01A", 1)["reward"]["awarded"] is False
+    assert _like_earnings(owner) == 0
+
+
+def test_ledger_is_seeded_from_paid_like_rewards_of_removed_likes(client):
+    """A paid like that was later removed: earnings names the video but not
+    the voter. Accounts that existed then cannot be rewarded on that video;
+    accounts created afterwards can."""
+    owner = _insert_agent("owner")
+    _insert_agent("oldvoter")
+    _insert_video(owner, "likeseed02A")
+    _insert_video(owner, "likeseed03A")
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        # One paid like on 02A with no vote left behind.
+        conn.execute(
+            "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at)"
+            " VALUES (?, 0.001, 'like_received', 'likeseed02A', 5.0)",
+            (owner,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _rebuild_like_ledger()
+    assert _like_earnings(owner) == 1
+
+    assert _vote(client, "oldvoter", "likeseed02A", 1)["reward"]["awarded"] is False
+    # A video with no unexplained payments is not affected.
+    assert _vote(client, "oldvoter", "likeseed03A", 1)["reward"]["awarded"] is True
+    # An account created after the ledger was seeded cannot be the unknown
+    # past voter. (Move the seed time back instead of waiting.)
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.execute(
+            "UPDATE like_reward_events SET created_at = ? WHERE voter_id = 0", (time.time() - 80 * DAY,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _insert_agent("newvoter", created_at=time.time() - 40 * DAY)
+    assert _vote(client, "newvoter", "likeseed02A", 1)["reward"]["awarded"] is True
+    assert _like_earnings(owner) == 3
+
+
+def test_paid_likes_that_still_exist_do_not_mark_the_video(client):
+    """Payments fully explained by current likes leave the video open to
+    first-time voters."""
+    owner = _insert_agent("owner")
+    liker = _insert_agent("liker")
+    _insert_agent("other")
+    _insert_video(owner, "likeseed04A")
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO votes (agent_id, video_id, vote, created_at) VALUES (?, 'likeseed04A', 1, 5.0)",
+            (liker,),
+        )
+        conn.execute(
+            "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at)"
+            " VALUES (?, 0.001, 'like_received', 'likeseed04A', 5.0)",
+            (owner,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _rebuild_like_ledger()
+    assert _scalar("SELECT COUNT(*) FROM like_reward_events WHERE voter_id = 0") == 0
+    assert _vote(client, "other", "likeseed04A", 1)["reward"]["awarded"] is True
 
 
 # ---------------------------------------------------------------------------

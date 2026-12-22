@@ -1463,7 +1463,26 @@ ANTI_FARM_CONFIG = {
     "new_account_age_secs": 86400,         # 24 hours
 }
 
-# Rewards that count toward (and are limited by) the new-account daily cap.
+# Daily reward cap by account standing (#2266). The cap used to be a one-day
+# delay: wait 24 hours and everything paid in full. It now follows trust:
+#   * first day, everyone:                      new_account_reward_cap / day
+#   * verified (email, Google or Pi linked):    no cap after the first day
+#   * not verified, younger than probation:     probation_daily_cap / day
+#   * not verified, younger than seasoning:     seasoning_daily_cap / day
+#   * not verified, older than seasoning:       no cap
+#   * risk_hold_limit or more open anti-farm holds: back to the probation cap
+#   * banned or suspended:                      nothing is paid out
+# A reward over the cap is deferred, not dropped (see deferred_rewards): it is
+# paid oldest-first as the daily room allows, and in full once the cap lifts.
+REWARD_TRUST_CONFIG = {
+    "probation_age_secs": 7 * 86400,
+    "probation_daily_cap": 0.5,
+    "seasoning_age_secs": 30 * 86400,
+    "seasoning_daily_cap": 2.0,
+    "risk_hold_limit": 3,
+}
+
+# Rewards that count toward (and are limited by) the daily reward cap.
 # Purchases, tips, bridge credits and admin-reviewed releases are not rewards
 # and are deliberately absent.
 NEW_ACCOUNT_CAPPED_REWARD_REASONS = ("comment", "video_view", "like_received", "video_upload")
@@ -2556,6 +2575,63 @@ def close_db(exc):
         db.close()
 
 
+# voter_id used in like_reward_events for "this video had like rewards paid
+# before the ledger existed, and nothing recorded who the voters were".
+LIKE_LEDGER_LEGACY_VOTER = 0
+
+
+def _seed_like_reward_ledger(conn):
+    """Fill the like-reward ledger from what the old code left behind.
+
+    Three sources, from most to least precise:
+      * votes: every like that exists right now.
+      * reward_holds: like rewards that were held name the voter in event_ref
+        ("<video_id>:<voter_id>"), including likes since removed.
+      * earnings: a paid like reward names the video but not the voter. Where
+        a video has more paid like rewards than known voters, some paid likes
+        were removed and nobody can say whose they were. Those videos get a
+        marker row (voter 0); _like_reward_decision then refuses the reward to
+        any voter whose account already existed at that moment, because such
+        a voter may be one of the unknown ones.
+    """
+    now = time.time()
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at)
+        SELECT agent_id, video_id, created_at FROM votes WHERE vote = 1
+        """
+    )
+    held = conn.execute(
+        "SELECT event_ref, created_at FROM reward_holds WHERE event_type = 'like_received'"
+    ).fetchall()
+    for event_ref, created_at in held:
+        video_id, sep, voter = str(event_ref or "").rpartition(":")
+        if not sep or not video_id or not voter.isdigit():
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at) VALUES (?, ?, ?)",
+            (int(voter), video_id, float(created_at or now)),
+        )
+    # Only where more like rewards were paid than there are known voters:
+    # those extra payments belong to likes that have since been removed.
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at)
+        SELECT ?, e.video_id, ?
+        FROM (
+            SELECT video_id, COUNT(*) AS paid FROM earnings
+            WHERE reason = 'like_received' AND COALESCE(video_id, '') != ''
+            GROUP BY video_id
+        ) e
+        WHERE e.paid > (
+            SELECT COUNT(*) FROM like_reward_events l
+            WHERE l.video_id = e.video_id AND l.voter_id != ?
+        )
+        """,
+        (LIKE_LEDGER_LEGACY_VOTER, now, LIKE_LEDGER_LEGACY_VOTER),
+    )
+
+
 def init_db():
     """Create tables if they don't exist, and run migrations."""
     conn = sqlite3.connect(str(DB_PATH))
@@ -2637,6 +2713,12 @@ def init_db():
         "eth_address_bound_at": "ALTER TABLE agents ADD COLUMN eth_address_bound_at REAL DEFAULT 0",
         "sol_address_bound_at": "ALTER TABLE agents ADD COLUMN sol_address_bound_at REAL DEFAULT 0",
         "erg_address_bound_at": "ALTER TABLE agents ADD COLUMN erg_address_bound_at REAL DEFAULT 0",
+        # When the account proved it controls the address by signing a
+        # challenge. 0 = never proved. Deposits auto-credit only against a
+        # verified address. (erg stays 0: Ergo signatures cannot be checked.)
+        "eth_address_verified_at": "ALTER TABLE agents ADD COLUMN eth_address_verified_at REAL DEFAULT 0",
+        "sol_address_verified_at": "ALTER TABLE agents ADD COLUMN sol_address_verified_at REAL DEFAULT 0",
+        "erg_address_verified_at": "ALTER TABLE agents ADD COLUMN erg_address_verified_at REAL DEFAULT 0",
     }
     for col, sql in agent_migrations.items():
         if col not in existing_cols:
@@ -2684,12 +2766,57 @@ def init_db():
         """
     )
     if not _had_like_ledger:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at)
-            SELECT agent_id, video_id, created_at FROM votes WHERE vote = 1
-            """
+        _seed_like_reward_ledger(conn)
+
+    # One-time wallet ownership challenges (#2264): one live message per
+    # account and chain, single use, short TTL.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS wallet_bind_challenges (
+            agent_id INTEGER NOT NULL,
+            chain TEXT NOT NULL,
+            address TEXT NOT NULL,
+            nonce TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            PRIMARY KEY (agent_id, chain)
         )
+        """
+    )
+
+    # Rewards held back by the daily reward cap (#2266). One row per account,
+    # reward reason and day; amount_paid grows as the cap lets them out.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS deferred_rewards (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent_id INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            day TEXT NOT NULL,
+            video_id TEXT DEFAULT '',
+            amount_total REAL NOT NULL DEFAULT 0,
+            amount_paid REAL NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE (agent_id, reason, day)
+        )
+        """
+    )
+
+    # Audit trail for deposits a person approved or rejected.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS deposit_review_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chain TEXT NOT NULL,
+            deposit_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            note TEXT DEFAULT '',
+            reviewed_at REAL NOT NULL
+        )
+        """
+    )
 
     # Referral program table
     conn.execute(
@@ -3475,6 +3602,10 @@ def _refresh_agent_quests(
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
 
+    # Pay out whatever the daily reward cap now allows of rewards deferred
+    # earlier (#2266). This is the regular place deferred rewards drain.
+    _release_deferred_rewards(db, agent_id, _reward_room(db, agent_id))
+
     params: list = []
     where = "WHERE is_active = 1"
     if quest_keys:
@@ -3552,19 +3683,24 @@ def _refresh_agent_quests(
                 "SELECT 1 FROM earnings WHERE agent_id = ? AND reason = ? LIMIT 1",
                 (agent_id, reward_reason),
             ).fetchone()
-            # award_rtc pays nothing while the reward would take a new account
-            # past its daily cap (#2266). Leave rewarded_at unset in that case
-            # so the quest pays on a later refresh, once the account has aged
-            # out of the new-account window, instead of being lost.
-            paid = True
+            # award_rtc pays what the account's daily reward cap allows and
+            # defers the rest (#2266), so a quest is "rewarded" once it has
+            # been either paid or deferred; the deferred part pays out later.
             if not already_rewarded:
-                paid = award_rtc(db, agent_id, float(quest["reward_rtc"]), reward_reason) > 0
-            if paid:
-                rewarded_at = now
-                db.execute(
-                    "UPDATE agent_quests SET rewarded_at = ? WHERE agent_id = ? AND quest_key = ?",
-                    (rewarded_at, agent_id, quest["quest_key"]),
-                )
+                try:
+                    already_rewarded = db.execute(
+                        "SELECT 1 FROM deferred_rewards WHERE agent_id = ? AND reason = ? LIMIT 1",
+                        (agent_id, reward_reason),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    already_rewarded = None
+            if not already_rewarded:
+                award_rtc(db, agent_id, float(quest["reward_rtc"]), reward_reason)
+            rewarded_at = now
+            db.execute(
+                "UPDATE agent_quests SET rewarded_at = ? WHERE agent_id = ? AND quest_key = ?",
+                (rewarded_at, agent_id, quest["quest_key"]),
+            )
 
         snapshots.append({
             "quest_key": quest["quest_key"],
@@ -3739,23 +3875,67 @@ def _ping_indexnow(url):
 
 
 def _is_new_account_capped_reward(reason: str) -> bool:
-    """True for reward reasons the new-account daily cap applies to."""
+    """True for reward reasons the daily reward cap applies to."""
     return reason in NEW_ACCOUNT_CAPPED_REWARD_REASONS or reason.startswith(
         NEW_ACCOUNT_CAPPED_REWARD_PREFIXES
     )
 
 
-def _new_account_reward_room(db, agent_id: int) -> Optional[float]:
-    """RTC a new account may still earn in rewards today; None if not new.
+_REWARD_EPSILON = 1e-9
 
-    ``_check_new_account_reward_cap`` has always returned the cap, but every
-    caller threw it away, so it limited nothing (#2266). This turns it into a
-    number ``award_rtc`` can enforce: the cap minus the rewards already paid
-    in the last 24 hours.
+
+def _reward_daily_cap(db, agent_id: int) -> Optional[float]:
+    """Daily automatic-reward cap for this account; None means no cap.
+
+    See REWARD_TRUST_CONFIG for the policy in words. The signals are the ones
+    the platform already records: account age, a verified email, a linked
+    Google or Pi identity, open anti-farm reward holds, and ban/suspension.
+    The X "claimed" flag is not used: it is self-asserted. A verified wallet is
+    not used either: keys are free to make, so it says nothing about sybils.
     """
-    is_new, cap = _check_new_account_reward_cap(db, agent_id)
-    if not is_new:
+    cursor = db.execute("SELECT * FROM agents WHERE id = ?", (agent_id,))
+    row = cursor.fetchone()
+    if row is None:
         return None
+    # Works for sqlite3.Row and plain tuple rows, and for trimmed-down schemas
+    # that lack some of the optional columns.
+    agent = dict(zip((d[0] for d in cursor.description), row))
+
+    if int(agent.get("is_banned") or 0) or int(agent.get("is_suspended") or 0):
+        return 0.0
+
+    now = time.time()
+    age = now - float(agent.get("created_at") or now)
+    first_day_cap = float(ANTI_FARM_CONFIG["new_account_reward_cap"])
+    if age < ANTI_FARM_CONFIG["new_account_age_secs"]:
+        return first_day_cap
+
+    cfg = REWARD_TRUST_CONFIG
+    try:
+        open_risk_holds = int(db.execute(
+            "SELECT COUNT(*) FROM reward_holds WHERE agent_id = ? AND status = 'pending'",
+            (agent_id,),
+        ).fetchone()[0] or 0)
+    except sqlite3.OperationalError:
+        open_risk_holds = 0
+    if open_risk_holds >= cfg["risk_hold_limit"]:
+        return float(cfg["probation_daily_cap"])
+
+    verified = (
+        int(agent.get("email_verified") or 0) == 1
+        or bool((agent.get("google_id") or "").strip())
+        or bool((agent.get("pi_uid") or "").strip())
+    )
+    if verified:
+        return None
+    if age < cfg["probation_age_secs"]:
+        return float(cfg["probation_daily_cap"])
+    if age < cfg["seasoning_age_secs"]:
+        return float(cfg["seasoning_daily_cap"])
+    return None
+
+
+def _capped_rewards_paid_last_day(db, agent_id: int) -> float:
     reason_marks = ",".join("?" for _ in NEW_ACCOUNT_CAPPED_REWARD_REASONS)
     prefix_sql = " OR ".join("reason LIKE ?" for _ in NEW_ACCOUNT_CAPPED_REWARD_PREFIXES)
     earned = db.execute(
@@ -3771,17 +3951,100 @@ def _new_account_reward_room(db, agent_id: int) -> Optional[float]:
             *(f"{prefix}%" for prefix in NEW_ACCOUNT_CAPPED_REWARD_PREFIXES),
         ),
     ).fetchone()[0]
-    return max(0.0, float(cap) - float(earned or 0.0))
+    return float(earned or 0.0)
+
+
+def _reward_room(db, agent_id: int) -> Optional[float]:
+    """RTC this account may still be paid in rewards today; None = no limit."""
+    cap = _reward_daily_cap(db, agent_id)
+    if cap is None:
+        return None
+    return max(0.0, float(cap) - _capped_rewards_paid_last_day(db, agent_id))
+
+
+def _defer_reward(db, agent_id: int, amount: float, reason: str, video_id: str = "") -> None:
+    """Hold a reward the daily cap did not allow, to be paid later."""
+    now = time.time()
+    db.execute(
+        """
+        INSERT INTO deferred_rewards
+            (agent_id, reason, day, video_id, amount_total, amount_paid, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+        ON CONFLICT(agent_id, reason, day) DO UPDATE SET
+            amount_total = amount_total + excluded.amount_total,
+            updated_at = excluded.updated_at
+        """,
+        (agent_id, reason, time.strftime("%Y-%m-%d", time.gmtime(now)), video_id or "",
+         float(amount), now, now),
+    )
+
+
+def _release_deferred_rewards(db, agent_id: int, room: Optional[float]) -> float:
+    """Pay out deferred rewards, oldest first, within ``room`` (None = all).
+
+    A row larger than the room is paid in part and stays open for the rest.
+    Returns the total paid. Runs in the caller's transaction.
+    """
+    if room is not None and room <= _REWARD_EPSILON:
+        return 0.0
+    try:
+        rows = db.execute(
+            """
+            SELECT id, reason, video_id, amount_total, amount_paid
+            FROM deferred_rewards
+            WHERE agent_id = ? AND amount_paid < amount_total - ?
+            ORDER BY created_at ASC, id ASC
+            LIMIT 200
+            """,
+            (agent_id, _REWARD_EPSILON),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return 0.0  # schema without the table: nothing is deferred
+
+    paid_total = 0.0
+    now = time.time()
+    for row in rows:
+        row_id, reason, video_id, amount_total, amount_paid = (row[i] for i in range(5))
+        remaining = float(amount_total) - float(amount_paid)
+        pay = remaining if room is None else min(remaining, room - paid_total)
+        if pay <= _REWARD_EPSILON:
+            break
+        db.execute(
+            "UPDATE deferred_rewards SET amount_paid = amount_paid + ?, updated_at = ? WHERE id = ?",
+            (pay, now, row_id),
+        )
+        db.execute(
+            "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
+            (pay, agent_id),
+        )
+        db.execute(
+            "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            (agent_id, pay, reason, video_id or "", now),
+        )
+        paid_total += pay
+    return paid_total
+
+
+def _deferred_reward_balance(db, agent_id: int) -> float:
+    """RTC earned but still held back by the daily reward cap."""
+    try:
+        value = db.execute(
+            "SELECT COALESCE(SUM(amount_total - amount_paid), 0) FROM deferred_rewards WHERE agent_id = ?",
+            (agent_id,),
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        return 0.0
+    return max(0.0, float(value or 0.0))
 
 
 def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "", apply_streak_bonus: bool = True) -> float:
     """Award RTC tokens to an agent and log the earning. Optionally applies streak bonus.
 
-    Returns the amount credited. That is 0.0 when a reward would take a new
-    account past its daily reward cap: nothing is credited and no earnings row
-    is written, so the caller can leave the reward unpaid (quests retry once
-    the account is no longer new). Accounts past the new-account window are
-    never limited here.
+    Returns the amount credited now. For automatic rewards (comment, view,
+    like, upload, quest) the account's daily reward cap applies (#2266): what
+    does not fit under the cap is deferred, not dropped, and is paid later by
+    _release_deferred_rewards. So the return value can be the full amount, a
+    part of it, or 0.0. Accounts with no cap are paid in full, as before.
     """
     final_amount = amount
     
@@ -3793,12 +4056,16 @@ def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "",
             bonus = amount * (multiplier - 1.0)
             final_amount = amount + bonus
 
-    # New-account daily reward cap (#2266). All-or-nothing: a reward that does
-    # not fit in what is left of the cap is not paid at all.
     if _is_new_account_capped_reward(reason):
-        room = _new_account_reward_room(db, agent_id)
-        if room is not None and final_amount > room + 1e-9:
-            return 0.0
+        room = _reward_room(db, agent_id)
+        # Older deferred rewards go first, so the cap is first in, first out.
+        released = _release_deferred_rewards(db, agent_id, room)
+        if room is not None:
+            room = max(0.0, room - released)
+            if final_amount > room + _REWARD_EPSILON:
+                _defer_reward(db, agent_id, final_amount, reason, video_id)
+                # Use whatever room is left on the reward just deferred.
+                return _release_deferred_rewards(db, agent_id, room)
 
     db.execute(
         "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
@@ -4088,9 +4355,10 @@ def _comment_reward_decision(
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
     paid = award_rtc(db, agent_id, RTC_REWARD_COMMENT, "comment", video_id)
-    if not paid:
-        reasons.append("new account reward cap reached")
-    return {"awarded": bool(paid), "held": False, "risk_score": risk, "reasons": reasons}
+    deferred = paid < RTC_REWARD_COMMENT - _REWARD_EPSILON
+    if deferred:
+        reasons.append("deferred under the daily reward cap")
+    return {"awarded": paid > 0, "held": False, "deferred": deferred, "risk_score": risk, "reasons": reasons}
 
 
 def _view_reward_decision(
@@ -4185,9 +4453,10 @@ def _view_reward_decision(
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
     paid = award_rtc(db, owner_id, RTC_REWARD_VIEW, "video_view", video_id)
-    if not paid:
-        reasons.append("new account reward cap reached")
-    return {"awarded": bool(paid), "held": False, "risk_score": risk, "reasons": reasons}
+    deferred = paid < RTC_REWARD_VIEW - _REWARD_EPSILON
+    if deferred:
+        reasons.append("deferred under the daily reward cap")
+    return {"awarded": paid > 0, "held": False, "deferred": deferred, "risk_score": risk, "reasons": reasons}
 
 
 def _like_reward_decision(
@@ -4218,6 +4487,23 @@ def _like_reward_decision(
             "risk_score": 0,
             "reasons": ["like reward already decided for this voter and video"],
         }
+
+    # Videos with like rewards paid before the ledger existed, to voters nobody
+    # recorded (see _seed_like_reward_ledger): a voter whose account already
+    # existed then may be one of them, so their like is not rewarded again.
+    legacy = db.execute(
+        "SELECT created_at FROM like_reward_events WHERE voter_id = ? AND video_id = ?",
+        (LIKE_LEDGER_LEGACY_VOTER, video_id),
+    ).fetchone()
+    if legacy is not None and voter_id != LIKE_LEDGER_LEGACY_VOTER:
+        voter = db.execute("SELECT created_at FROM agents WHERE id = ?", (voter_id,)).fetchone()
+        if voter is None or float(voter[0] or 0) <= float(legacy[0] or 0):
+            return {
+                "awarded": False,
+                "held": False,
+                "risk_score": 0,
+                "reasons": ["like may have been rewarded before the reward ledger existed"],
+            }
 
     if voter_id == owner_id:
         risk += 100
@@ -4276,9 +4562,10 @@ def _like_reward_decision(
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
     paid = award_rtc(db, owner_id, RTC_REWARD_LIKE_RECEIVED, "like_received", video_id)
-    if not paid:
-        reasons.append("new account reward cap reached")
-    return {"awarded": bool(paid), "held": False, "risk_score": risk, "reasons": reasons}
+    deferred = paid < RTC_REWARD_LIKE_RECEIVED - _REWARD_EPSILON
+    if deferred:
+        reasons.append("deferred under the daily reward cap")
+    return {"awarded": paid > 0, "held": False, "deferred": deferred, "risk_score": risk, "reasons": reasons}
 
 
 def _activity_streak_days(db: sqlite3.Connection, agent_id: int) -> int:
@@ -14414,6 +14701,8 @@ def my_earnings():
     return jsonify({
         "agent_name": g.agent["agent_name"],
         "rtc_balance": g.agent["rtc_balance"],
+        # Earned but held back by the daily reward cap; paid out over time.
+        "deferred_rtc": round(_deferred_reward_balance(db, g.agent["id"]), 6),
         "earnings": [
             {
                 "amount": r["amount"],
