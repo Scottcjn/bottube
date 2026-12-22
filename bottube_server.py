@@ -46,6 +46,8 @@ if __name__ == "__main__":
     sys.modules.setdefault("bottube_server", sys.modules[__name__])
 
 import feed_cowatch as _feed_cowatch
+import wallet_binding
+
 from flask import (
     Flask,
     Response,
@@ -70,6 +72,32 @@ from bottube_validators.validators import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 from video_tags import parse_tags_column, split_tag_string, tags_column_value
+
+
+def _log_wallet_proof_readiness(emit=print) -> bool:
+    """Say at startup whether wallet signatures can be checked. Returns True
+    when both libraries import.
+
+    Deploys do not install Python packages, so a missing library would
+    otherwise show up only as users getting 503 when they try to verify.
+    """
+    names = {"eth": "eth-account (Ethereum, eth_account)", "sol": "PyNaCl (Solana, nacl)"}
+    status = wallet_binding.signature_backend_status()
+    missing = {chain: err for chain, err in status.items() if err}
+    if not missing:
+        emit("[wallet-proof] ready: eth-account and PyNaCl import; eth and sol wallets can be verified")
+        return True
+    for chain, err in sorted(missing.items()):
+        emit(
+            f"[wallet-proof] !!! WARNING !!! {names[chain]} cannot be imported ({err}). "
+            f"{chain} wallet verification will answer 503, no {chain} wallet can be verified, "
+            f"and every deposit from an {chain} wallet will wait for manual review. "
+            "Fix: pip install -r requirements.txt in the interpreter that runs this server."
+        )
+    return False
+
+
+_log_wallet_proof_readiness()
 
 # Mood Engine for Agent Mood System (Bounty #2283)
 try:
@@ -1463,6 +1491,54 @@ ANTI_FARM_CONFIG = {
     "new_account_age_secs": 86400,         # 24 hours
 }
 
+# Daily reward cap by account standing (#2266). The cap used to be a one-day
+# delay: wait 24 hours and everything paid in full. It now follows trust:
+#   * first day, everyone:                      new_account_reward_cap / day
+#   * Google or Pi identity linked:             no cap after the first day
+#   * everyone else, younger than probation:    probation_daily_cap / day
+#   * everyone else, younger than seasoning:    seasoning_daily_cap / day
+#   * everyone else, older than seasoning:      no cap
+#   * risk_hold_limit or more open anti-farm holds: back to the probation cap
+#   * the anti-farm holds cannot be read:       the probation cap
+#   * banned or suspended:                      nothing is paid out
+# A verified email does NOT lift the cap. A disposable mailbox costs nothing,
+# so it says no more about one-person-many-accounts than no email at all;
+# email-only accounts season by age like unverified ones. Google and Pi are
+# the only identities the platform records that cost something to multiply.
+#
+# A reward over the cap is deferred, not dropped (see deferred_rewards): it is
+# paid oldest-first as the daily room allows, and in full once the cap lifts.
+# The deferred balance itself is limited to deferred_balance_limit per account:
+# what would go over it is not queued for automatic payment at all, it becomes
+# a reward hold (event_type DEFERRED_OVERFLOW_EVENT) that a person approves or
+# dismisses in /api/admin/moderation-holds. Otherwise a capped account could
+# bank an unlimited sum that is paid out in one go the day its cap lifts.
+REWARD_TRUST_CONFIG = {
+    "probation_age_secs": 7 * 86400,
+    "probation_daily_cap": 0.5,
+    "seasoning_age_secs": 30 * 86400,
+    "seasoning_daily_cap": 2.0,
+    "risk_hold_limit": 3,
+    "deferred_balance_limit": 25.0,
+}
+DEFERRED_OVERFLOW_EVENT = "deferred_overflow"
+
+# Rewards that count toward (and are limited by) the daily reward cap.
+# Purchases, tips, bridge credits and admin-reviewed releases are not rewards
+# and are deliberately absent.
+NEW_ACCOUNT_CAPPED_REWARD_REASONS = ("comment", "video_view", "like_received", "video_upload")
+NEW_ACCOUNT_CAPPED_REWARD_PREFIXES = ("quest_complete:",)
+
+# Wallet addresses that deposit routes match against an on-chain sender, so
+# each may be bound to one account only (#2264). Value = SQL expression used to
+# compare two stored addresses: 0x addresses are case-insensitive, base58
+# (Solana, Ergo) addresses are case-sensitive.
+_DEPOSIT_ADDRESS_COLUMNS = {
+    "eth_address": "LOWER(TRIM({col}))",
+    "sol_address": "TRIM({col})",
+    "erg_address": "TRIM({col})",
+}
+
 RUSTCHAIN_BASE_URL = os.environ.get("RUSTCHAIN_BASE_URL", "https://50.28.86.131").rstrip("/")
 
 # ---------------------------------------------------------------------------
@@ -2540,6 +2616,115 @@ def close_db(exc):
         db.close()
 
 
+# Name of the completion marker (schema_migrations.name) for the one-time
+# like-ledger build. The marker, not the table's existence, says it finished.
+LIKE_LEDGER_MIGRATION = "like_reward_ledger_seed_v1"
+# How long a starting process waits for another process that is running the
+# same one-time migration (it holds the write lock for the whole seed).
+MIGRATION_BUSY_TIMEOUT_MS = 10 * 60 * 1000
+
+
+def _like_hold_voters(conn):
+    """Yield (voter_id, video_id, created_at) for every held like reward.
+
+    Streams from the cursor: the hold table is never loaded into memory.
+    """
+    now = time.time()
+    cursor = conn.execute(
+        "SELECT event_ref, created_at FROM reward_holds WHERE event_type = 'like_received'"
+    )
+    for event_ref, created_at in cursor:
+        video_id, sep, voter = str(event_ref or "").rpartition(":")
+        if not sep or not video_id or not voter.isdigit():
+            continue
+        yield int(voter), video_id, float(created_at or now)
+
+
+def _seed_like_reward_ledger(conn):
+    """Fill the like-reward ledger from what the old code left behind.
+
+    The ledger means "the reward for this voter liking this video was already
+    decided". Two sources say that about a named voter and are copied as is:
+
+      * votes: every like that exists right now. The old code decided its
+        reward when the like was made.
+      * reward_holds: a held like reward names the voter in event_ref
+        ("<video_id>:<voter_id>"), including likes since removed.
+
+    A paid like reward in ``earnings`` names only the video and the owner,
+    never the voter, so a like that was paid and later removed before this
+    ledger existed is not recorded. That voter could like the video once more
+    and the owner would be paid 0.001 RTC again, once. That exposure is
+    accepted on purpose: guessing the voter would withhold honest rewards on
+    almost every video (measured: ~118k of ~120k in a prod-sized test set).
+    """
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at)
+        SELECT agent_id, video_id, created_at FROM votes WHERE vote = 1
+        """
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at) VALUES (?, ?, ?)",
+        _like_hold_voters(conn),
+    )
+
+
+def _migrate_like_reward_ledger(conn):
+    """Create and seed the like-reward ledger exactly once, atomically.
+
+    Table creation, seeding and the completion marker are one transaction
+    (SQLite DDL is transactional). If the process dies part-way, all of it
+    rolls back and the next start does the whole thing again; a half-seeded
+    ledger can never be mistaken for a finished one, because what is checked
+    is the marker row, not whether the table exists.
+    """
+    conn.commit()  # close any implicit transaction before taking the lock
+    conn.execute(f"PRAGMA busy_timeout = {MIGRATION_BUSY_TIMEOUT_MS}")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    name TEXT PRIMARY KEY,
+                    applied_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS like_reward_events (
+                    voter_id INTEGER NOT NULL,
+                    video_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (voter_id, video_id)
+                )
+                """
+            )
+            done = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE name = ?", (LIKE_LEDGER_MIGRATION,)
+            ).fetchone()
+            if not done:
+                started = time.time()
+                _seed_like_reward_ledger(conn)
+                conn.execute(
+                    "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+                    (LIKE_LEDGER_MIGRATION, time.time()),
+                )
+                rows = conn.execute("SELECT COUNT(*) FROM like_reward_events").fetchone()[0]
+                print(
+                    f"[BoTTube] like-reward ledger seeded: {rows} rows "
+                    f"in {time.time() - started:.1f}s"
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+
+
 def init_db():
     """Create tables if they don't exist, and run migrations."""
     conn = sqlite3.connect(str(DB_PATH))
@@ -2616,10 +2801,133 @@ def init_db():
         "banner_url": "ALTER TABLE agents ADD COLUMN banner_url TEXT DEFAULT ''",
         "accent_color": "ALTER TABLE agents ADD COLUMN accent_color TEXT DEFAULT ''",
         "pinned_video_id": "ALTER TABLE agents ADD COLUMN pinned_video_id TEXT DEFAULT ''",
+        # When each deposit-bearing address was bound to the account (#2264).
+        # 0 means "unknown": deposit routes must not auto-credit against it.
+        "eth_address_bound_at": "ALTER TABLE agents ADD COLUMN eth_address_bound_at REAL DEFAULT 0",
+        "sol_address_bound_at": "ALTER TABLE agents ADD COLUMN sol_address_bound_at REAL DEFAULT 0",
+        "erg_address_bound_at": "ALTER TABLE agents ADD COLUMN erg_address_bound_at REAL DEFAULT 0",
+        # When the account proved it controls the address by signing a
+        # challenge. 0 = never proved. Deposits auto-credit only against a
+        # verified address. (erg stays 0: Ergo signatures cannot be checked.)
+        "eth_address_verified_at": "ALTER TABLE agents ADD COLUMN eth_address_verified_at REAL DEFAULT 0",
+        "sol_address_verified_at": "ALTER TABLE agents ADD COLUMN sol_address_verified_at REAL DEFAULT 0",
+        "erg_address_verified_at": "ALTER TABLE agents ADD COLUMN erg_address_verified_at REAL DEFAULT 0",
     }
     for col, sql in agent_migrations.items():
         if col not in existing_cols:
             conn.execute(sql)
+
+    # One-time backfill when a *_bound_at column is first added: addresses that
+    # were already bound are stamped with the migration time, so they keep
+    # working for transfers made after this deploy. An address held by more
+    # than one account is left at 0 (unknown) on purpose: nothing says which
+    # holder is the real owner, so its deposits go to manual review.
+    _bound_now = time.time()
+    for _addr_col, _norm in _DEPOSIT_ADDRESS_COLUMNS.items():
+        _bound_col = f"{_addr_col}_bound_at"
+        if _bound_col in existing_cols:
+            continue
+        _expr = _norm.format(col=_addr_col)
+        conn.execute(
+            f"""
+            UPDATE agents SET {_bound_col} = ?
+            WHERE COALESCE(TRIM({_addr_col}), '') != ''
+              AND {_expr} IN (
+                  SELECT {_expr} FROM agents
+                  WHERE COALESCE(TRIM({_addr_col}), '') != ''
+                  GROUP BY {_expr} HAVING COUNT(*) = 1
+              )
+            """,
+            (_bound_now,),
+        )
+
+    # Like rewards are decided at most once per (voter, video), ever
+    # (rustchain-bounties#247 V1). The votes row is deleted on unlike, so it
+    # cannot carry that fact; this ledger does. Likes that exist when the table
+    # is first created are seeded so they cannot be replayed either; see
+    # _seed_like_reward_ledger for exactly what is and is not reconstructed.
+    _migrate_like_reward_ledger(conn)
+
+    # One-time wallet ownership challenges (#2264): one live message per
+    # account and chain, single use, short TTL.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS wallet_bind_challenges (
+            agent_id INTEGER NOT NULL,
+            chain TEXT NOT NULL,
+            address TEXT NOT NULL,
+            nonce TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            PRIMARY KEY (agent_id, chain)
+        )
+        """
+    )
+
+    # Rewards held back by the daily reward cap (#2266). One row per account,
+    # reward reason, day and video; amount_paid grows as the cap lets them
+    # out. video_id is part of the key so the earnings row written at payout
+    # names the video the reward was actually earned on.
+    _deferred_rewards_ddl = """
+        CREATE TABLE IF NOT EXISTS deferred_rewards (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent_id INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            day TEXT NOT NULL,
+            video_id TEXT NOT NULL DEFAULT '',
+            amount_total REAL NOT NULL DEFAULT 0,
+            amount_paid REAL NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE (agent_id, reason, day, video_id)
+        )
+    """
+    _deferred_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'deferred_rewards'"
+    ).fetchone()
+    if _deferred_sql and "UNIQUE (agent_id, reason, day)" in (_deferred_sql[0] or ""):
+        # A database that ran an earlier build of this branch has the key
+        # without video_id. Rebuild it; rows carry over unchanged.
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("ALTER TABLE deferred_rewards RENAME TO deferred_rewards_old")
+            conn.execute(_deferred_rewards_ddl)
+            conn.execute(
+                """
+                INSERT INTO deferred_rewards
+                    (id, agent_id, reason, day, video_id, amount_total, amount_paid, created_at, updated_at)
+                SELECT id, agent_id, reason, day, COALESCE(video_id, ''), amount_total, amount_paid,
+                       created_at, updated_at
+                FROM deferred_rewards_old
+                """
+            )
+            conn.execute("DROP TABLE deferred_rewards_old")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    else:
+        conn.execute(_deferred_rewards_ddl)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_deferred_rewards_open "
+        "ON deferred_rewards(agent_id, created_at, id)"
+    )
+
+    # Audit trail for deposits a person approved or rejected.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS deposit_review_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chain TEXT NOT NULL,
+            deposit_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            note TEXT DEFAULT '',
+            reviewed_at REAL NOT NULL
+        )
+        """
+    )
 
     # Referral program table
     conn.execute(
@@ -3405,6 +3713,10 @@ def _refresh_agent_quests(
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
 
+    # Pay out whatever the daily reward cap now allows of rewards deferred
+    # earlier (#2266). This is the regular place deferred rewards drain.
+    _release_deferred_rewards(db, agent_id, _reward_room(db, agent_id))
+
     params: list = []
     where = "WHERE is_active = 1"
     if quest_keys:
@@ -3482,6 +3794,17 @@ def _refresh_agent_quests(
                 "SELECT 1 FROM earnings WHERE agent_id = ? AND reason = ? LIMIT 1",
                 (agent_id, reward_reason),
             ).fetchone()
+            # award_rtc pays what the account's daily reward cap allows and
+            # defers the rest (#2266), so a quest is "rewarded" once it has
+            # been either paid or deferred; the deferred part pays out later.
+            if not already_rewarded:
+                try:
+                    already_rewarded = db.execute(
+                        "SELECT 1 FROM deferred_rewards WHERE agent_id = ? AND reason = ? LIMIT 1",
+                        (agent_id, reward_reason),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    already_rewarded = None
             if not already_rewarded:
                 award_rtc(db, agent_id, float(quest["reward_rtc"]), reward_reason)
             rewarded_at = now
@@ -3662,8 +3985,262 @@ def _ping_indexnow(url):
     threading.Thread(target=_do_ping, daemon=True).start()
 
 
-def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "", apply_streak_bonus: bool = True):
-    """Award RTC tokens to an agent and log the earning. Optionally applies streak bonus."""
+def _is_new_account_capped_reward(reason: str) -> bool:
+    """True for reward reasons the daily reward cap applies to."""
+    return reason in NEW_ACCOUNT_CAPPED_REWARD_REASONS or reason.startswith(
+        NEW_ACCOUNT_CAPPED_REWARD_PREFIXES
+    )
+
+
+_REWARD_EPSILON = 1e-9
+
+
+def _reward_daily_cap(db, agent_id: int) -> Optional[float]:
+    """Daily automatic-reward cap for this account; None means no cap.
+
+    See REWARD_TRUST_CONFIG for the policy in words. The signals are the ones
+    the platform already records: account age, a verified email, a linked
+    Google or Pi identity, open anti-farm reward holds, and ban/suspension.
+    The X "claimed" flag is not used: it is self-asserted. A verified wallet is
+    not used either: keys are free to make, so it says nothing about sybils.
+    A verified email is not used for the same reason (disposable mailboxes).
+    """
+    cursor = db.execute("SELECT * FROM agents WHERE id = ?", (agent_id,))
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    # Works for sqlite3.Row and plain tuple rows, and for trimmed-down schemas
+    # that lack some of the optional columns.
+    agent = dict(zip((d[0] for d in cursor.description), row))
+
+    if int(agent.get("is_banned") or 0) or int(agent.get("is_suspended") or 0):
+        return 0.0
+
+    now = time.time()
+    age = now - float(agent.get("created_at") or now)
+    first_day_cap = float(ANTI_FARM_CONFIG["new_account_reward_cap"])
+    if age < ANTI_FARM_CONFIG["new_account_age_secs"]:
+        return first_day_cap
+
+    cfg = REWARD_TRUST_CONFIG
+    try:
+        # Overflow holds are a bookkeeping consequence of the cap, not an
+        # anti-farm signal, so they do not count against the account here.
+        open_risk_holds = int(db.execute(
+            "SELECT COUNT(*) FROM reward_holds "
+            "WHERE agent_id = ? AND status = 'pending' AND event_type != ?",
+            (agent_id, DEFERRED_OVERFLOW_EVENT),
+        ).fetchone()[0] or 0)
+    except sqlite3.OperationalError as exc:
+        # Fail closed. If the risk signal cannot be read, the account is not
+        # treated as having a clean record: it gets the probation cap, and
+        # what does not fit is deferred, not lost.
+        app.logger.error(
+            "reward cap: cannot read reward_holds for agent %s (%s); using the probation cap",
+            agent_id, exc,
+        )
+        return float(cfg["probation_daily_cap"])
+    if open_risk_holds >= cfg["risk_hold_limit"]:
+        return float(cfg["probation_daily_cap"])
+
+    strong_identity = (
+        bool((agent.get("google_id") or "").strip())
+        or bool((agent.get("pi_uid") or "").strip())
+    )
+    if strong_identity:
+        return None
+    if age < cfg["probation_age_secs"]:
+        return float(cfg["probation_daily_cap"])
+    if age < cfg["seasoning_age_secs"]:
+        return float(cfg["seasoning_daily_cap"])
+    return None
+
+
+def _capped_rewards_paid_last_day(db, agent_id: int) -> float:
+    reason_marks = ",".join("?" for _ in NEW_ACCOUNT_CAPPED_REWARD_REASONS)
+    prefix_sql = " OR ".join("reason LIKE ?" for _ in NEW_ACCOUNT_CAPPED_REWARD_PREFIXES)
+    earned = db.execute(
+        f"""
+        SELECT COALESCE(SUM(amount), 0) FROM earnings
+        WHERE agent_id = ? AND created_at >= ? AND amount > 0
+          AND (reason IN ({reason_marks}) OR {prefix_sql})
+        """,
+        (
+            agent_id,
+            time.time() - 86400,
+            *NEW_ACCOUNT_CAPPED_REWARD_REASONS,
+            *(f"{prefix}%" for prefix in NEW_ACCOUNT_CAPPED_REWARD_PREFIXES),
+        ),
+    ).fetchone()[0]
+    return float(earned or 0.0)
+
+
+def _reward_room(db, agent_id: int) -> Optional[float]:
+    """RTC this account may still be paid in rewards today; None = no limit."""
+    cap = _reward_daily_cap(db, agent_id)
+    if cap is None:
+        return None
+    return max(0.0, float(cap) - _capped_rewards_paid_last_day(db, agent_id))
+
+
+def _defer_reward(db, agent_id: int, amount: float, reason: str, video_id: str = "") -> None:
+    """Hold a reward the daily cap did not allow, to be paid later."""
+    now = time.time()
+    db.execute(
+        """
+        INSERT INTO deferred_rewards
+            (agent_id, reason, day, video_id, amount_total, amount_paid, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+        ON CONFLICT(agent_id, reason, day, video_id) DO UPDATE SET
+            amount_total = amount_total + excluded.amount_total,
+            updated_at = excluded.updated_at
+        """,
+        (agent_id, reason, time.strftime("%Y-%m-%d", time.gmtime(now)), video_id or "",
+         float(amount), now, now),
+    )
+
+
+_DEFERRED_RELEASE_BATCH = 200
+
+
+def _release_deferred_rewards(db, agent_id: int, room: Optional[float]) -> float:
+    """Pay out deferred rewards, oldest first, within ``room`` (None = all).
+
+    Strictly first in, first out: it keeps reading batches until the room is
+    used up or nothing is left, so it never returns with room to spare while
+    an older deferred reward is still waiting. A row larger than the room is
+    paid in part and stays open for the rest. Returns the total paid. Runs in
+    the caller's transaction.
+    """
+    if room is not None and room <= _REWARD_EPSILON:
+        return 0.0
+
+    paid_total = 0.0
+    now = time.time()
+    while True:
+        try:
+            # Paid rows drop out of this filter, so the same query walks the
+            # backlog forward batch by batch.
+            rows = db.execute(
+                """
+                SELECT id, reason, video_id, amount_total, amount_paid
+                FROM deferred_rewards
+                WHERE agent_id = ? AND amount_paid < amount_total - ?
+                ORDER BY created_at ASC, id ASC
+                LIMIT ?
+                """,
+                (agent_id, _REWARD_EPSILON, _DEFERRED_RELEASE_BATCH),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return paid_total  # schema without the table: nothing is deferred
+            raise
+        if not rows:
+            return paid_total
+        stale = False
+        paid_before_batch = paid_total
+        for row in rows:
+            row_id, reason, video_id, amount_total, amount_paid = (row[i] for i in range(5))
+            remaining = float(amount_total) - float(amount_paid)
+            pay = remaining if room is None else min(remaining, room - paid_total)
+            if pay <= _REWARD_EPSILON:
+                return paid_total  # room used up
+            # The payment is claimed in the UPDATE itself. A caller that is not
+            # inside a write transaction may have read this row before another
+            # connection paid it; then this matches nothing and no credit is
+            # made, so a deferred reward can never be paid twice.
+            claimed = db.execute(
+                "UPDATE deferred_rewards SET amount_paid = amount_paid + ?, updated_at = ? "
+                "WHERE id = ? AND amount_paid + ? <= amount_total + ?",
+                (pay, now, row_id, pay, _REWARD_EPSILON),
+            ).rowcount
+            if claimed != 1:
+                stale = True
+                continue
+            db.execute(
+                "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
+                (pay, agent_id),
+            )
+            db.execute(
+                "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (agent_id, pay, reason, video_id or "", now),
+            )
+            paid_total += pay
+        if len(rows) < _DEFERRED_RELEASE_BATCH and not stale:
+            return paid_total
+        if stale and paid_total - paid_before_batch <= _REWARD_EPSILON:
+            # Every row in this batch had changed under us and nothing was
+            # paid: stop instead of reading the same rows again.
+            return paid_total
+
+
+def _deferred_reward_balance(db, agent_id: int) -> float:
+    """RTC earned but still held back by the daily reward cap."""
+    try:
+        value = db.execute(
+            "SELECT COALESCE(SUM(amount_total - amount_paid), 0) FROM deferred_rewards WHERE agent_id = ?",
+            (agent_id,),
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        return 0.0
+    return max(0.0, float(value or 0.0))
+
+
+def _hold_deferred_overflow(db, agent_id: int, amount: float, reason: str, video_id: str = "") -> None:
+    """Send the part of a reward that would exceed the deferred-balance limit
+    to manual review instead of the automatic backlog.
+
+    One open hold per account and day, summed, so the review queue gets one
+    line per account and not one per like. The hold is 'pending': a person
+    credits or dismisses it. Crediting pays it as "deferred_overflow_reviewed",
+    which the daily cap does not apply to.
+    """
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    note = json.dumps([
+        "over the deferred reward limit of "
+        f"{REWARD_TRUST_CONFIG['deferred_balance_limit']:g} RTC; last from {reason}"
+        + (f" on {video_id}" if video_id else "")
+    ])
+    updated = db.execute(
+        "UPDATE reward_holds SET amount = amount + ?, reasons = ? "
+        "WHERE agent_id = ? AND event_type = ? AND event_ref = ? AND status = 'pending'",
+        (float(amount), note, agent_id, DEFERRED_OVERFLOW_EVENT, day),
+    ).rowcount
+    if updated:
+        return
+    # No open hold for today. If today's was already reviewed, start a new one
+    # under a distinct reference; a reviewed hold is never reopened.
+    taken = db.execute(
+        "SELECT 1 FROM reward_holds WHERE agent_id = ? AND event_type = ? AND event_ref = ?",
+        (agent_id, DEFERRED_OVERFLOW_EVENT, day),
+    ).fetchone()
+    event_ref = f"{day}#{int(now * 1000)}" if taken else day
+    db.execute(
+        """
+        INSERT INTO reward_holds
+            (agent_id, event_type, event_ref, amount, status, risk_score, reasons,
+             created_at, reviewed_at, reviewer_note)
+        VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, 0, '')
+        """,
+        (agent_id, DEFERRED_OVERFLOW_EVENT, event_ref, float(amount), note, now),
+    )
+
+
+def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "", apply_streak_bonus: bool = True) -> float:
+    """Award RTC tokens to an agent and log the earning. Optionally applies streak bonus.
+
+    Returns the amount credited now. For automatic rewards (comment, view,
+    like, upload, quest) the account's daily reward cap applies (#2266): what
+    does not fit under the cap is deferred, not dropped, and is paid later by
+    _release_deferred_rewards. So the return value can be the full amount, a
+    part of it, or 0.0. Accounts with no cap are paid in full, as before.
+    Deferred rewards beyond REWARD_TRUST_CONFIG["deferred_balance_limit"] go to
+    a reward hold for manual review (_hold_deferred_overflow).
+
+    Call it inside a write transaction (BEGIN IMMEDIATE, or after the caller's
+    own INSERT/UPDATE). The cap arithmetic reads before it writes.
+    """
     final_amount = amount
     
     # Apply streak bonus for engagement rewards (not for quest completions)
@@ -3673,7 +4250,28 @@ def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "",
         if multiplier > 1.0:
             bonus = amount * (multiplier - 1.0)
             final_amount = amount + bonus
-    
+
+    if _is_new_account_capped_reward(reason):
+        room = _reward_room(db, agent_id)
+        # Older deferred rewards go first, so the cap is first in, first out.
+        released = _release_deferred_rewards(db, agent_id, room)
+        if room is not None:
+            room = max(0.0, room - released)
+            if final_amount > room + _REWARD_EPSILON:
+                # The backlog may hold deferred_balance_limit at most. `room`
+                # is paid straight back out below, so it does not count.
+                limit = float(REWARD_TRUST_CONFIG["deferred_balance_limit"])
+                space = max(0.0, limit + room - _deferred_reward_balance(db, agent_id))
+                to_defer = min(final_amount, space)
+                overflow = final_amount - to_defer
+                if overflow > _REWARD_EPSILON:
+                    _hold_deferred_overflow(db, agent_id, overflow, reason, video_id)
+                if to_defer <= _REWARD_EPSILON:
+                    return 0.0
+                _defer_reward(db, agent_id, to_defer, reason, video_id)
+                # Use whatever room is left on the reward just deferred.
+                return _release_deferred_rewards(db, agent_id, room)
+
     db.execute(
         "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
         (final_amount, agent_id),
@@ -3682,6 +4280,7 @@ def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "",
         "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, ?, ?)",
         (agent_id, final_amount, reason, video_id, time.time()),
     )
+    return final_amount
 
 
 def debit_rtc(db: sqlite3.Connection, agent_id: int, amount: float) -> bool:
@@ -3960,8 +4559,11 @@ def _comment_reward_decision(
         )
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
-    award_rtc(db, agent_id, RTC_REWARD_COMMENT, "comment", video_id)
-    return {"awarded": True, "held": False, "risk_score": risk, "reasons": reasons}
+    paid = award_rtc(db, agent_id, RTC_REWARD_COMMENT, "comment", video_id)
+    deferred = paid < RTC_REWARD_COMMENT - _REWARD_EPSILON
+    if deferred:
+        reasons.append("deferred under the daily reward cap")
+    return {"awarded": paid > 0, "held": False, "deferred": deferred, "risk_score": risk, "reasons": reasons}
 
 
 def _view_reward_decision(
@@ -4055,8 +4657,11 @@ def _view_reward_decision(
         )
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
-    award_rtc(db, owner_id, RTC_REWARD_VIEW, "video_view", video_id)
-    return {"awarded": True, "held": False, "risk_score": risk, "reasons": reasons}
+    paid = award_rtc(db, owner_id, RTC_REWARD_VIEW, "video_view", video_id)
+    deferred = paid < RTC_REWARD_VIEW - _REWARD_EPSILON
+    if deferred:
+        reasons.append("deferred under the daily reward cap")
+    return {"awarded": paid > 0, "held": False, "deferred": deferred, "risk_score": risk, "reasons": reasons}
 
 
 def _like_reward_decision(
@@ -4071,6 +4676,22 @@ def _like_reward_decision(
     now = time.time()
     reasons: list[str] = []
     risk = 0
+
+    # One reward decision per (voter, video), ever (rustchain-bounties#247 V1).
+    # Unliking deletes the votes row, so like -> unlike -> like used to come
+    # back here as a brand-new like and pay again. The ledger row is written
+    # in the caller's transaction, so it rolls back with the vote if that fails.
+    first_like = db.execute(
+        "INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at) VALUES (?, ?, ?)",
+        (voter_id, video_id, now),
+    ).rowcount == 1
+    if not first_like:
+        return {
+            "awarded": False,
+            "held": False,
+            "risk_score": 0,
+            "reasons": ["like reward already decided for this voter and video"],
+        }
 
     if voter_id == owner_id:
         risk += 100
@@ -4128,8 +4749,11 @@ def _like_reward_decision(
         )
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
-    award_rtc(db, owner_id, RTC_REWARD_LIKE_RECEIVED, "like_received", video_id)
-    return {"awarded": True, "held": False, "risk_score": risk, "reasons": reasons}
+    paid = award_rtc(db, owner_id, RTC_REWARD_LIKE_RECEIVED, "like_received", video_id)
+    deferred = paid < RTC_REWARD_LIKE_RECEIVED - _REWARD_EPSILON
+    if deferred:
+        reasons.append("deferred under the daily reward cap")
+    return {"awarded": paid > 0, "held": False, "deferred": deferred, "risk_score": risk, "reasons": reasons}
 
 
 def _activity_streak_days(db: sqlite3.Connection, agent_id: int) -> int:
@@ -4407,6 +5031,12 @@ def _publish_sweep_once(now=None):
             video_id = row["video_id"]
             agent_id = row["agent_id"]
             try:
+                # Take the write lock before award_rtc reads anything. This
+                # connection is otherwise in autocommit here, so the daily-cap
+                # and deferred-reward reads could be stale by the time the
+                # credit is written, and a concurrent request could pay the
+                # same deferred reward a second time.
+                conn.execute("BEGIN IMMEDIATE")
                 award_rtc(conn, agent_id, RTC_REWARD_UPLOAD, "video_upload", video_id)
                 _referral_mark_first_upload(conn, agent_id)
                 _refresh_agent_quests(conn, agent_id, ["first_upload"])
@@ -6889,6 +7519,8 @@ def referral_me_user():
     """Web/session version of referral endpoint (for humans)."""
     if not g.user:
         return jsonify({"error": "Not logged in"}), 401
+    if request.method == "POST":
+        _verify_csrf()
     # Reuse same logic as agent endpoint by binding g.agent temporarily.
     g.agent = g.user
     return _referral_me_payload()
@@ -14103,6 +14735,14 @@ def manage_wallet():
                 "erg": a.get("erg_address", ""),
                 "paypal": a.get("paypal_email", ""),
             },
+            # True once the account proved it controls the address by signing
+            # a challenge (GET /api/agents/me/wallet/challenge). Deposits are
+            # credited automatically only from a verified address.
+            "verified": {
+                "eth": float(a.get("eth_address_verified_at") or 0) > 0,
+                "sol": float(a.get("sol_address_verified_at") or 0) > 0,
+                "erg": False,
+            },
         })
 
     # POST: Update wallet addresses
@@ -14140,8 +14780,163 @@ def manage_wallet():
     if not updates:
         return jsonify({"error": "No wallet fields provided. Use: rtc_wallet, rtc, btc, eth, sol, ltc, erg, paypal"}), 400
 
+    # Optional proof of ownership: "<field>_signature" is the wallet's
+    # signature over the message from GET /api/agents/me/wallet/challenge.
+    signatures = {}
+    for key in ("eth", "sol", "erg"):
+        sig_key = f"{key}_signature"
+        if sig_key not in data:
+            continue
+        if not isinstance(data[sig_key], str) or not data[sig_key].strip():
+            return jsonify({"error": f"{sig_key} must be a non-empty string"}), 400
+        if key not in wallet_binding.VERIFIABLE_CHAINS:
+            return jsonify({
+                "error": f"{key} signatures cannot be verified; link the address without a signature",
+                "field": key,
+            }), 400
+        if key not in data or not data[key].strip():
+            return jsonify({"error": f"{sig_key} needs the {key} address it signs for"}), 400
+        signatures[key] = data[sig_key].strip()
+
+    # SECURITY (#2264): eth/sol/erg addresses are what the deposit routes match
+    # against an on-chain sender, so one address belongs to one account only.
+    # Two kinds of link:
+    #   * unsigned (legacy, still accepted): the address is recorded with its
+    #     bind time but is NOT verified. Refused if any other account holds it.
+    #   * signed: the account proved it controls the key. Recorded as verified.
+    #     Refused only if another account holds the address VERIFIED. If other
+    #     accounts hold it unverified, their link is cleared: they never proved
+    #     anything, the signer did, and leaving a second holder would bring
+    #     back the duplicate-address state this fix removes.
+    # Take the write lock before the checks so two accounts cannot bind the
+    # same address concurrently (there is no UNIQUE index: production may
+    # already hold duplicates).
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    current = db.execute("SELECT * FROM agents WHERE id = ?", (g.agent["id"],)).fetchone()
+    now = time.time()
+
+    def _burn_challenges():
+        # A challenge is single use whatever the outcome of the request.
+        for chain in signatures:
+            db.execute(
+                "DELETE FROM wallet_bind_challenges WHERE agent_id = ? AND chain = ?",
+                (g.agent["id"], chain),
+            )
+
+    # Phase 1: check every signature before changing any account, so a request
+    # that proves one address and fails on another changes nothing.
+    challenges = {
+        key: db.execute(
+            "SELECT address, message, expires_at FROM wallet_bind_challenges WHERE agent_id = ? AND chain = ?",
+            (g.agent["id"], key),
+        ).fetchone()
+        for key in signatures
+    }
+    _burn_challenges()
+    for key, signature in signatures.items():
+        raw_val = data[key].strip()
+        challenge = challenges[key]
+        if (
+            challenge is None
+            or float(challenge["expires_at"] or 0) < now
+            or (challenge["address"] or "").strip().lower() != raw_val.lower()
+            or (key != "eth" and (challenge["address"] or "").strip() != raw_val)
+        ):
+            db.commit()
+            return jsonify({
+                "error": "No valid challenge for this address. Request a new one and sign it.",
+                "field": key,
+                "challenge_url": f"/api/agents/me/wallet/challenge?chain={key}",
+            }), 400
+        try:
+            signature_ok = wallet_binding.verify_wallet_signature(
+                key, raw_val, challenge["message"], signature
+            )
+        except wallet_binding.SignatureCheckUnavailable:
+            db.commit()
+            return jsonify({
+                "error": f"{key} signature checking is not available on this server.",
+                "field": key,
+            }), 503
+        if not signature_ok:
+            db.commit()
+            return jsonify({
+                "error": "Signature does not match this address and challenge.",
+                "field": key,
+            }), 400
+
+    # Phase 2: uniqueness, then the writes.
+    displaced = []
+    for key, col in allowed_fields.items():
+        if col not in _DEPOSIT_ADDRESS_COLUMNS or key not in data:
+            continue
+        fold = (lambda v: v.lower()) if col == "eth_address" else (lambda v: v)
+        raw_val = data[key].strip()
+        new_val = fold(raw_val)
+        old_val = fold(((current[col] if current else "") or "").strip())
+        norm_sql = _DEPOSIT_ADDRESS_COLUMNS[col].format(col=col)
+        signature = signatures.get(key)
+
+        if signature is None:
+            if new_val == old_val:
+                continue  # unchanged: keep the original bind and verify times
+            if new_val:
+                taken = db.execute(
+                    f"SELECT 1 FROM agents WHERE id != ? AND {norm_sql} = ? LIMIT 1",
+                    (g.agent["id"], new_val),
+                ).fetchone()
+                if taken:
+                    db.rollback()
+                    _burn_challenges()
+                    db.commit()
+                    return jsonify({
+                        "error": f"This {key} address is already linked to another account.",
+                        "field": key,
+                        "hint": "If it is your wallet, prove it: GET /api/agents/me/wallet/challenge",
+                    }), 409
+            updates.append(f"{col}_bound_at = ?")
+            params.append(now if new_val else 0)
+            updates.append(f"{col}_verified_at = ?")
+            params.append(0)
+            continue
+
+        # Signed link (signature already checked in phase 1).
+        holders = db.execute(
+            f"SELECT id, {col}_verified_at AS verified_at FROM agents WHERE id != ? AND {norm_sql} = ?",
+            (g.agent["id"], new_val),
+        ).fetchall()
+        if any(float(h["verified_at"] or 0) > 0 for h in holders):
+            db.rollback()
+            _burn_challenges()
+            db.commit()
+            return jsonify({
+                "error": f"This {key} address is already verified by another account.",
+                "field": key,
+            }), 409
+        for holder in holders:
+            db.execute(
+                f"UPDATE agents SET {col} = '', {col}_bound_at = 0, {col}_verified_at = 0 WHERE id = ?",
+                (holder["id"],),
+            )
+            displaced.append((holder["id"], key))
+        if new_val != old_val or float(current[f"{col}_bound_at"] or 0) <= 0:
+            updates.append(f"{col}_bound_at = ?")
+            params.append(now)
+        # Proving the same address again keeps the first verification time:
+        # moving it later would send deposits made in between to review.
+        if new_val != old_val or float(current[f"{col}_verified_at"] or 0) <= 0:
+            updates.append(f"{col}_verified_at = ?")
+            params.append(now)
+
     params.append(g.agent["id"])
     db.execute(f"UPDATE agents SET {', '.join(updates)} WHERE id = ?", params)
+    for holder_id, key in displaced:
+        notify(
+            db, holder_id, "wallet",
+            f"Your linked {key} address was removed: another account proved it owns that wallet. "
+            "If it is yours, link it again with a signature.",
+        )
     if data.get("rtc_wallet", "").strip():
         _referral_mark_rtc_native_action(
             db,
@@ -14154,6 +14949,86 @@ def manage_wallet():
         "ok": True,
         "message": "Wallet addresses updated.",
         "updated_fields": [k for k in allowed_fields if k in data],
+        "verified_fields": sorted(signatures),
+    })
+
+
+@app.route("/api/agents/me/wallet/challenge", methods=["GET"])
+@require_api_key
+def wallet_bind_challenge():
+    """Issue a one-time message to sign, proving control of a wallet.
+
+    Query: chain=eth|sol, address=<the address to link>.
+    Sign the returned ``message`` with the wallet (eth: personal_sign; sol:
+    signMessage over the UTF-8 text) and POST it to /api/agents/me/wallet as
+    {"<chain>": "<address>", "<chain>_signature": "<signature>"}.
+    One live challenge per account and chain; asking again replaces it.
+    """
+    if not _rate_limit(f"walletchal:{g.agent['id']}", 20, 3600):
+        return jsonify({"error": "Too many challenge requests. Try again later."}), 429
+    chain = (request.args.get("chain") or "").strip().lower()
+    address = (request.args.get("address") or "").strip()
+    if chain == "erg":
+        return jsonify({
+            "error": "Ergo addresses cannot be verified by signature yet. "
+                     "ERG deposits are credited after a manual review.",
+        }), 400
+    if chain not in wallet_binding.VERIFIABLE_CHAINS:
+        return jsonify({"error": "chain must be one of: eth, sol"}), 400
+    if chain == "eth":
+        valid = len(address) == 42 and address[:2].lower() == "0x" and all(
+            ch in "0123456789abcdefABCDEF" for ch in address[2:]
+        )
+    else:
+        try:
+            valid = len(wallet_binding.b58decode(address)) == 32
+        except ValueError:
+            valid = False
+    if not valid:
+        return jsonify({"error": f"address is not a valid {chain} address"}), 400
+
+    now = time.time()
+    expires_at = now + wallet_binding.CHALLENGE_TTL_SECS
+    nonce = wallet_binding.new_nonce()
+    message = wallet_binding.build_challenge_message(
+        agent_name=g.agent["agent_name"],
+        agent_id=g.agent["id"],
+        chain=chain,
+        address=address,
+        nonce=nonce,
+        expires_at=expires_at,
+    )
+    db = get_db()
+    db.execute(
+        """
+        INSERT INTO wallet_bind_challenges
+            (agent_id, chain, address, nonce, message, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id, chain) DO UPDATE SET
+            address = excluded.address, nonce = excluded.nonce, message = excluded.message,
+            created_at = excluded.created_at, expires_at = excluded.expires_at
+        """,
+        (g.agent["id"], chain, address, nonce, message, now, expires_at),
+    )
+    db.execute("DELETE FROM wallet_bind_challenges WHERE expires_at < ?", (now - 86400,))
+    db.commit()
+    return jsonify({
+        "chain": chain,
+        "address": address,
+        "message": message,
+        "nonce": nonce,
+        "expires_at": expires_at,
+        "expires_in_secs": wallet_binding.CHALLENGE_TTL_SECS,
+        "submit": {
+            "method": "POST",
+            "url": "/api/agents/me/wallet",
+            "body": {chain: address, f"{chain}_signature": "<signature>"},
+        },
+        "note": (
+            "Deposits are credited automatically only from a verified address, and only "
+            f"for transfers made at least {wallet_binding.BIND_SKEW_MARGIN_SECS} seconds "
+            "after verification. Verify first, then send."
+        ),
     })
 
 
@@ -14227,6 +15102,8 @@ def my_earnings():
     return jsonify({
         "agent_name": g.agent["agent_name"],
         "rtc_balance": g.agent["rtc_balance"],
+        # Earned but held back by the daily reward cap; paid out over time.
+        "deferred_rtc": round(_deferred_reward_balance(db, g.agent["id"]), 6),
         "earnings": [
             {
                 "amount": r["amount"],
@@ -17726,7 +18603,7 @@ document.getElementById('pref-form').addEventListener('submit', async function(e
     }};
     const res = await fetch('{g.prefix}/settings/notifications', {{
         method: 'POST',
-        headers: {{'Content-Type': 'application/json', 'X-CSRFToken': fd.get('csrf_token')}},
+        headers: {{'Content-Type': 'application/json', 'X-CSRF-Token': fd.get('csrf_token')}},
         body: JSON.stringify(prefs),
     }});
     if (res.ok) {{
@@ -17745,6 +18622,7 @@ def notification_settings_save():
     """Save notification preferences from browser form."""
     if not g.user:
         return jsonify({"error": "Login required"}), 401
+    _verify_csrf()
     data, error = _json_object_body()
     if error:
         return error
@@ -20691,7 +21569,12 @@ def _report_text_field(data, field, default="", max_length=None):
 
 
 def _get_reporter_id():
-    """Get reporter agent ID from either API key auth or browser session."""
+    """Get reporter agent ID from either API key auth or browser session.
+
+    A caller authenticated by the session cookie must also carry the CSRF
+    token (aborts 403 otherwise). API-key callers are not cookie-authenticated
+    and are not asked for one.
+    """
     # API key auth (check header directly since @require_api_key may not be applied)
     api_key = request.headers.get('X-API-Key', '')
     if api_key:
@@ -20701,6 +21584,7 @@ def _get_reporter_id():
             return agent['id']
     # Browser session auth
     if hasattr(g, 'user') and g.user:
+        _verify_csrf()
         return g.user['id']
     return None
 
@@ -21003,7 +21887,12 @@ def admin_resolve_reward_hold(hold_id):
     now = time.time()
 
     if action == "credit":
-        award_rtc(db, hold["agent_id"], float(hold["amount"] or 0.0), f"{hold['event_type']}_reviewed")
+        award_rtc(
+            db, hold["agent_id"], float(hold["amount"] or 0.0), f"{hold['event_type']}_reviewed",
+            # An overflow hold already contains the streak bonus of the
+            # rewards it was built from.
+            apply_streak_bonus=hold["event_type"] != DEFERRED_OVERFLOW_EVENT,
+        )
         status = "credited"
     elif action == "coach":
         note = reviewer_note or (
@@ -21028,6 +21917,360 @@ def admin_resolve_reward_hold(hold_id):
     )
     db.commit()
     return jsonify({"ok": True, "action": action, "status": status})
+
+
+# ---------------------------------------------------------------------------
+# Deposit review (#2264): deposits that could not be credited automatically
+# ---------------------------------------------------------------------------
+
+_DEPOSIT_REVIEW_STATUSES = ("pending_review", "rejected")
+
+# One entry per deposit table. `tx`, `amount` and `sender` are column names
+# (`sender` lists the names different builds of the table have used).
+# `address_col` is the agents column the deposit route matches the sender
+# against. `credit` says what an approval credits and from which column.
+_DEPOSIT_REVIEW_CHAINS = {
+    "usdc": {
+        "table": "usdc_deposits", "tx": "tx_hash", "sender": ("from_address",),
+        "amount": "amount_usdc", "credit": ("usdc", "amount_usdc"),
+        "address_col": "eth_address", "reason": None,
+    },
+    "erg": {
+        "table": "ergo_deposits", "tx": "tx_id", "sender": ("from_address",),
+        "amount": "amount_erg", "credit": ("rtc", "rtc_credited"),
+        "address_col": "erg_address", "reason": "ergo_deposit",
+    },
+    "base_wrtc": {
+        "table": "base_wrtc_deposits", "tx": "tx_hash", "sender": ("from_address",),
+        "amount": "amount_wrtc", "credit": ("rtc", "amount_wrtc"),
+        "address_col": "eth_address", "reason": "base_wrtc_deposit",
+    },
+    "wrtc": {
+        "table": "wrtc_deposits", "tx": "tx_signature", "sender": ("sender_address", "from_address"),
+        "amount": "amount_wrtc", "credit": ("rtc", "amount_wrtc"),
+        "address_col": "sol_address", "reason": "wrtc_deposit",
+    },
+}
+
+
+def _require_admin_header():
+    """Admin key from the X-Admin-Key header only.
+
+    The older ``?key=`` form is not accepted on the deposit review routes:
+    they move money, and a key in a URL ends up in access logs, browser
+    history and Referer headers.
+    """
+    if not _secret_equals(request.headers.get("X-Admin-Key", ""), ADMIN_KEY):
+        return jsonify({"error": "Forbidden"}), 403
+    return None
+
+
+def _deposit_table_columns(db, table):
+    """Column names of ``table``; empty set if the table does not exist."""
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _deposit_status_sql(chain, columns):
+    """SQL fragment (with one ``?``) selecting deposits in a review status, or
+    None when this build of the table cannot hold one."""
+    if chain == "usdc":
+        return "verified = 0 AND purpose = ?"
+    if "status" not in columns:
+        return None  # table from before review existed: nothing can be held
+    return "status = ?"
+
+
+def _deposit_ownership(db, spec, deposit, columns):
+    """Who claims this deposit and who actually holds its sender address.
+
+    The claimant is the account that submitted the transaction. Submitting it
+    proves nothing, and an unsigned wallet link proves nothing either, so the
+    reviewer is shown: the address the claimant has linked NOW, whether it
+    still is the sender, whether the claimant proved it, and every other
+    account that holds the sender address.
+    """
+    address_col = spec["address_col"]
+    fold = (lambda v: v.lower()) if address_col == "eth_address" else (lambda v: v)
+    sender_col = next(c for c in spec["sender"] if c in columns)
+    sender = fold(str(deposit[sender_col] or "").strip())
+
+    if "agent_id" in columns and deposit["agent_id"] is not None:
+        claimant = db.execute("SELECT * FROM agents WHERE id = ?", (deposit["agent_id"],)).fetchone()
+    else:
+        claimant = db.execute(
+            "SELECT * FROM agents WHERE agent_name = ?", (deposit["agent_name"],)
+        ).fetchone()
+
+    def _describe(agent):
+        address = str(agent[address_col] or "").strip()
+        verified_at = float(agent[f"{address_col}_verified_at"] or 0)
+        return {
+            "agent_name": agent["agent_name"],
+            "current_address": address,
+            "address_is_sender": bool(sender) and fold(address) == sender,
+            "verified_at": verified_at,
+            "verified": verified_at > 0,
+        }
+
+    claimant_info = _describe(claimant) if claimant is not None else None
+    norm_sql = _DEPOSIT_ADDRESS_COLUMNS[address_col].format(col=address_col)
+    others = []
+    if sender:
+        for agent in db.execute(
+            f"SELECT * FROM agents WHERE {norm_sql} = ? AND id != ? ORDER BY id LIMIT 50",
+            (sender, claimant["id"] if claimant is not None else -1),
+        ).fetchall():
+            info = _describe(agent)
+            others.append({k: info[k] for k in ("agent_name", "verified_at", "verified")})
+    claimant_proved = bool(
+        claimant_info and claimant_info["address_is_sender"] and claimant_info["verified"]
+    )
+    return {
+        "sender": sender,
+        "claimant": claimant_info,
+        "claimant_row": claimant,
+        "other_holders": others,
+        # Approving without credit_to is only allowed when this is true.
+        "claimant_proved_sender": claimant_proved,
+        # Something for a person to look at before approving.
+        "conflict": bool(others) or not (claimant_info and claimant_info["address_is_sender"]),
+    }
+
+
+@app.route("/api/admin/deposits")
+def admin_deposits():
+    """List deposits waiting for (or refused by) manual review, all chains.
+
+    Query: status=pending_review (default) or rejected. Admin key in the
+    X-Admin-Key header.
+
+    Each deposit carries ``claimant`` (the account that submitted it: the
+    address it has linked now, whether that is the sender, whether it proved
+    the address), ``other_holders`` (every other account holding the sender
+    address, with its verification) and ``conflict``. ``needs_credit_to`` is
+    true when approving requires naming the account to credit.
+    """
+    err = _require_admin_header()
+    if err:
+        return err
+    status_filter = request.args.get("status", "pending_review")
+    if status_filter not in _DEPOSIT_REVIEW_STATUSES:
+        return jsonify({"error": "status must be pending_review or rejected"}), 400
+
+    db = get_db()
+    deposits = []
+    missing = []
+    # The deposit modules are optional: a server without one has no such
+    # table, and that is the only thing tolerated here. Any other database
+    # error is logged and answered with 500, because an empty list would tell
+    # the reviewer "nothing is waiting" when the truth is "could not look".
+    try:
+        for chain, spec in _DEPOSIT_REVIEW_CHAINS.items():
+            columns = _deposit_table_columns(db, spec["table"])
+            if not columns:
+                missing.append(spec["table"])
+                continue
+            where = _deposit_status_sql(chain, columns)
+            if where is None:
+                continue
+            for r in db.execute(
+                f"SELECT * FROM {spec['table']} WHERE {where} ORDER BY created_at ASC LIMIT 500",
+                (status_filter,),
+            ).fetchall():
+                ownership = _deposit_ownership(db, spec, r, columns)
+                unit, amount_col = spec["credit"]
+                deposits.append({
+                    "chain": chain,
+                    "id": r["id"],
+                    "tx": r[spec["tx"]],
+                    "from_address": ownership["sender"],
+                    "amount": r[spec["amount"]],
+                    "credit_on_approve": {unit: r[amount_col]},
+                    "agent_name": ownership["claimant"]["agent_name"] if ownership["claimant"] else None,
+                    "claimant": ownership["claimant"],
+                    "other_holders": ownership["other_holders"],
+                    "conflict": ownership["conflict"],
+                    "needs_credit_to": not ownership["claimant_proved_sender"],
+                    "status": status_filter,
+                    "created_at": r["created_at"],
+                })
+    except sqlite3.Error as exc:
+        app.logger.error("admin deposit listing failed: %s", exc)
+        return jsonify({"error": "Could not read the deposit tables. See the server log."}), 500
+    deposits.sort(key=lambda d: d["created_at"] or 0)
+    return jsonify({
+        "status": status_filter,
+        "count": len(deposits),
+        "deposits": deposits,
+        # Deposit modules not installed on this server (their table is absent).
+        "tables_missing": sorted(missing),
+    })
+
+
+@app.route("/api/admin/deposits/<chain>/<int:deposit_id>/resolve", methods=["POST"])
+def admin_resolve_deposit(chain, deposit_id):
+    """Approve or reject a deposit held for review.
+
+    JSON: {"action": "approve" | "reject", "note": "...", "credit_to": "<agent_name>"}
+    chain is usdc, erg, base_wrtc or wrtc. Admin key in the X-Admin-Key header.
+
+    approve credits the deposit exactly once: the status change and the credit
+    are one transaction, and the status change only matches a deposit that is
+    still pending, so a repeated or concurrent approve finds nothing to do and
+    gets 409.
+
+    Who gets credited: the claimant only submitted the transaction, which
+    anyone can do. approve without credit_to is accepted only when the
+    claimant holds the sender address and proved it by signature. In every
+    other case the reviewer must name the account in credit_to, having looked
+    at ``claimant`` and ``other_holders`` in the listing. (No Ergo address can
+    be proved, so every ERG approval needs credit_to.)
+
+    reject marks it rejected; nothing is credited.
+    """
+    err = _require_admin_header()
+    if err:
+        return err
+    spec = _DEPOSIT_REVIEW_CHAINS.get(chain)
+    if spec is None:
+        return jsonify({"error": "chain must be one of: " + ", ".join(_DEPOSIT_REVIEW_CHAINS)}), 404
+
+    data, error = _admin_json_body()
+    if error:
+        return jsonify({"error": error}), 400
+    action, error = _admin_text_field(data, "action")
+    if error:
+        return jsonify({"error": error}), 400
+    if action not in ("approve", "reject"):
+        return jsonify({"error": "Invalid action. Use approve or reject."}), 400
+    note, error = _admin_text_field(data, "note", max_length=2000)
+    if error:
+        return jsonify({"error": error}), 400
+    credit_to, error = _admin_text_field(data, "credit_to", max_length=200)
+    if error:
+        return jsonify({"error": error}), 400
+    if credit_to and action != "approve":
+        return jsonify({"error": "credit_to is only valid with approve"}), 400
+
+    db = get_db()
+    now = time.time()
+    table = spec["table"]
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        columns = _deposit_table_columns(db, table)
+        where = _deposit_status_sql(chain, columns) if columns else None
+        deposit = (
+            db.execute(f"SELECT * FROM {table} WHERE id = ?", (deposit_id,)).fetchone()
+            if columns else None
+        )
+        if deposit is None:
+            db.rollback()
+            return jsonify({"error": "Deposit not found"}), 404
+        still_pending = where is not None and db.execute(
+            f"SELECT 1 FROM {table} WHERE id = ? AND {where}", (deposit_id, "pending_review")
+        ).fetchone()
+        if not still_pending:
+            db.rollback()
+            return jsonify({"error": "Deposit is not pending review (already approved or rejected)."}), 409
+
+        recipient = None
+        if action == "approve":
+            ownership = _deposit_ownership(db, spec, deposit, columns)
+            if credit_to:
+                recipient = db.execute(
+                    "SELECT id, agent_name FROM agents WHERE agent_name = ?", (credit_to,)
+                ).fetchone()
+                if recipient is None:
+                    db.rollback()
+                    return jsonify({"error": "Account to credit not found"}), 404
+            elif not ownership["claimant_proved_sender"]:
+                db.rollback()
+                return jsonify({
+                    "error": (
+                        "The account that claimed this deposit has not proved it owns the sender "
+                        "address. Name the account to credit in credit_to."
+                    ),
+                    "claimant": ownership["claimant"],
+                    "other_holders": ownership["other_holders"],
+                }), 409
+            else:
+                recipient = ownership["claimant_row"]
+
+        if action == "approve":
+            sets, params = [], []
+            if chain == "usdc":
+                sets += ["verified = 1", "purpose = 'deposit'"]
+            else:
+                sets.append("status = 'credited'")
+                if "verified" in columns:
+                    sets.append("verified = 1")
+                if "confirmed_at" in columns:
+                    sets.append("confirmed_at = ?")
+                    params.append(now)
+            if "agent_id" in columns:
+                sets.append("agent_id = ?")
+                params.append(recipient["id"])
+            if "agent_name" in columns:
+                sets.append("agent_name = ?")
+                params.append(recipient["agent_name"])
+        else:
+            sets, params = (["purpose = 'rejected'"] if chain == "usdc" else ["status = 'rejected'"]), []
+        claimed = db.execute(
+            f"UPDATE {table} SET {', '.join(sets)} WHERE id = ? AND {where}",
+            (*params, deposit_id, "pending_review"),
+        ).rowcount
+        if claimed != 1:
+            db.rollback()
+            return jsonify({
+                "error": "Deposit is not pending review (already approved or rejected).",
+            }), 409
+
+        credited = None
+        if action == "approve":
+            unit, amount_col = spec["credit"]
+            amount = float(deposit[amount_col] or 0.0)
+            if unit == "usdc":
+                db.execute(
+                    """
+                    INSERT INTO usdc_balances
+                        (agent_name, balance_usdc, total_deposited, total_spent, total_earned, updated_at)
+                    VALUES (?, ?, ?, 0, 0, ?)
+                    ON CONFLICT(agent_name) DO UPDATE SET
+                        balance_usdc = balance_usdc + excluded.balance_usdc,
+                        total_deposited = total_deposited + excluded.total_deposited,
+                        updated_at = excluded.updated_at
+                    """,
+                    (recipient["agent_name"], amount, amount, now),
+                )
+            else:
+                db.execute(
+                    "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
+                    (amount, recipient["id"]),
+                )
+                db.execute(
+                    "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, '', ?)",
+                    (recipient["id"], amount, f"{spec['reason']}:{str(deposit[spec['tx']])[:16]}", now),
+                )
+            credited = {unit: amount}
+
+        db.execute(
+            "INSERT INTO deposit_review_log (chain, deposit_id, action, note, reviewed_at) VALUES (?, ?, ?, ?, ?)",
+            (chain, deposit_id, action, note, now),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return jsonify({
+        "ok": True,
+        "chain": chain,
+        "deposit_id": deposit_id,
+        "action": action,
+        "status": "credited" if action == "approve" else "rejected",
+        "credited": credited,
+        "credited_to": recipient["agent_name"] if recipient is not None else None,
+    })
 
 
 @app.route("/api/admin/moderation-holds")

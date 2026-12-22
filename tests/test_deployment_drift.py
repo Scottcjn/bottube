@@ -453,8 +453,10 @@ def test_repository_configs_are_valid_offline():
     assert policy["inventory"]["openapi_operations"] == 31
     # 354 on main + 12 prod-only routes merged by the Dec 2026 prod reconcile
     # + 3 scheduled-publishing routes (GET /api/videos/scheduled,
-    # GET+POST /api/admin/publish-sweep).
-    assert policy["inventory"]["application_operations"] == 369
+    # GET+POST /api/admin/publish-sweep)
+    # + 3 wallet-proof / deposit-review routes (GET /api/agents/me/wallet/challenge,
+    # GET /api/admin/deposits, POST /api/admin/deposits/<chain>/<id>/resolve).
+    assert policy["inventory"]["application_operations"] == 372
     assert len(policy["drift"]["missing_in_code"]) == 23
     assert canary["status"] == "pass"
     assert canary["inventory"]["canary_operations"] == 14

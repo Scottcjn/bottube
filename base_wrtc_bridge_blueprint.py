@@ -26,6 +26,7 @@ import requests as http_requests
 from flask import Blueprint, g, jsonify, render_template, request
 
 from bottube_db import resolve_db_path
+from wallet_binding import claimed_by_another_account, deposit_autocredit_decision, verified_at_of
 
 base_wrtc_bp = Blueprint("base_wrtc_bridge", __name__)
 
@@ -226,6 +227,26 @@ def _parse_history_limit(default: int = 50, max_value: int = 200):
 
 # ─── On-Chain Verification ────────────────────────────────────
 
+def get_block_timestamp(block_number_hex):
+    """Unix time of a Base block, or None if it cannot be read. None sends the
+    deposit to manual review; it is never guessed."""
+    try:
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "eth_getBlockByNumber",
+            "params": [block_number_hex, False],
+            "id": 3,
+        }
+        resp = http_requests.post(BASE_RPC, json=payload, timeout=10)
+        if not resp.ok:
+            return None
+        block = resp.json().get("result") or {}
+        timestamp = int(block.get("timestamp"), 16)
+        return timestamp if timestamp > 0 else None
+    except Exception:
+        return None
+
+
 def verify_base_wrtc_transfer(tx_hash):
     """Verify a wRTC ERC-20 transfer on Base chain via JSON-RPC.
 
@@ -294,6 +315,7 @@ def verify_base_wrtc_transfer(tx_hash):
                     "amount_raw": str(amount_raw),
                     "amount_wrtc": amount_wrtc,
                     "block_number": block_number,
+                    "block_timestamp": get_block_timestamp(result.get("blockNumber")),
                     "chain": "base",
                 }, None
 
@@ -312,7 +334,7 @@ def _get_authenticated_agent():
         return None
     db = get_db()
     return db.execute(
-        "SELECT id, agent_name, eth_address, rtc_balance FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
+        "SELECT * FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
         (api_key,),
     ).fetchone()
 
@@ -396,7 +418,13 @@ def base_bridge_deposit():
     ).fetchone()
     if existing:
         if existing["agent_id"] != agent["id"]:
-            return jsonify({"error": "Transaction already claimed by another account"}), 409
+            return jsonify(claimed_by_another_account(
+                pending_review=existing["status"] == "pending_review",
+                caller_address=agent["eth_address"],
+                caller_verified_at=verified_at_of(agent, "eth_address_verified_at"),
+                sender=existing["from_address"],
+                case_insensitive=True,
+            )), 409
         return jsonify({"ok": True, "idempotent": True, "deposit": dict(existing)})
 
     # Verify on-chain
@@ -439,6 +467,50 @@ def base_bridge_deposit():
         return jsonify(
             {"error": f"Minimum deposit is {BASE_MIN_DEPOSIT} wRTC", "received": transfer["amount_wrtc"]}
         ), 400
+
+    # SECURITY (#2264): same gate as the USDC deposit. A matching address that
+    # the account only typed in proves nothing. Auto-credit needs the address
+    # verified by signature, before the transfer (with the clock-skew margin).
+    # Anything else is recorded uncredited for /api/admin/deposits.
+    autocredit, review_reason = deposit_autocredit_decision(
+        verified_at=verified_at_of(agent, "eth_address_verified_at"),
+        block_timestamp=transfer.get("block_timestamp"),
+    )
+    if not autocredit:
+        db.execute(
+            """
+            INSERT INTO base_wrtc_deposits (
+                tx_hash, from_address, amount_wrtc, agent_id, agent_name,
+                block_number, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending_review', ?)
+            """,
+            (
+                transfer["tx_hash"],
+                transfer["from_address"],
+                transfer["amount_wrtc"],
+                agent["id"],
+                agent["agent_name"],
+                transfer["block_number"],
+                time.time(),
+            ),
+        )
+        db.commit()
+        return jsonify(
+            {
+                "ok": True,
+                "status": "pending_review",
+                "credited": False,
+                "reason": review_reason,
+                "message": (
+                    "Deposit recorded but not credited. It needs a manual review because the "
+                    "sender wallet was not verified by this account before the transfer. "
+                    "To have future deposits credited automatically, verify the wallet first: "
+                    "GET /api/agents/me/wallet/challenge."
+                ),
+                "chain": "base",
+                "deposit": transfer,
+            }
+        ), 202
 
     # Record deposit and credit balance
     db.execute(
@@ -767,7 +839,8 @@ def base_bridge_stats():
     init_base_wrtc_tables(db)
 
     dep = db.execute(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_wrtc), 0) AS total FROM base_wrtc_deposits"
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_wrtc), 0) AS total FROM base_wrtc_deposits "
+        "WHERE status = 'credited'"
     ).fetchone()
     wd = db.execute(
         "SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_wrtc), 0) AS total FROM base_wrtc_withdrawals"
