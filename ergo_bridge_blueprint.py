@@ -25,6 +25,7 @@ import time
 import urllib.request
 
 from bottube_db import resolve_db_path
+from wallet_binding import deposit_autocredit_decision
 
 ergo_bp = Blueprint("ergo_bridge", __name__)
 log = logging.getLogger("ergo_bridge")
@@ -197,11 +198,18 @@ def verify_ergo_tx(tx_id):
     if not from_address:
         return {"ok": False, "error": "Could not determine sender address"}
 
+    # Explorer reports the block time in milliseconds; None if absent.
+    try:
+        block_timestamp = float(tx_data.get("timestamp")) / 1000.0
+    except (TypeError, ValueError):
+        block_timestamp = None
+
     return {
         "ok": True,
         "amount_erg": round(amount_erg, 9),
         "from_address": from_address,
         "confirmations": confirmations,
+        "block_timestamp": block_timestamp,
         "tx_id": tx_id,
     }
 
@@ -379,14 +387,14 @@ def ergo_deposit():
     db = get_db()
     if api_key:
         agent = db.execute(
-            "SELECT id, erg_address FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
+            "SELECT * FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
             (api_key,),
         ).fetchone()
         if not agent:
             return jsonify({"error": "Invalid API key"}), 401
     else:
         agent = db.execute(
-            "SELECT id, erg_address FROM agents WHERE id = ? AND COALESCE(is_banned, 0) = 0",
+            "SELECT * FROM agents WHERE id = ? AND COALESCE(is_banned, 0) = 0",
             (user_id,),
         ).fetchone()
         if not agent:
@@ -455,6 +463,39 @@ def ergo_deposit():
     fee_erg = round(amount_erg * DEPOSIT_FEE_PERCENT / 100, 9)
     net_erg = round(amount_erg - fee_erg, 9)
     rtc_amount = round(net_erg * ERG_TO_RTC_RATE, 6)
+
+    # SECURITY (#2264): same gate as the USDC deposit. Auto-credit needs an
+    # address this account proved it controls, verified before the transfer.
+    # Ergo signatures cannot be verified here (no library), so no Ergo address
+    # is ever verified and every ERG deposit takes this branch today: it is
+    # recorded with the RTC it would earn, credited nothing, and waits for a
+    # person at /api/admin/deposits. The branch below it is kept so that the
+    # day Ergo proof exists, only wallet_binding has to change.
+    verified_at = agent["erg_address_verified_at"] if "erg_address_verified_at" in agent.keys() else 0
+    autocredit, review_reason = deposit_autocredit_decision(
+        verified_at=verified_at,
+        block_timestamp=result.get("block_timestamp"),
+    )
+    if not autocredit:
+        db.execute(
+            "INSERT INTO ergo_deposits (tx_id, from_address, amount_erg, fee_erg, net_erg, "
+            "rtc_credited, agent_id, confirmations, status, created_at, confirmed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?, 0)",
+            (tx_id, result["from_address"], amount_erg, fee_erg, net_erg,
+             rtc_amount, agent_id, confirmations, time.time()),
+        )
+        db.commit()
+        return jsonify({
+            "ok": True,
+            "status": "pending_review",
+            "credited": False,
+            "reason": review_reason,
+            "message": "Deposit recorded but not credited yet. ERG deposits are credited after a manual review.",
+            "tx_id": tx_id,
+            "amount_erg": amount_erg,
+            "rtc_pending": rtc_amount,
+            "confirmations": confirmations,
+        }), 202
 
     # Record deposit
     db.execute(

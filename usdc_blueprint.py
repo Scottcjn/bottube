@@ -14,6 +14,7 @@ import os
 import requests as http_requests
 
 from bottube_db import resolve_db_path
+from wallet_binding import deposit_autocredit_decision
 
 usdc_bp = Blueprint('usdc', __name__)
 
@@ -363,17 +364,17 @@ def usdc_deposit():
     # the credential from the request (agents.agent_name is UNIQUE).
     try:
         account_row = db.execute(
-            "SELECT eth_address, eth_address_bound_at FROM agents WHERE agent_name = ?",
+            "SELECT eth_address, eth_address_verified_at FROM agents WHERE agent_name = ?",
             (agent_name,),
         ).fetchone()
-        bound_at = float((account_row["eth_address_bound_at"] if account_row else 0) or 0)
+        verified_at = (account_row["eth_address_verified_at"] if account_row else 0) or 0
     except sqlite3.OperationalError:
-        # Schema without the bind-time column: the bind time is unknown, which
-        # is handled below as "not provably bound before the transfer".
+        # Schema without the verification column: ownership is unproven, which
+        # is handled below as "not verified" (manual review).
         account_row = db.execute(
             "SELECT eth_address FROM agents WHERE agent_name = ?", (agent_name,)
         ).fetchone()
-        bound_at = 0.0
+        verified_at = 0
     account_eth = ((account_row["eth_address"] if account_row else "") or "").strip().lower()
     if not account_eth:
         return jsonify({
@@ -389,28 +390,19 @@ def usdc_deposit():
             "onchain_sender": transfer["from_address"],
         }), 403
 
-    # SECURITY (#2264): the wallet binding above is self-asserted, so matching
-    # the sender is only meaningful if the address was bound BEFORE the
-    # transfer happened. Otherwise anyone can watch the treasury for a transfer
-    # from an address nobody has bound yet, bind it, and claim the credit.
-    # Auto-credit needs all three: a known bind time, a known block time, and
-    # bind time earlier than block time. Anything else is recorded uncredited
-    # (verified = 0, purpose = 'pending_review') for a person to decide.
-    block_timestamp = transfer.get("block_timestamp")
-    try:
-        block_timestamp = float(block_timestamp) if block_timestamp else 0.0
-    except (TypeError, ValueError):
-        block_timestamp = 0.0
-    if not math.isfinite(block_timestamp):
-        block_timestamp = 0.0
-    bound_before_transfer = bound_at > 0 and block_timestamp > 0 and bound_at < block_timestamp
-    if not bound_before_transfer:
-        if bound_at <= 0:
-            review_reason = "wallet bind time unknown"
-        elif block_timestamp <= 0:
-            review_reason = "transfer block time unavailable"
-        else:
-            review_reason = "wallet was linked after the transfer"
+    # SECURITY (#2264): matching the sender is only meaningful if this account
+    # proved it controls that address (signed challenge, see wallet_binding)
+    # and did so BEFORE the transfer, with a margin for clock skew. An
+    # unsigned, self-asserted link proves nothing: anyone can watch the
+    # treasury for a transfer and type the sender's address into their
+    # profile. Anything short of that is recorded uncredited (verified = 0,
+    # purpose = 'pending_review') for a person to decide through
+    # /api/admin/deposits.
+    autocredit, review_reason = deposit_autocredit_decision(
+        verified_at=verified_at,
+        block_timestamp=transfer.get("block_timestamp"),
+    )
+    if not autocredit:
         db.execute("""
             INSERT INTO usdc_deposits (tx_hash, from_address, to_address, amount_raw, amount_usdc,
                                        agent_name, purpose, chain, block_number, verified, created_at)
@@ -426,7 +418,9 @@ def usdc_deposit():
             "reason": review_reason,
             "message": (
                 "Deposit recorded but not credited. It needs a manual review because "
-                "the sender wallet was not linked to this account before the transfer."
+                "the sender wallet was not verified by this account before the transfer. "
+                "To have future deposits credited automatically, verify the wallet first: "
+                "GET /api/agents/me/wallet/challenge."
             ),
             "deposit": {
                 "tx_hash": tx_hash,

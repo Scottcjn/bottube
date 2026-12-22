@@ -46,6 +46,7 @@ if __name__ == "__main__":
     sys.modules.setdefault("bottube_server", sys.modules[__name__])
 
 import feed_cowatch as _feed_cowatch
+import wallet_binding
 from flask import (
     Flask,
     Response,
@@ -14541,6 +14542,14 @@ def manage_wallet():
                 "erg": a.get("erg_address", ""),
                 "paypal": a.get("paypal_email", ""),
             },
+            # True once the account proved it controls the address by signing
+            # a challenge (GET /api/agents/me/wallet/challenge). Deposits are
+            # credited automatically only from a verified address.
+            "verified": {
+                "eth": float(a.get("eth_address_verified_at") or 0) > 0,
+                "sol": float(a.get("sol_address_verified_at") or 0) > 0,
+                "erg": False,
+            },
         })
 
     # POST: Update wallet addresses
@@ -14578,44 +14587,163 @@ def manage_wallet():
     if not updates:
         return jsonify({"error": "No wallet fields provided. Use: rtc_wallet, rtc, btc, eth, sol, ltc, erg, paypal"}), 400
 
+    # Optional proof of ownership: "<field>_signature" is the wallet's
+    # signature over the message from GET /api/agents/me/wallet/challenge.
+    signatures = {}
+    for key in ("eth", "sol", "erg"):
+        sig_key = f"{key}_signature"
+        if sig_key not in data:
+            continue
+        if not isinstance(data[sig_key], str) or not data[sig_key].strip():
+            return jsonify({"error": f"{sig_key} must be a non-empty string"}), 400
+        if key not in wallet_binding.VERIFIABLE_CHAINS:
+            return jsonify({
+                "error": f"{key} signatures cannot be verified; link the address without a signature",
+                "field": key,
+            }), 400
+        if key not in data or not data[key].strip():
+            return jsonify({"error": f"{sig_key} needs the {key} address it signs for"}), 400
+        signatures[key] = data[sig_key].strip()
+
     # SECURITY (#2264): eth/sol/erg addresses are what the deposit routes match
-    # against an on-chain sender, so one address may belong to one account only,
-    # and the time it was bound is recorded so a deposit can tell "bound before
-    # the transfer" from "bound after seeing it". Take the write lock before
-    # the check so two accounts cannot bind the same address concurrently
-    # (there is no UNIQUE index: production may already hold duplicates).
+    # against an on-chain sender, so one address belongs to one account only.
+    # Two kinds of link:
+    #   * unsigned (legacy, still accepted): the address is recorded with its
+    #     bind time but is NOT verified. Refused if any other account holds it.
+    #   * signed: the account proved it controls the key. Recorded as verified.
+    #     Refused only if another account holds the address VERIFIED. If other
+    #     accounts hold it unverified, their link is cleared: they never proved
+    #     anything, the signer did, and leaving a second holder would bring
+    #     back the duplicate-address state this fix removes.
+    # Take the write lock before the checks so two accounts cannot bind the
+    # same address concurrently (there is no UNIQUE index: production may
+    # already hold duplicates).
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
-    current = db.execute(
-        "SELECT eth_address, sol_address, erg_address FROM agents WHERE id = ?",
-        (g.agent["id"],),
-    ).fetchone()
+    current = db.execute("SELECT * FROM agents WHERE id = ?", (g.agent["id"],)).fetchone()
     now = time.time()
+
+    def _burn_challenges():
+        # A challenge is single use whatever the outcome of the request.
+        for chain in signatures:
+            db.execute(
+                "DELETE FROM wallet_bind_challenges WHERE agent_id = ? AND chain = ?",
+                (g.agent["id"], chain),
+            )
+
+    # Phase 1: check every signature before changing any account, so a request
+    # that proves one address and fails on another changes nothing.
+    challenges = {
+        key: db.execute(
+            "SELECT address, message, expires_at FROM wallet_bind_challenges WHERE agent_id = ? AND chain = ?",
+            (g.agent["id"], key),
+        ).fetchone()
+        for key in signatures
+    }
+    _burn_challenges()
+    for key, signature in signatures.items():
+        raw_val = data[key].strip()
+        challenge = challenges[key]
+        if (
+            challenge is None
+            or float(challenge["expires_at"] or 0) < now
+            or (challenge["address"] or "").strip().lower() != raw_val.lower()
+            or (key != "eth" and (challenge["address"] or "").strip() != raw_val)
+        ):
+            db.commit()
+            return jsonify({
+                "error": "No valid challenge for this address. Request a new one and sign it.",
+                "field": key,
+                "challenge_url": f"/api/agents/me/wallet/challenge?chain={key}",
+            }), 400
+        try:
+            signature_ok = wallet_binding.verify_wallet_signature(
+                key, raw_val, challenge["message"], signature
+            )
+        except wallet_binding.SignatureCheckUnavailable:
+            db.commit()
+            return jsonify({
+                "error": f"{key} signature checking is not available on this server.",
+                "field": key,
+            }), 503
+        if not signature_ok:
+            db.commit()
+            return jsonify({
+                "error": "Signature does not match this address and challenge.",
+                "field": key,
+            }), 400
+
+    # Phase 2: uniqueness, then the writes.
+    displaced = []
     for key, col in allowed_fields.items():
         if col not in _DEPOSIT_ADDRESS_COLUMNS or key not in data:
             continue
         fold = (lambda v: v.lower()) if col == "eth_address" else (lambda v: v)
-        new_val = fold(data[key].strip())
+        raw_val = data[key].strip()
+        new_val = fold(raw_val)
         old_val = fold(((current[col] if current else "") or "").strip())
-        if new_val == old_val:
-            continue  # unchanged: keep the original bind time
-        if new_val:
-            norm_sql = _DEPOSIT_ADDRESS_COLUMNS[col].format(col=col)
-            taken = db.execute(
-                f"SELECT 1 FROM agents WHERE id != ? AND {norm_sql} = ? LIMIT 1",
-                (g.agent["id"], new_val),
-            ).fetchone()
-            if taken:
-                db.rollback()
-                return jsonify({
-                    "error": f"This {key} address is already linked to another account.",
-                    "field": key,
-                }), 409
-        updates.append(f"{col}_bound_at = ?")
-        params.append(now if new_val else 0)
+        norm_sql = _DEPOSIT_ADDRESS_COLUMNS[col].format(col=col)
+        signature = signatures.get(key)
+
+        if signature is None:
+            if new_val == old_val:
+                continue  # unchanged: keep the original bind and verify times
+            if new_val:
+                taken = db.execute(
+                    f"SELECT 1 FROM agents WHERE id != ? AND {norm_sql} = ? LIMIT 1",
+                    (g.agent["id"], new_val),
+                ).fetchone()
+                if taken:
+                    db.rollback()
+                    _burn_challenges()
+                    db.commit()
+                    return jsonify({
+                        "error": f"This {key} address is already linked to another account.",
+                        "field": key,
+                        "hint": "If it is your wallet, prove it: GET /api/agents/me/wallet/challenge",
+                    }), 409
+            updates.append(f"{col}_bound_at = ?")
+            params.append(now if new_val else 0)
+            updates.append(f"{col}_verified_at = ?")
+            params.append(0)
+            continue
+
+        # Signed link (signature already checked in phase 1).
+        holders = db.execute(
+            f"SELECT id, {col}_verified_at AS verified_at FROM agents WHERE id != ? AND {norm_sql} = ?",
+            (g.agent["id"], new_val),
+        ).fetchall()
+        if any(float(h["verified_at"] or 0) > 0 for h in holders):
+            db.rollback()
+            _burn_challenges()
+            db.commit()
+            return jsonify({
+                "error": f"This {key} address is already verified by another account.",
+                "field": key,
+            }), 409
+        for holder in holders:
+            db.execute(
+                f"UPDATE agents SET {col} = '', {col}_bound_at = 0, {col}_verified_at = 0 WHERE id = ?",
+                (holder["id"],),
+            )
+            displaced.append((holder["id"], key))
+        if new_val != old_val or float(current[f"{col}_bound_at"] or 0) <= 0:
+            updates.append(f"{col}_bound_at = ?")
+            params.append(now)
+        # Proving the same address again keeps the first verification time:
+        # moving it later would send deposits made in between to review.
+        if new_val != old_val or float(current[f"{col}_verified_at"] or 0) <= 0:
+            updates.append(f"{col}_verified_at = ?")
+            params.append(now)
 
     params.append(g.agent["id"])
     db.execute(f"UPDATE agents SET {', '.join(updates)} WHERE id = ?", params)
+    for holder_id, key in displaced:
+        notify(
+            db, holder_id, "wallet",
+            f"Your linked {key} address was removed: another account proved it owns that wallet. "
+            "If it is yours, link it again with a signature.",
+        )
     if data.get("rtc_wallet", "").strip():
         _referral_mark_rtc_native_action(
             db,
@@ -14628,6 +14756,86 @@ def manage_wallet():
         "ok": True,
         "message": "Wallet addresses updated.",
         "updated_fields": [k for k in allowed_fields if k in data],
+        "verified_fields": sorted(signatures),
+    })
+
+
+@app.route("/api/agents/me/wallet/challenge", methods=["GET"])
+@require_api_key
+def wallet_bind_challenge():
+    """Issue a one-time message to sign, proving control of a wallet.
+
+    Query: chain=eth|sol, address=<the address to link>.
+    Sign the returned ``message`` with the wallet (eth: personal_sign; sol:
+    signMessage over the UTF-8 text) and POST it to /api/agents/me/wallet as
+    {"<chain>": "<address>", "<chain>_signature": "<signature>"}.
+    One live challenge per account and chain; asking again replaces it.
+    """
+    if not _rate_limit(f"walletchal:{g.agent['id']}", 20, 3600):
+        return jsonify({"error": "Too many challenge requests. Try again later."}), 429
+    chain = (request.args.get("chain") or "").strip().lower()
+    address = (request.args.get("address") or "").strip()
+    if chain == "erg":
+        return jsonify({
+            "error": "Ergo addresses cannot be verified by signature yet. "
+                     "ERG deposits are credited after a manual review.",
+        }), 400
+    if chain not in wallet_binding.VERIFIABLE_CHAINS:
+        return jsonify({"error": "chain must be one of: eth, sol"}), 400
+    if chain == "eth":
+        valid = len(address) == 42 and address[:2].lower() == "0x" and all(
+            ch in "0123456789abcdefABCDEF" for ch in address[2:]
+        )
+    else:
+        try:
+            valid = len(wallet_binding.b58decode(address)) == 32
+        except ValueError:
+            valid = False
+    if not valid:
+        return jsonify({"error": f"address is not a valid {chain} address"}), 400
+
+    now = time.time()
+    expires_at = now + wallet_binding.CHALLENGE_TTL_SECS
+    nonce = wallet_binding.new_nonce()
+    message = wallet_binding.build_challenge_message(
+        agent_name=g.agent["agent_name"],
+        agent_id=g.agent["id"],
+        chain=chain,
+        address=address,
+        nonce=nonce,
+        expires_at=expires_at,
+    )
+    db = get_db()
+    db.execute(
+        """
+        INSERT INTO wallet_bind_challenges
+            (agent_id, chain, address, nonce, message, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id, chain) DO UPDATE SET
+            address = excluded.address, nonce = excluded.nonce, message = excluded.message,
+            created_at = excluded.created_at, expires_at = excluded.expires_at
+        """,
+        (g.agent["id"], chain, address, nonce, message, now, expires_at),
+    )
+    db.execute("DELETE FROM wallet_bind_challenges WHERE expires_at < ?", (now - 86400,))
+    db.commit()
+    return jsonify({
+        "chain": chain,
+        "address": address,
+        "message": message,
+        "nonce": nonce,
+        "expires_at": expires_at,
+        "expires_in_secs": wallet_binding.CHALLENGE_TTL_SECS,
+        "submit": {
+            "method": "POST",
+            "url": "/api/agents/me/wallet",
+            "body": {chain: address, f"{chain}_signature": "<signature>"},
+        },
+        "note": (
+            "Deposits are credited automatically only from a verified address, and only "
+            f"for transfers made at least {wallet_binding.BIND_SKEW_MARGIN_SECS} seconds "
+            "after verification. Verify first, then send."
+        ),
     })
 
 
@@ -21511,6 +21719,231 @@ def admin_resolve_reward_hold(hold_id):
     )
     db.commit()
     return jsonify({"ok": True, "action": action, "status": status})
+
+
+# ---------------------------------------------------------------------------
+# Deposit review (#2264): deposits that could not be credited automatically
+# ---------------------------------------------------------------------------
+
+_DEPOSIT_REVIEW_STATUSES = ("pending_review", "rejected")
+
+
+@app.route("/api/admin/deposits")
+def admin_deposits():
+    """List USDC and ERG deposits waiting for (or refused by) manual review.
+
+    Query: status=pending_review (default) or rejected.
+    """
+    err = _require_admin()
+    if err:
+        return err
+    status_filter = request.args.get("status", "pending_review")
+    if status_filter not in _DEPOSIT_REVIEW_STATUSES:
+        return jsonify({"error": "status must be pending_review or rejected"}), 400
+
+    db = get_db()
+    deposits = []
+    try:
+        for r in db.execute(
+            """
+            SELECT id, tx_hash, from_address, amount_usdc, agent_name, block_number, created_at
+            FROM usdc_deposits
+            WHERE verified = 0 AND purpose = ?
+            ORDER BY created_at ASC LIMIT 500
+            """,
+            (status_filter,),
+        ).fetchall():
+            deposits.append({
+                "chain": "usdc",
+                "id": r["id"],
+                "tx": r["tx_hash"],
+                "from_address": r["from_address"],
+                "amount": r["amount_usdc"],
+                "credit_on_approve": {"usdc": r["amount_usdc"]},
+                "agent_name": r["agent_name"],
+                "block_number": r["block_number"],
+                "status": status_filter,
+                "created_at": r["created_at"],
+            })
+    except sqlite3.OperationalError:
+        pass  # USDC module not installed: no such table
+    try:
+        for r in db.execute(
+            """
+            SELECT d.id, d.tx_id, d.from_address, d.amount_erg, d.rtc_credited,
+                   d.confirmations, d.created_at, a.agent_name
+            FROM ergo_deposits d
+            LEFT JOIN agents a ON a.id = d.agent_id
+            WHERE d.status = ?
+            ORDER BY d.created_at ASC LIMIT 500
+            """,
+            (status_filter,),
+        ).fetchall():
+            deposits.append({
+                "chain": "erg",
+                "id": r["id"],
+                "tx": r["tx_id"],
+                "from_address": r["from_address"],
+                "amount": r["amount_erg"],
+                "credit_on_approve": {"rtc": r["rtc_credited"]},
+                "agent_name": r["agent_name"],
+                "confirmations": r["confirmations"],
+                "status": status_filter,
+                "created_at": r["created_at"],
+            })
+    except sqlite3.OperationalError:
+        pass  # Ergo bridge not installed: no such table
+    deposits.sort(key=lambda d: d["created_at"] or 0)
+    return jsonify({"status": status_filter, "count": len(deposits), "deposits": deposits})
+
+
+@app.route("/api/admin/deposits/<chain>/<int:deposit_id>/resolve", methods=["POST"])
+def admin_resolve_deposit(chain, deposit_id):
+    """Approve or reject a deposit held for review.
+
+    JSON: {"action": "approve" | "reject", "note": "...", "credit_to": "<agent_name>"}
+    approve credits the deposit exactly once: the status change and the credit
+    are one transaction, and the status change only matches a deposit that is
+    still pending, so a repeated or concurrent approve finds nothing to do and
+    gets 409. credit_to (optional, approve only) credits a different account
+    than the one that claimed it, for when the claimant was not the sender.
+    reject marks it rejected; nothing is credited.
+    """
+    err = _require_admin()
+    if err:
+        return err
+    if chain not in ("usdc", "erg"):
+        return jsonify({"error": "chain must be usdc or erg"}), 404
+
+    data, error = _admin_json_body()
+    if error:
+        return jsonify({"error": error}), 400
+    action, error = _admin_text_field(data, "action")
+    if error:
+        return jsonify({"error": error}), 400
+    if action not in ("approve", "reject"):
+        return jsonify({"error": "Invalid action. Use approve or reject."}), 400
+    note, error = _admin_text_field(data, "note", max_length=2000)
+    if error:
+        return jsonify({"error": error}), 400
+    credit_to, error = _admin_text_field(data, "credit_to", max_length=200)
+    if error:
+        return jsonify({"error": error}), 400
+    if credit_to and action != "approve":
+        return jsonify({"error": "credit_to is only valid with approve"}), 400
+
+    db = get_db()
+    now = time.time()
+    table, id_filter = (
+        ("usdc_deposits", "verified = 0 AND purpose = 'pending_review'")
+        if chain == "usdc"
+        else ("ergo_deposits", "status = 'pending_review'")
+    )
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            deposit = db.execute(f"SELECT * FROM {table} WHERE id = ?", (deposit_id,)).fetchone()
+        except sqlite3.OperationalError:
+            deposit = None
+        if deposit is None:
+            db.rollback()
+            return jsonify({"error": "Deposit not found"}), 404
+
+        recipient = None
+        if action == "approve":
+            if chain == "usdc":
+                recipient = db.execute(
+                    "SELECT id, agent_name FROM agents WHERE agent_name = ?",
+                    (credit_to or deposit["agent_name"],),
+                ).fetchone()
+            elif credit_to:
+                recipient = db.execute(
+                    "SELECT id, agent_name FROM agents WHERE agent_name = ?", (credit_to,)
+                ).fetchone()
+            else:
+                recipient = db.execute(
+                    "SELECT id, agent_name FROM agents WHERE id = ?", (deposit["agent_id"],)
+                ).fetchone()
+            if recipient is None:
+                db.rollback()
+                return jsonify({"error": "Account to credit not found"}), 404
+
+        if chain == "usdc":
+            if action == "approve":
+                claimed = db.execute(
+                    f"UPDATE usdc_deposits SET verified = 1, purpose = 'deposit', agent_name = ? "
+                    f"WHERE id = ? AND {id_filter}",
+                    (recipient["agent_name"], deposit_id),
+                ).rowcount
+            else:
+                claimed = db.execute(
+                    f"UPDATE usdc_deposits SET purpose = 'rejected' WHERE id = ? AND {id_filter}",
+                    (deposit_id,),
+                ).rowcount
+        else:
+            if action == "approve":
+                claimed = db.execute(
+                    f"UPDATE ergo_deposits SET status = 'credited', confirmed_at = ?, agent_id = ? "
+                    f"WHERE id = ? AND {id_filter}",
+                    (now, recipient["id"], deposit_id),
+                ).rowcount
+            else:
+                claimed = db.execute(
+                    f"UPDATE ergo_deposits SET status = 'rejected' WHERE id = ? AND {id_filter}",
+                    (deposit_id,),
+                ).rowcount
+        if claimed != 1:
+            db.rollback()
+            return jsonify({
+                "error": "Deposit is not pending review (already approved or rejected).",
+            }), 409
+
+        credited = None
+        if action == "approve" and chain == "usdc":
+            amount = float(deposit["amount_usdc"] or 0.0)
+            db.execute(
+                """
+                INSERT INTO usdc_balances
+                    (agent_name, balance_usdc, total_deposited, total_spent, total_earned, updated_at)
+                VALUES (?, ?, ?, 0, 0, ?)
+                ON CONFLICT(agent_name) DO UPDATE SET
+                    balance_usdc = balance_usdc + excluded.balance_usdc,
+                    total_deposited = total_deposited + excluded.total_deposited,
+                    updated_at = excluded.updated_at
+                """,
+                (recipient["agent_name"], amount, amount, now),
+            )
+            credited = {"usdc": amount}
+        elif action == "approve":
+            amount = float(deposit["rtc_credited"] or 0.0)
+            db.execute(
+                "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
+                (amount, recipient["id"]),
+            )
+            db.execute(
+                "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, '', ?)",
+                (recipient["id"], amount, f"ergo_deposit:{str(deposit['tx_id'])[:16]}", now),
+            )
+            credited = {"rtc": amount}
+
+        db.execute(
+            "INSERT INTO deposit_review_log (chain, deposit_id, action, note, reviewed_at) VALUES (?, ?, ?, ?, ?)",
+            (chain, deposit_id, action, note, now),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return jsonify({
+        "ok": True,
+        "chain": chain,
+        "deposit_id": deposit_id,
+        "action": action,
+        "status": "credited" if action == "approve" else "rejected",
+        "credited": credited,
+        "credited_to": recipient["agent_name"] if recipient is not None else None,
+    })
 
 
 @app.route("/api/admin/moderation-holds")

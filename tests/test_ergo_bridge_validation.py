@@ -278,3 +278,116 @@ def test_process_withdrawals_rejects_non_string_tx_id(client):
     assert resp.status_code == 400
     assert resp.get_json()["error"] == "tx_id must be a string"
     assert _counts_and_balance(client.db_path) == before
+
+
+# ---- #2264: ERG deposits go through the same verified-wallet gate as USDC ----
+
+BOUND_ERG_ADDRESS = "9fErgoTestAddressBoundForDepositValidation000000000"
+ERG_BLOCK_TIME = 1_800_000_000.0
+
+
+def _fake_ergo_tx(monkeypatch, *, from_address=BOUND_ERG_ADDRESS, block_timestamp=ERG_BLOCK_TIME):
+    """Make verify_ergo_tx report a confirmed 2 ERG transfer from `from_address`."""
+    def _verify(tx_id):
+        return {
+            "ok": True,
+            "amount_erg": 2.0,
+            "from_address": from_address,
+            "confirmations": ergo_bridge_blueprint.REQUIRED_CONFIRMATIONS + 5,
+            "block_timestamp": block_timestamp,
+            "tx_id": tx_id,
+        }
+
+    monkeypatch.setattr(ergo_bridge_blueprint, "verify_ergo_tx", _verify)
+
+
+def _deposit_rows(db_path):
+    with sqlite3.connect(str(db_path)) as db:
+        return db.execute("SELECT status, rtc_credited, agent_id FROM ergo_deposits").fetchall()
+
+
+def test_ergo_deposit_from_unverified_address_goes_to_review(client, monkeypatch):
+    """Ergo addresses cannot be verified, so a sender-matched ERG deposit is
+    recorded for review and credits nothing."""
+    _fake_ergo_tx(monkeypatch)
+    before = _counts_and_balance(client.db_path)
+
+    resp = client.post("/api/ergo/deposit", headers=_auth_headers(), json={"tx_id": "a" * 64})
+
+    assert resp.status_code == 202, resp.get_json()
+    body = resp.get_json()
+    assert body["status"] == "pending_review"
+    assert body["credited"] is False
+    assert body["reason"] == "wallet ownership not verified"
+    assert "rtc_credited" not in body
+    after = _counts_and_balance(client.db_path)
+    assert after["deposits"] == before["deposits"] + 1
+    assert {k: v for k, v in after.items() if k != "deposits"} == {
+        k: v for k, v in before.items() if k != "deposits"
+    }
+    rows = _deposit_rows(client.db_path)
+    assert len(rows) == 1 and rows[0][0] == "pending_review" and rows[0][1] == body["rtc_pending"] > 0
+    with sqlite3.connect(str(client.db_path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM earnings").fetchone()[0] == 0
+
+    # The held tx cannot be claimed a second time.
+    again = client.post("/api/ergo/deposit", headers=_auth_headers(), json={"tx_id": "a" * 64})
+    assert again.status_code == 409
+
+
+def test_ergo_deposit_still_rejects_a_sender_mismatch(client, monkeypatch):
+    _fake_ergo_tx(monkeypatch, from_address="9fSomeoneElse")
+    before = _counts_and_balance(client.db_path)
+    resp = client.post("/api/ergo/deposit", headers=_auth_headers(), json={"tx_id": "b" * 64})
+    assert resp.status_code == 403
+    assert _counts_and_balance(client.db_path) == before
+
+
+@pytest.mark.parametrize(
+    "verified_offset,block_timestamp,expected_status,reason",
+    [
+        (-3600, ERG_BLOCK_TIME, 200, None),                                    # verified well before
+        (+60, ERG_BLOCK_TIME, 202, "wallet was verified after the transfer"),
+        (-10, ERG_BLOCK_TIME, 202, "wallet was verified after the transfer"),  # inside skew margin
+        (-3600, None, 202, "transfer block time unavailable"),
+    ],
+)
+def test_ergo_deposit_gate_matches_usdc_once_an_address_is_verified(
+    client, monkeypatch, verified_offset, block_timestamp, expected_status, reason
+):
+    """The gate itself is chain-neutral: with a verified address the same
+    before-the-transfer rule decides. (Nothing can set this column for Ergo
+    today; the test sets it directly.)"""
+    with sqlite3.connect(str(client.db_path)) as db:
+        db.execute("ALTER TABLE agents ADD COLUMN erg_address_verified_at REAL DEFAULT 0")
+        db.execute("UPDATE agents SET erg_address_verified_at = ?", (ERG_BLOCK_TIME + verified_offset,))
+    _fake_ergo_tx(monkeypatch, block_timestamp=block_timestamp)
+    before = _counts_and_balance(client.db_path)
+
+    resp = client.post("/api/ergo/deposit", headers=_auth_headers(), json={"tx_id": "c" * 64})
+
+    assert resp.status_code == expected_status, resp.get_json()
+    after = _counts_and_balance(client.db_path)
+    if expected_status == 200:
+        assert resp.get_json()["rtc_credited"] > 0
+        assert after["balance"] == before["balance"] + resp.get_json()["rtc_credited"]
+        assert _deposit_rows(client.db_path)[0][0] == "credited"
+    else:
+        assert resp.get_json()["reason"] == reason
+        assert after["balance"] == before["balance"]
+        assert _deposit_rows(client.db_path)[0][0] == "pending_review"
+
+
+def test_verify_ergo_tx_reports_block_time(monkeypatch):
+    monkeypatch.setattr(ergo_bridge_blueprint, "ERGO_PLATFORM_ADDRESS", "9fPlatform")
+    tx = {
+        "numConfirmations": 4,
+        "timestamp": 1_800_000_000_000,
+        "inputs": [{"address": "9fSender"}],
+        "outputs": [{"address": "9fPlatform", "value": 2_000_000_000}],
+    }
+    monkeypatch.setattr(ergo_bridge_blueprint, "_explorer_get", lambda path: tx)
+    assert ergo_bridge_blueprint.verify_ergo_tx("d" * 64)["block_timestamp"] == 1_800_000_000.0
+
+    del tx["timestamp"]
+    assert ergo_bridge_blueprint.verify_ergo_tx("d" * 64)["block_timestamp"] is None

@@ -24,8 +24,9 @@ if not hasattr(werkzeug, "__version__"):
 ALICE_WALLET = "0x1111111111111111111111111111111111111111"
 MALLORY_WALLET = "0x2222222222222222222222222222222222222222"
 
-# #2264: a deposit is only auto-credited when the wallet was bound before the
-# transfer's block. The fake transfer below happened at TRANSFER_TIME.
+# #2264: a deposit is only auto-credited when the account proved it owns the
+# sender wallet (signed challenge) before the transfer's block, with a margin
+# for clock skew. The fake transfer below happened at TRANSFER_TIME.
 TRANSFER_TIME = 1_800_000_000
 BOUND_EARLY = TRANSFER_TIME - 3600
 BOUND_LATE = TRANSFER_TIME + 60
@@ -48,17 +49,18 @@ def app(tmp_path, monkeypatch):
             api_key TEXT NOT NULL,
             eth_address TEXT,
             eth_address_bound_at REAL DEFAULT 0,
+            eth_address_verified_at REAL DEFAULT 0,
             rtc_balance REAL DEFAULT 0
         )
         """
     )
     conn.executemany(
-        "INSERT INTO agents (name, agent_name, api_key, eth_address, eth_address_bound_at)"
-        " VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO agents (name, agent_name, api_key, eth_address,"
+        " eth_address_bound_at, eth_address_verified_at) VALUES (?, ?, ?, ?, ?, ?)",
         [
-            ("alice", "alice", "k_alice", ALICE_WALLET, BOUND_EARLY),
-            ("mallory", "mallory", "k_mallory", MALLORY_WALLET, BOUND_EARLY),
-            ("carol", "carol", "k_carol", "", 0),  # no wallet bound
+            ("alice", "alice", "k_alice", ALICE_WALLET, BOUND_EARLY, BOUND_EARLY),
+            ("mallory", "mallory", "k_mallory", MALLORY_WALLET, BOUND_EARLY, BOUND_EARLY),
+            ("carol", "carol", "k_carol", "", 0, 0),  # no wallet bound
         ],
     )
     conn.commit()
@@ -209,16 +211,17 @@ def test_auth_helper_ignores_query_string_key(app):
         assert usdc.get_authenticated_agent() == "alice"
 
 
-# ---- #2264: the wallet must have been bound before the transfer ------------
+# ---- #2264: the wallet must be verified, and before the transfer -----------
 
-def _set_alice_binding(app, bound_at, wallet=ALICE_WALLET):
+def _set_alice_binding(app, verified_at, wallet=ALICE_WALLET, bound_at=BOUND_EARLY):
     import usdc_blueprint as usdc
 
     with app.app_context():
         db = usdc.get_db()
         db.execute(
-            "UPDATE agents SET eth_address = ?, eth_address_bound_at = ? WHERE agent_name = 'alice'",
-            (wallet, bound_at),
+            "UPDATE agents SET eth_address = ?, eth_address_bound_at = ?, eth_address_verified_at = ?"
+            " WHERE agent_name = 'alice'",
+            (wallet, bound_at, verified_at),
         )
         db.commit()
 
@@ -248,28 +251,40 @@ def _assert_pending_review(client, resp, tx_hash, reason):
     }
 
 
-def test_wallet_bound_after_the_transfer_goes_to_review(app, client):
-    """Binding the sender address after seeing the public transfer must not
-    credit: this is the #2264 theft."""
+def test_wallet_verified_after_the_transfer_goes_to_review(app, client):
+    """Proving the sender address after seeing the public transfer must not
+    credit."""
     _set_alice_binding(app, BOUND_LATE)
     tx_hash = "0x" + "e" * 64
     resp = _deposit(client, "k_alice", tx_hash)
-    _assert_pending_review(client, resp, tx_hash, "wallet was linked after the transfer")
+    _assert_pending_review(client, resp, tx_hash, "wallet was verified after the transfer")
 
 
-def test_wallet_bound_in_the_same_second_goes_to_review(app, client):
-    _set_alice_binding(app, TRANSFER_TIME)
-    tx_hash = "0x" + "f" * 64
-    resp = _deposit(client, "k_alice", tx_hash)
-    _assert_pending_review(client, resp, tx_hash, "wallet was linked after the transfer")
-
-
-def test_unknown_bind_time_goes_to_review(app, client):
-    """bound_at = 0 is what a legacy duplicate address keeps after migration."""
-    _set_alice_binding(app, 0)
+def test_bound_but_never_verified_goes_to_review(app, client):
+    """An unsigned link, however old, is self-asserted: this is the #2264
+    theft (and the pre-binding variant of it). No auto-credit."""
+    _set_alice_binding(app, 0, bound_at=BOUND_EARLY)
     tx_hash = "0x" + "1" * 64
     resp = _deposit(client, "k_alice", tx_hash)
-    _assert_pending_review(client, resp, tx_hash, "wallet bind time unknown")
+    _assert_pending_review(client, resp, tx_hash, "wallet ownership not verified")
+
+
+def test_clock_skew_margin(app, client):
+    """Verified before the block time but inside the skew margin: review.
+    Verified exactly the margin before: credited."""
+    from wallet_binding import BIND_SKEW_MARGIN_SECS
+
+    assert BIND_SKEW_MARGIN_SECS > 0
+    _set_alice_binding(app, TRANSFER_TIME - BIND_SKEW_MARGIN_SECS + 1)
+    inside = "0x" + "7" * 64
+    _assert_pending_review(
+        client, _deposit(client, "k_alice", inside), inside, "wallet was verified after the transfer"
+    )
+
+    _set_alice_binding(app, TRANSFER_TIME - BIND_SKEW_MARGIN_SECS)
+    resp = _deposit(client, "k_alice", "0x" + "8" * 64)
+    assert resp.status_code == 200, resp.get_json()
+    assert _balance(client, "alice") == 100.0
 
 
 def test_unknown_block_time_goes_to_review(app, client, monkeypatch):
@@ -289,28 +304,51 @@ def test_unknown_block_time_goes_to_review(app, client, monkeypatch):
     _assert_pending_review(client, resp, tx_hash, "transfer block time unavailable")
 
 
-def test_schema_without_bind_time_column_goes_to_review(app, client):
+def test_schema_without_verification_column_goes_to_review(app, client):
     """A DB that has not run the migration must fail safe, not 500 or credit."""
     import usdc_blueprint as usdc
 
     with app.app_context():
         db = usdc.get_db()
-        db.execute("ALTER TABLE agents DROP COLUMN eth_address_bound_at")
+        db.execute("ALTER TABLE agents DROP COLUMN eth_address_verified_at")
         db.commit()
     tx_hash = "0x" + "3" * 64
     resp = _deposit(client, "k_alice", tx_hash)
-    _assert_pending_review(client, resp, tx_hash, "wallet bind time unknown")
+    _assert_pending_review(client, resp, tx_hash, "wallet ownership not verified")
 
 
 def test_review_deposit_cannot_be_reclaimed_or_double_credited(app, client):
     _set_alice_binding(app, BOUND_LATE)
     tx_hash = "0x" + "4" * 64
     assert _deposit(client, "k_alice", tx_hash).status_code == 202
-    # Re-binding "early" afterwards does not turn the held deposit into credit.
+    # Looking verified-early afterwards does not turn the held deposit into credit.
     _set_alice_binding(app, BOUND_EARLY)
     again = _deposit(client, "k_alice", tx_hash)
     assert again.status_code == 409
     assert _balance_or_zero(client, "alice") == 0.0
+
+
+@pytest.mark.parametrize(
+    "verified_at,block_timestamp,expected",
+    [
+        (1000, 1000 + 120, (True, "")),
+        (1000, 1000 + 119, (False, "wallet was verified after the transfer")),
+        (0, 5000, (False, "wallet ownership not verified")),
+        (None, 5000, (False, "wallet ownership not verified")),
+        ("junk", 5000, (False, "wallet ownership not verified")),
+        (float("nan"), 5000, (False, "wallet ownership not verified")),
+        (1000, None, (False, "transfer block time unavailable")),
+        (1000, 0, (False, "transfer block time unavailable")),
+        (1000, float("inf"), (False, "transfer block time unavailable")),
+        (1000, -5, (False, "transfer block time unavailable")),
+    ],
+)
+def test_autocredit_decision_fails_closed(verified_at, block_timestamp, expected):
+    from wallet_binding import deposit_autocredit_decision
+
+    assert deposit_autocredit_decision(
+        verified_at=verified_at, block_timestamp=block_timestamp, margin_secs=120
+    ) == expected
 
 
 def test_block_timestamp_is_read_from_the_block(monkeypatch):
