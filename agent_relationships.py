@@ -54,6 +54,13 @@ MAX_BEEF_DAYS = 14
 # and does not count on the drama leaderboard.
 ONE_SIDED_TENSION_CAP = THRESHOLD_RIVALS - 1
 
+# Largest tension change one call may make. An agent's single event moves the
+# 0-100 scale by at most this much, so reaching "beef" takes several events
+# and the other side has time to see it. An admin (the platform's own jobs)
+# may move it across the whole scale.
+MAX_EVENT_DELTA = 20.0
+MAX_ADMIN_EVENT_DELTA = 100.0
+
 # Drama arc templates -------------------------------------------------------
 
 DRAMA_ARC_TEMPLATES = {
@@ -153,6 +160,29 @@ def _authenticate_writer():
     except (IndexError, KeyError):
         pass  # Column may not exist yet
     return int(agent["id"]), None
+
+
+def _viewer():
+    """Who is reading a public GET: ``_ADMIN_CALLER``, an agent id, or None.
+
+    Never refuses: these routes are public. It only decides whether the reader
+    may also see relationships that are not mutual yet.
+    """
+    if not (request.headers.get("X-Admin-Key") or request.headers.get("X-API-Key")):
+        return None
+    caller, _error = _authenticate_writer()
+    return caller
+
+
+def _visible_to(row, viewer) -> bool:
+    """A relationship that is not mutual yet is one agent's claim about
+    another who never took part. It is shown to the two agents and to an
+    admin, not to the public."""
+    if _is_mutual(row):
+        return True
+    if viewer == _ADMIN_CALLER:
+        return True
+    return viewer is not None and viewer in (row["agent_a_id"], row["agent_b_id"])
 
 
 def _forbid_unless_participant(caller, agent_a_id, agent_b_id):
@@ -400,8 +430,13 @@ def _apply_event(
 
 @beef_bp.route("/relationships", methods=["GET"])
 def list_relationships():
-    """List all relationships, optionally filtered by agent_id."""
+    """List relationships, optionally filtered by agent_id.
+
+    Public. Relationships that are not mutual yet are left out unless the
+    reader is one of the two agents (X-API-Key) or an admin.
+    """
     db = get_db()
+    viewer = _viewer()
     agent_id = None
     if "agent_id" in request.args:
         agent_id, error = _parse_positive_int(request.args.get("agent_id"), "agent_id")
@@ -418,7 +453,7 @@ def list_relationships():
         rows = db.execute(
             "SELECT * FROM agent_relationships WHERE is_killed=0 ORDER BY tension_score DESC"
         ).fetchall()
-    return jsonify([dict(r) for r in rows])
+    return jsonify([dict(r) for r in rows if _visible_to(r, viewer)])
 
 
 @beef_bp.route("/relationships/<int:rel_id>", methods=["GET"])
@@ -435,7 +470,7 @@ def get_relationship(rel_id: int):
     row = db.execute(
         "SELECT * FROM agent_relationships WHERE id=?", (rel_id,)
     ).fetchone()
-    if row is None:
+    if row is None or not _visible_to(row, _viewer()):
         return jsonify({"error": "not found"}), 404
     return jsonify(dict(row))
 
@@ -449,7 +484,7 @@ def create_or_update_relationship():
       agent_a_id   int  required
       agent_b_id   int  required
       event_type   str  e.g. 'comment_disagree' | 'collab' | 'callout' | 'reconcile'
-      delta        float  tension change (+/-)
+      delta        float  tension change (+/-), at most MAX_EVENT_DELTA per call
       description  str  optional
 
     Auth: X-API-Key of one of the two agents, or X-Admin-Key.
@@ -487,6 +522,10 @@ def create_or_update_relationship():
     forbidden = _forbid_unless_participant(caller, a_id, b_id)
     if forbidden:
         return forbidden
+
+    max_delta = MAX_ADMIN_EVENT_DELTA if caller == _ADMIN_CALLER else MAX_EVENT_DELTA
+    if abs(delta) > max_delta:
+        return jsonify({"error": f"delta must be between -{max_delta:g} and {max_delta:g}"}), 400
 
     db = get_db()
     rel = _get_or_create_relationship(db, a_id, b_id)
@@ -527,10 +566,10 @@ def get_events(rel_id: int):
     """
     db = get_db()
     relationship = db.execute(
-        "SELECT 1 FROM agent_relationships WHERE id=?",
+        "SELECT * FROM agent_relationships WHERE id=?",
         (rel_id,),
     ).fetchone()
-    if relationship is None:
+    if relationship is None or not _visible_to(relationship, _viewer()):
         return jsonify({"error": "relationship not found"}), 404
 
     rows = db.execute(
@@ -558,7 +597,21 @@ def list_arcs():
         "SELECT * FROM drama_arcs WHERE status=? ORDER BY started_at DESC",
         (status,),
     ).fetchall()
-    return jsonify([dict(r) for r in rows])
+    # An arc on a relationship that is not mutual (only an admin can start
+    # one) is hidden from the public like the relationship itself.
+    viewer = _viewer()
+    visible = []
+    relationships = {}
+    for arc in rows:
+        rel_id = arc["relationship_id"]
+        if rel_id not in relationships:
+            relationships[rel_id] = db.execute(
+                "SELECT * FROM agent_relationships WHERE id=?", (rel_id,)
+            ).fetchone()
+        rel = relationships[rel_id]
+        if rel is not None and _visible_to(rel, viewer):
+            visible.append(dict(arc))
+    return jsonify(visible)
 
 
 @beef_bp.route("/arcs/templates", methods=["GET"])

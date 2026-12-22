@@ -601,7 +601,9 @@ def test_approve_usdc_credits_exactly_once(client):
     _insert_agent("alice")
     deposit_id = _pending_usdc("alice")
 
-    first = _resolve(client, "usdc", deposit_id, action="approve", note="sender confirmed by email")
+    first = _resolve(
+        client, "usdc", deposit_id, action="approve", credit_to="alice", note="sender confirmed by email"
+    )
     assert first.status_code == 200, first.get_json()
     assert first.get_json()["credited"] == {"usdc": 25.0}
     assert _usdc_balance("alice") == 25.0
@@ -625,7 +627,7 @@ def test_approve_usdc_adds_to_an_existing_balance(client):
         " VALUES ('alice', 10.0, 10.0, 0, 0, 1.0)"
     )
     deposit_id = _pending_usdc("alice")
-    assert _resolve(client, "usdc", deposit_id, action="approve").status_code == 200
+    assert _resolve(client, "usdc", deposit_id, action="approve", credit_to="alice").status_code == 200
     assert _query("SELECT balance_usdc, total_deposited FROM usdc_balances WHERE agent_name = 'alice'") == [
         (35.0, 35.0)
     ]
@@ -635,7 +637,7 @@ def test_approve_erg_credits_exactly_once(client):
     alice = _insert_agent("alice")
     deposit_id = _pending_erg(alice)
 
-    first = _resolve(client, "erg", deposit_id, action="approve")
+    first = _resolve(client, "erg", deposit_id, action="approve", credit_to="alice")
     assert first.status_code == 200, first.get_json()
     assert first.get_json()["credited"] == {"rtc": 12.5}
     assert _rtc_balance(alice) == 12.5
@@ -715,7 +717,9 @@ def test_listing_tolerates_only_a_missing_optional_table(client):
     assert resp.status_code == 200
     body = resp.get_json()
     assert [(d["chain"], d["id"]) for d in body["deposits"]] == [("usdc", usdc_id)]
-    assert body["tables_missing"] == ["ergo_deposits"]
+    # The two wRTC bridge tables are created on a bridge's first request, so
+    # this test database never had them.
+    assert body["tables_missing"] == ["base_wrtc_deposits", "ergo_deposits", "wrtc_deposits"]
 
 
 def test_listing_reports_a_broken_table_instead_of_hiding_it(client, caplog):

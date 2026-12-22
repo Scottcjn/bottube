@@ -367,21 +367,56 @@ def test_waiting_a_day_does_not_release_everything(client):
 
 
 def test_deferred_rewards_are_paid_in_full_once_verified(client):
-    """Honest users are paid: a verified account past its first day gets
-    everything that was held, exactly once."""
+    """Honest users are paid: an account with a linked Google identity, past
+    its first day, gets everything that was held, exactly once."""
     expected = _quest_reward("profile_complete") + _quest_reward("first_upload")
     newbie = _insert_agent("newbie", created_at=time.time())
     _complete_profile_and_first_upload(client, "newbie", newbie)
     _quest_state(client, "newbie")
     assert _balance(newbie) < expected
 
-    _set_agent(newbie, created_at=time.time() - 2 * DAY, email_verified=1)
+    _set_agent(newbie, created_at=time.time() - 2 * DAY, google_id="g-newbie")
     _quest_state(client, "newbie")
     assert _balance(newbie) == pytest.approx(expected)
     assert _quest_earnings(newbie) == pytest.approx(expected)
     assert _deferred(newbie) == 0
     _quest_state(client, "newbie")
     assert _balance(newbie) == pytest.approx(expected)
+
+
+def test_a_verified_email_alone_does_not_release_the_backlog(client):
+    """A mailbox is free to make. Verifying one leaves the account on the
+    same caps as before, so the deferred backlog only drains at the capped
+    rate; it is not paid out in one go."""
+    cfg = bottube_server.REWARD_TRUST_CONFIG
+    expected = _quest_reward("profile_complete") + _quest_reward("first_upload")
+    farmer = _insert_agent("farmer", created_at=time.time())
+    _complete_profile_and_first_upload(client, "farmer", farmer)
+    _quest_state(client, "farmer")
+    first_day = _balance(farmer)
+    assert first_day == pytest.approx(bottube_server.ANTI_FARM_CONFIG["new_account_reward_cap"])
+
+    # Day 3, email verified, yesterday's payout has aged out of the window.
+    _set_agent(farmer, created_at=time.time() - 3 * DAY, email_verified=1)
+    _age_earnings(farmer, 2 * DAY)
+    _quest_state(client, "farmer")
+    assert _balance(farmer) == pytest.approx(first_day + cfg["probation_daily_cap"])
+    assert _deferred(farmer) == pytest.approx(expected - first_day - cfg["probation_daily_cap"])
+
+    # Day 10: the seasoning cap, still not everything.
+    _set_agent(farmer, created_at=time.time() - 10 * DAY)
+    _age_earnings(farmer, 2 * DAY)
+    _quest_state(client, "farmer")
+    assert _balance(farmer) == pytest.approx(
+        first_day + cfg["probation_daily_cap"] + cfg["seasoning_daily_cap"]
+    )
+    assert _deferred(farmer) > 0
+
+    # Day 31: seasoned, the rest is paid.
+    _set_agent(farmer, created_at=time.time() - 31 * DAY)
+    _quest_state(client, "farmer")
+    assert _balance(farmer) == pytest.approx(expected)
+    assert _deferred(farmer) == 0
 
 
 def test_established_account_quest_rewards_are_unchanged(client):
@@ -403,7 +438,10 @@ def test_established_account_quest_rewards_are_unchanged(client):
         ({}, 3, "probation"),
         ({}, 10, "seasoning"),
         ({}, 40, None),                                   # seasoned: no cap
-        ({"email_verified": 1}, 3, None),
+        ({"email_verified": 1}, 3, "probation"),          # a mailbox is free: not trust
+        ({"email_verified": 1}, 10, "seasoning"),
+        ({"email_verified": 1}, 40, None),
+        ({"google_id": "g-123"}, 1.5, None),              # Google or Pi: no cap after day one
         ({"google_id": "g-123"}, 3, None),
         ({"pi_uid": "pi-123"}, 3, None),
         ({"claimed": 1, "x_handle": "anyone"}, 3, "probation"),  # self-asserted: not trust
@@ -445,6 +483,170 @@ def test_open_anti_farm_holds_put_a_verified_account_back_under_the_cap(client):
         db.execute("UPDATE reward_holds SET status = 'dismissed' WHERE agent_id = ?", (agent,))
         db.commit()
         assert bottube_server._reward_daily_cap(db, agent) is None
+
+
+def test_unreadable_holds_mean_probation_not_a_clean_record(client, caplog):
+    """If the anti-farm holds cannot be read the account is capped, even one
+    that would otherwise have no cap. It is not treated as having zero holds."""
+    agent = _insert_agent("trusted", created_at=time.time() - 40 * DAY)
+    _set_agent(agent, google_id="g-trusted")
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        assert bottube_server._reward_daily_cap(db, agent) is None
+        db.execute("ALTER TABLE reward_holds RENAME TO reward_holds_gone")
+        db.commit()
+        with caplog.at_level("ERROR"):
+            cap = bottube_server._reward_daily_cap(db, agent)
+    assert cap == pytest.approx(bottube_server.REWARD_TRUST_CONFIG["probation_daily_cap"])
+    assert "cannot read reward_holds" in caplog.text
+
+
+def _overflow_holds(agent_id: int):
+    return _query(
+        "SELECT event_ref, amount, status FROM reward_holds"
+        " WHERE agent_id = ? AND event_type = ? ORDER BY id",
+        (agent_id, bottube_server.DEFERRED_OVERFLOW_EVENT),
+    )
+
+
+def test_deferred_balance_is_limited_and_the_rest_is_held_for_review(client):
+    """A capped account cannot bank an unlimited sum for the day its cap
+    lifts. The backlog holds 25 RTC; anything more waits for a person."""
+    cfg = bottube_server.REWARD_TRUST_CONFIG
+    limit = cfg["deferred_balance_limit"]
+    cap = cfg["probation_daily_cap"]
+    agent = _insert_agent("banker", created_at=time.time() - 3 * DAY)
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        paid = bottube_server.award_rtc(db, agent, 100.0, "quest_complete:big", apply_streak_bonus=False)
+        db.commit()
+    assert paid == pytest.approx(cap)
+    assert _balance(agent) == pytest.approx(cap)
+    assert _deferred(agent) == pytest.approx(limit)
+    holds = _overflow_holds(agent)
+    assert len(holds) == 1
+    assert holds[0][1] == pytest.approx(100.0 - cap - limit)
+    assert holds[0][2] == "pending"
+    # Nothing was created or lost: paid + deferred + held is the reward.
+    assert cap + _deferred(agent) + holds[0][1] == pytest.approx(100.0)
+
+    # A second reward the same day adds to the same hold, not a new line.
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        assert bottube_server.award_rtc(db, agent, 5.0, "comment", "vid0000001", apply_streak_bonus=False) == 0.0
+        db.commit()
+    assert _deferred(agent) == pytest.approx(limit)
+    holds = _overflow_holds(agent)
+    assert len(holds) == 1
+    assert holds[0][1] == pytest.approx(105.0 - cap - limit)
+
+    # Overflow holds are bookkeeping, not an anti-farm signal: however many
+    # there are, they do not push the account back to the probation cap.
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        for i in range(cfg["risk_hold_limit"] + 1):
+            db.execute(
+                "INSERT INTO reward_holds (agent_id, event_type, event_ref, amount, status, created_at)"
+                " VALUES (?, ?, ?, 1.0, 'pending', ?)",
+                (agent, bottube_server.DEFERRED_OVERFLOW_EVENT, f"old{i}", time.time()),
+            )
+        db.execute("UPDATE agents SET created_at = ? WHERE id = ?", (time.time() - 40 * DAY, agent))
+        db.commit()
+        assert bottube_server._reward_daily_cap(db, agent) is None
+
+    # When the cap lifts, only the 25 RTC backlog is paid automatically.
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        bottube_server._release_deferred_rewards(db, agent, bottube_server._reward_room(db, agent))
+        db.commit()
+    assert _balance(agent) == pytest.approx(cap + limit)
+    assert _deferred(agent) == 0
+
+
+def test_overflow_hold_is_paid_once_by_review_without_a_second_streak_bonus(client, monkeypatch):
+    cfg = bottube_server.REWARD_TRUST_CONFIG
+    monkeypatch.setattr(bottube_server, "_get_streak_bonus_multiplier", lambda days: 2.0)
+    agent = _insert_agent("banker", created_at=time.time() - 3 * DAY)
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        bottube_server.award_rtc(db, agent, 50.0, "video_upload", "vid0000001")   # 100 with the bonus
+        db.commit()
+    held = 100.0 - cfg["probation_daily_cap"] - cfg["deferred_balance_limit"]
+    hold_id, amount = _query(
+        "SELECT id, amount FROM reward_holds WHERE agent_id = ? AND event_type = ?",
+        (agent, bottube_server.DEFERRED_OVERFLOW_EVENT),
+    )[0]
+    assert amount == pytest.approx(held)
+
+    admin = {"X-Admin-Key": bottube_server.ADMIN_KEY}
+    before = _balance(agent)
+    resp = client.post(f"/api/admin/reward-holds/{hold_id}/resolve", headers=admin, json={"action": "credit"})
+    assert resp.status_code == 200, resp.get_json()
+    assert _balance(agent) == pytest.approx(before + held)   # not doubled again
+
+    # A reviewed hold is never reopened: the next overflow gets its own line.
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        bottube_server.award_rtc(db, agent, 1.0, "comment", "vid0000002", apply_streak_bonus=False)
+        db.commit()
+    holds = _overflow_holds(agent)
+    assert [h[2] for h in holds] == ["credited", "pending"]
+    assert holds[1][1] == pytest.approx(1.0)
+    assert holds[0][0] != holds[1][0]
+
+
+class _StaleReader:
+    """Connection wrapper: after the first read of the deferred backlog,
+    another connection pays the same rows before this one writes."""
+
+    def __init__(self, conn, agent_id):
+        self._conn = conn
+        self._agent_id = agent_id
+        self.raced = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, sql, params=()):
+        cursor = self._conn.execute(sql, params)
+        if not self.raced and "FROM deferred_rewards" in sql and "SELECT id" in sql:
+            rows = cursor.fetchall()
+            self.raced = True
+            other = sqlite3.connect(bottube_server.DB_PATH)
+            try:
+                bottube_server._release_deferred_rewards(other, self._agent_id, None)
+                other.commit()
+            finally:
+                other.close()
+
+            class _Rows:
+                def fetchall(self_inner):
+                    return rows
+            return _Rows()
+        return cursor
+
+
+def test_deferred_reward_is_not_paid_twice_from_a_stale_read(client):
+    """The publish sweeper used to call award_rtc outside a transaction: it
+    could read a deferred row, have another request pay it, and pay it again.
+    The payment is now claimed in the UPDATE, so the second writer gets
+    nothing."""
+    agent = _insert_agent("seasoned", created_at=OLD)
+    _backlog(agent, 5, amount=1.0)
+    conn = sqlite3.connect(bottube_server.DB_PATH, isolation_level=None)   # autocommit: no transaction
+    try:
+        stale = _StaleReader(conn, agent)
+        paid = bottube_server._release_deferred_rewards(stale, agent, None)
+        assert stale.raced
+    finally:
+        conn.close()
+    assert paid == 0.0
+    assert _balance(agent) == pytest.approx(5.0)          # once, not 10.0
+    assert _scalar("SELECT COUNT(*) FROM earnings WHERE agent_id = ?", (agent,)) == 5
+    assert _scalar(
+        "SELECT COUNT(*) FROM deferred_rewards WHERE agent_id = ? AND amount_paid > amount_total + 1e-9",
+        (agent,),
+    ) == 0
 
 
 def test_award_rtc_defers_instead_of_dropping(client):

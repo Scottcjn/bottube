@@ -14,7 +14,7 @@ import os
 import requests as http_requests
 
 from bottube_db import resolve_db_path
-from wallet_binding import deposit_autocredit_decision
+from wallet_binding import claimed_by_another_account, deposit_autocredit_decision, verified_at_of
 
 usdc_bp = Blueprint('usdc', __name__)
 
@@ -339,6 +339,15 @@ def usdc_deposit():
     # Check if already recorded
     existing = db.execute("SELECT * FROM usdc_deposits WHERE tx_hash = ?", (tx_hash,)).fetchone()
     if existing:
+        if existing["agent_name"] != agent_name:
+            caller = db.execute("SELECT * FROM agents WHERE agent_name = ?", (agent_name,)).fetchone()
+            return jsonify(claimed_by_another_account(
+                pending_review=(not existing["verified"] and existing["purpose"] == "pending_review"),
+                caller_address=caller["eth_address"] if caller else "",
+                caller_verified_at=verified_at_of(caller, "eth_address_verified_at"),
+                sender=existing["from_address"],
+                case_insensitive=True,
+            )), 409
         return jsonify({"error": "Transaction already recorded", "deposit": dict(existing)}), 409
 
     # Verify on-chain

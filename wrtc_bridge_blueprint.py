@@ -21,6 +21,7 @@ import urllib.request
 from flask import Blueprint, g, jsonify, redirect, render_template, request, url_for
 
 from bottube_db import resolve_db_path
+from wallet_binding import claimed_by_another_account, deposit_autocredit_decision, verified_at_of
 
 wrtc_bp = Blueprint("wrtc_bridge", __name__)
 
@@ -127,6 +128,7 @@ def init_wrtc_tables(db):
             slot INTEGER,
             block_time INTEGER,
             verified INTEGER DEFAULT 1,
+            status TEXT DEFAULT 'credited',
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_wrtc_deposits_agent_created
@@ -150,6 +152,11 @@ def init_wrtc_tables(db):
             ON wrtc_withdrawals(agent_id, created_at DESC);
         """
     )
+    # status: 'credited', or 'pending_review' / 'rejected' for a deposit that
+    # could not be credited automatically (#2264). Older tables lack it.
+    columns = {row[1] for row in db.execute("PRAGMA table_info(wrtc_deposits)").fetchall()}
+    if "status" not in columns:
+        db.execute("ALTER TABLE wrtc_deposits ADD COLUMN status TEXT DEFAULT 'credited'")
     db.commit()
 
 
@@ -273,7 +280,7 @@ def _get_authenticated_agent():
         return None
     db = get_db()
     return db.execute(
-        "SELECT id, agent_name, sol_address, rtc_balance FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
+        "SELECT * FROM agents WHERE api_key = ? AND COALESCE(is_banned, 0) = 0",
         (api_key,),
     ).fetchone()
 
@@ -349,7 +356,14 @@ def wrtc_bridge_deposit():
     ).fetchone()
     if existing:
         if existing["agent_id"] != agent["id"]:
-            return jsonify({"error": "tx_signature already claimed by another account"}), 409
+            body = claimed_by_another_account(
+                pending_review=existing["status"] == "pending_review",
+                caller_address=agent["sol_address"],
+                caller_verified_at=verified_at_of(agent, "sol_address_verified_at"),
+                sender=existing["sender_address"],
+            )
+            body["error"] = "tx_signature already claimed by another account"
+            return jsonify(body), 409
         return jsonify(
             {
                 "ok": True,
@@ -387,6 +401,53 @@ def wrtc_bridge_deposit():
             ),
             403,
         )
+
+    # SECURITY (#2264): same gate as the USDC deposit. A matching address that
+    # the account only typed in proves nothing. Auto-credit needs the address
+    # verified by signature, before the transfer (with the clock-skew margin).
+    # Anything else is recorded uncredited for /api/admin/deposits.
+    autocredit, review_reason = deposit_autocredit_decision(
+        verified_at=verified_at_of(agent, "sol_address_verified_at"),
+        block_timestamp=transfer.get("block_time"),
+    )
+    if not autocredit:
+        db.execute(
+            """
+            INSERT INTO wrtc_deposits (
+                tx_signature, agent_id, agent_name, sender_address, reserve_address, mint,
+                amount_raw, amount_wrtc, slot, block_time, verified, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending_review', ?)
+            """,
+            (
+                transfer["tx_signature"],
+                agent["id"],
+                agent["agent_name"],
+                transfer["sender_address"],
+                transfer["reserve_address"],
+                transfer["mint"],
+                transfer["amount_raw"],
+                transfer["amount_wrtc"],
+                transfer["slot"],
+                transfer["block_time"],
+                time.time(),
+            ),
+        )
+        db.commit()
+        return jsonify(
+            {
+                "ok": True,
+                "status": "pending_review",
+                "credited": False,
+                "reason": review_reason,
+                "message": (
+                    "Deposit recorded but not credited. It needs a manual review because the "
+                    "sender wallet was not verified by this account before the transfer. "
+                    "To have future deposits credited automatically, verify the wallet first: "
+                    "GET /api/agents/me/wallet/challenge."
+                ),
+                "deposit": transfer,
+            }
+        ), 202
 
     db.execute(
         """
@@ -544,7 +605,7 @@ def wrtc_bridge_history():
             mint,
             created_at,
             'deposit' AS type,
-            'verified' AS status
+            CASE WHEN verified = 1 THEN 'verified' ELSE COALESCE(status, 'pending_review') END AS status
         FROM wrtc_deposits
         WHERE agent_id = ?
         ORDER BY created_at DESC

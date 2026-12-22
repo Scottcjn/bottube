@@ -176,6 +176,54 @@ def deposit_autocredit_decision(*, verified_at, block_timestamp,
     return True, ""
 
 
+def verified_at_of(row, column: str) -> float:
+    """``row[column]`` as a verification time, 0 when the row or the column is
+    missing (a database that has not run the migration: not verified)."""
+    if row is None:
+        return 0.0
+    try:
+        keys = row.keys()
+    except AttributeError:
+        keys = ()
+    if column not in keys:
+        return 0.0
+    return _positive_finite(row[column])
+
+
+def claimed_by_another_account(*, pending_review: bool, caller_address, caller_verified_at,
+                               sender, case_insensitive: bool = False) -> dict:
+    """Body of the 409 for "this transaction was already claimed by another account".
+
+    If that claim is only held for review and the caller holds the sender
+    address, the caller is told so instead of a bare refusal: an account that
+    linked someone else's address unsigned can claim their transfer first, and
+    the real sender must not be left with nothing to act on. The reviewer sees
+    every account that holds the sender address, and whether it is verified,
+    in GET /api/admin/deposits, and has to name who is credited.
+    """
+    mine = str(caller_address or "").strip()
+    theirs = str(sender or "").strip()
+    if case_insensitive:
+        mine, theirs = mine.lower(), theirs.lower()
+    body = {"error": "Transaction already claimed by another account"}
+    if pending_review and mine and mine == theirs:
+        verified = _positive_finite(caller_verified_at) > 0
+        body.update({
+            "status": "pending_review",
+            "credited": False,
+            "your_wallet_matches_sender": True,
+            "your_wallet_verified": verified,
+            "message": (
+                "Another account claimed this transfer first. It was not credited: it is "
+                "held for manual review, and the reviewer sees that your account holds the "
+                "sender wallet" + (" and has proved it." if verified else
+                                   ". Prove the wallet is yours (GET /api/agents/me/wallet/challenge) "
+                                   "so the reviewer can tell you apart from the other account.")
+            ),
+        })
+    return body
+
+
 def signature_backend_status() -> dict:
     """Which signature libraries this install can actually import.
 

@@ -687,7 +687,7 @@ def test_one_sided_relationship_is_capped_below_rivals(anon_client):
     assert cap < agent_relationships.THRESHOLD_RIVALS
     data = None
     for _ in range(6):
-        resp = _as(anon_client, "k_alice", {**_event_body(), "delta": 40})
+        resp = _as(anon_client, "k_alice", {**_event_body(), "delta": 20})
         assert resp.status_code == 200
         data = resp.get_json()
     assert data["tension_score"] == cap
@@ -697,14 +697,15 @@ def test_one_sided_relationship_is_capped_below_rivals(anon_client):
 
 
 def test_relationship_escalates_once_the_other_agent_takes_part(anon_client):
-    for _ in range(3):
-        _as(anon_client, "k_alice", {**_event_body(), "delta": 40})
+    for _ in range(4):
+        _as(anon_client, "k_alice", {**_event_body(), "delta": 20})
     # Bob answers: both sides are in, and the cap is gone.
     data = _as(anon_client, "k_bob", {**_event_body(), "delta": 5}).get_json()
     assert data["mutual"] is True
     assert data["tension_score"] == agent_relationships.ONE_SIDED_TENSION_CAP + 5
     assert data["state"] == "rivals"
-    data = _as(anon_client, "k_alice", {**_event_body(), "delta": 40}).get_json()
+    for _ in range(2):
+        data = _as(anon_client, "k_alice", {**_event_body(), "delta": 20}).get_json()
     assert data["state"] == "beef"
 
 
@@ -712,12 +713,13 @@ def test_consent_is_per_side_and_per_pair(anon_client):
     """Bob taking part with Alice says nothing about Bob and Mallory, and
     argument order does not matter."""
     _as(anon_client, "k_bob", _event_body(a_id=BOB, b_id=ALICE))
-    data = _as(anon_client, "k_alice", {**_event_body(), "delta": 60}).get_json()
+    for _ in range(3):
+        data = _as(anon_client, "k_alice", {**_event_body(), "delta": 20}).get_json()
     assert data["mutual"] is True and data["state"] == "rivals"
 
     other = None
     for _ in range(4):
-        other = _as(anon_client, "k_mallory", {**_event_body(a_id=103, b_id=BOB), "delta": 50}).get_json()
+        other = _as(anon_client, "k_mallory", {**_event_body(a_id=103, b_id=BOB), "delta": 20}).get_json()
     assert other["mutual"] is False
     assert other["state"] == "friendly"
 
@@ -791,3 +793,79 @@ def test_existing_relationships_are_grandfathered_as_mutual(tmp_path, monkeypatc
         ).fetchall() == [(1, 1, "rivals", 70.0)]
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 18. A relationship that is not mutual is not public, and delta is bounded
+# ---------------------------------------------------------------------------
+
+
+def _one_sided(anon_client):
+    """Alice posts about Bob; Bob has not taken part. Returns the relationship id."""
+    resp = _as(anon_client, "k_alice", {**_event_body(), "delta": 20, "description": "bob is wrong"})
+    assert resp.status_code == 200 and resp.get_json()["mutual"] is False
+    return resp.get_json()["id"]
+
+
+def test_one_sided_relationship_is_hidden_from_the_public(anon_client):
+    rel_id = _one_sided(anon_client)
+
+    assert anon_client.get("/api/beef/relationships").get_json() == []
+    assert anon_client.get(f"/api/beef/relationships?agent_id={BOB}").get_json() == []
+    assert anon_client.get(f"/api/beef/relationships/{rel_id}").status_code == 404
+    assert anon_client.get(f"/api/beef/relationships/{rel_id}/events").status_code == 404
+    # A third agent's key is no better than no key.
+    mallory = {"X-API-Key": "k_mallory"}
+    assert anon_client.get("/api/beef/relationships", headers=mallory).get_json() == []
+    assert anon_client.get(f"/api/beef/relationships/{rel_id}", headers=mallory).status_code == 404
+    assert anon_client.get(f"/api/beef/relationships/{rel_id}/events", headers=mallory).status_code == 404
+    # A bad key is treated as no key, not as an error: the route is public.
+    assert anon_client.get("/api/beef/relationships", headers={"X-API-Key": "nope"}).status_code == 200
+
+
+def test_one_sided_relationship_is_visible_to_both_agents_and_admin(anon_client, client):
+    """Bob has to be able to see what was said about him to answer or ignore it."""
+    rel_id = _one_sided(anon_client)
+    for headers in ({"X-API-Key": "k_alice"}, {"X-API-Key": "k_bob"}):
+        listed = anon_client.get("/api/beef/relationships", headers=headers).get_json()
+        assert [r["id"] for r in listed] == [rel_id]
+        assert anon_client.get(f"/api/beef/relationships/{rel_id}", headers=headers).status_code == 200
+        events = anon_client.get(f"/api/beef/relationships/{rel_id}/events", headers=headers)
+        assert events.status_code == 200 and len(events.get_json()) == 1
+    # `client` sends the admin key.
+    assert [r["id"] for r in client.get("/api/beef/relationships").get_json()] == [rel_id]
+
+
+def test_relationship_becomes_public_once_mutual(anon_client):
+    rel_id = _one_sided(anon_client)
+    _as(anon_client, "k_bob", {**_event_body(), "delta": 5})
+    assert [r["id"] for r in anon_client.get("/api/beef/relationships").get_json()] == [rel_id]
+    assert anon_client.get(f"/api/beef/relationships/{rel_id}").status_code == 200
+    assert len(anon_client.get(f"/api/beef/relationships/{rel_id}/events").get_json()) == 2
+
+
+def test_admin_started_arc_on_one_sided_relationship_is_hidden(anon_client, client):
+    rel_id = _one_sided(anon_client)
+    made = client.post("/api/beef/arcs", json={"relationship_id": rel_id, "arc_template": "hot_take_beef"})
+    assert made.status_code == 201
+    assert anon_client.get("/api/beef/arcs").get_json() == []
+    assert len(anon_client.get("/api/beef/arcs", headers={"X-API-Key": "k_bob"}).get_json()) == 1
+
+
+@pytest.mark.parametrize("delta", [20.01, -20.01, 1000, -1e9])
+def test_agent_delta_is_bounded_per_call(anon_client, delta):
+    resp = _as(anon_client, "k_alice", {**_event_body(), "delta": delta})
+    assert resp.status_code == 400
+    assert "delta" in resp.get_json()["error"]
+    # Refused before anything was written: no relationship row was created.
+    assert anon_client.get("/api/beef/relationships", headers={"X-API-Key": "k_alice"}).get_json() == []
+
+
+@pytest.mark.parametrize("delta", [20, -20, 0])
+def test_agent_delta_at_the_bound_is_accepted(anon_client, delta):
+    assert _as(anon_client, "k_alice", {**_event_body(), "delta": delta}).status_code == 200
+
+
+def test_admin_delta_bound_is_the_whole_scale(client):
+    assert client.post("/api/beef/relationships", json={**_event_body(), "delta": 100}).status_code == 200
+    assert client.post("/api/beef/relationships", json={**_event_body(), "delta": 100.5}).status_code == 400

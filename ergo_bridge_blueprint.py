@@ -25,7 +25,7 @@ import time
 import urllib.request
 
 from bottube_db import resolve_db_path
-from wallet_binding import deposit_autocredit_decision
+from wallet_binding import claimed_by_another_account, deposit_autocredit_decision, verified_at_of
 
 ergo_bp = Blueprint("ergo_bridge", __name__)
 log = logging.getLogger("ergo_bridge")
@@ -426,9 +426,16 @@ def ergo_deposit():
 
     # Check if already claimed
     existing = db.execute(
-        "SELECT id FROM ergo_deposits WHERE tx_id = ?", (tx_id,)
+        "SELECT id, agent_id, status, from_address FROM ergo_deposits WHERE tx_id = ?", (tx_id,)
     ).fetchone()
     if existing:
+        if existing["agent_id"] != agent_id:
+            return jsonify(claimed_by_another_account(
+                pending_review=existing["status"] == "pending_review",
+                caller_address=bound_erg_address,
+                caller_verified_at=verified_at_of(agent, "erg_address_verified_at"),
+                sender=existing["from_address"],
+            )), 409
         return jsonify({"error": "Transaction already claimed"}), 409
 
     # Verify on-chain
@@ -471,7 +478,7 @@ def ergo_deposit():
     # recorded with the RTC it would earn, credited nothing, and waits for a
     # person at /api/admin/deposits. The branch below it is kept so that the
     # day Ergo proof exists, only wallet_binding has to change.
-    verified_at = agent["erg_address_verified_at"] if "erg_address_verified_at" in agent.keys() else 0
+    verified_at = verified_at_of(agent, "erg_address_verified_at")
     autocredit, review_reason = deposit_autocredit_decision(
         verified_at=verified_at,
         block_timestamp=result.get("block_timestamp"),
