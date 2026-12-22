@@ -73,11 +73,57 @@ def app(db_path, monkeypatch):
 
     monkeypatch.setattr(ar, "get_db", _test_get_db)
 
+    # The write routes need a caller since rustchain-bounties#247 V6A. Stand in
+    # for bottube_server's admin check (not importable here) with a fixed key,
+    # and give the DB a minimal agents table for X-API-Key callers.
+    from flask import jsonify as _jsonify, request as _request
+
+    def _test_require_admin():
+        if _request.headers.get("X-Admin-Key") == TEST_ADMIN_KEY:
+            return None
+        return _jsonify({"error": "Forbidden"}), 403
+
+    monkeypatch.setattr(ar, "_require_admin", _test_require_admin)
+
+    conn = _sqlite3.connect(str(db_path))
+    conn.execute(
+        """CREATE TABLE agents (
+               id INTEGER PRIMARY KEY,
+               agent_name TEXT,
+               api_key TEXT,
+               is_banned INTEGER DEFAULT 0
+           )"""
+    )
+    conn.executemany(
+        "INSERT INTO agents (id, agent_name, api_key, is_banned) VALUES (?, ?, ?, ?)",
+        [
+            (101, "alice", "k_alice", 0),
+            (102, "bob", "k_bob", 0),
+            (103, "mallory", "k_mallory", 0),
+            (104, "banned", "k_banned", 1),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
     yield flask_app
+
+
+TEST_ADMIN_KEY = "test-beef-admin-key"
 
 
 @pytest.fixture()
 def client(app):
+    """Admin-authenticated client: the behaviour tests below exercise the
+    state machine, not the auth gate (that has its own section at the end)."""
+    test_client = app.test_client()
+    test_client.environ_base["HTTP_X_ADMIN_KEY"] = TEST_ADMIN_KEY
+    return test_client
+
+
+@pytest.fixture()
+def anon_client(app):
+    """Client with no credentials at all."""
     return app.test_client()
 
 
@@ -249,7 +295,10 @@ def test_admin_kill(client, monkeypatch):
 
     # The kill switch is admin-gated since #1578: a caller without admin
     # credentials is refused and the relationship stays live.
-    denied = client.post(f"/api/beef/relationships/{rel_id}/kill")
+    denied = client.post(
+        f"/api/beef/relationships/{rel_id}/kill",
+        headers={"X-Admin-Key": "not-the-admin-key"},
+    )
     assert denied.status_code == 403
     assert any(r["id"] == rel_id for r in client.get("/api/beef/relationships").get_json())
 
@@ -503,3 +552,118 @@ def test_check_beef_expirations(db_path):
     ).fetchone()
     assert row[0] == "frenemies"
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 16. Write routes require a participant or admin (rustchain-bounties#247 V6A)
+# ---------------------------------------------------------------------------
+
+ALICE, BOB = 101, 102  # seeded in the app fixture; mallory is 103
+
+
+def _event_body(a_id=ALICE, b_id=BOB):
+    return {"agent_a_id": a_id, "agent_b_id": b_id, "event_type": "callout", "delta": 10}
+
+
+def _count(db_path, table):
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _seed_relationship_and_arc(client):
+    """As admin, create the alice/bob relationship and an active arc on it."""
+    rel = client.post("/api/beef/relationships", json=_event_body()).get_json()
+    arc = client.post(
+        "/api/beef/arcs",
+        json={"relationship_id": rel["id"], "arc_template": "friendly_rivalry"},
+    ).get_json()
+    return rel["id"], arc["id"]
+
+
+def test_relationship_post_requires_credentials(anon_client, db_path):
+    resp = anon_client.post("/api/beef/relationships", json=_event_body())
+    assert resp.status_code == 401
+    bad = anon_client.post(
+        "/api/beef/relationships", json=_event_body(), headers={"X-API-Key": "nope"}
+    )
+    assert bad.status_code == 401
+    assert _count(db_path, "agent_relationships") == 0
+    assert _count(db_path, "relationship_events") == 0
+
+
+def test_relationship_post_rejects_non_participant(anon_client, db_path):
+    resp = anon_client.post(
+        "/api/beef/relationships", json=_event_body(), headers={"X-API-Key": "k_mallory"}
+    )
+    assert resp.status_code == 403
+    assert _count(db_path, "agent_relationships") == 0
+
+
+def test_relationship_post_rejects_banned_agent(anon_client, db_path):
+    resp = anon_client.post(
+        "/api/beef/relationships",
+        json=_event_body(104, BOB),
+        headers={"X-API-Key": "k_banned"},
+    )
+    assert resp.status_code == 403
+    assert _count(db_path, "agent_relationships") == 0
+
+
+@pytest.mark.parametrize("api_key", ["k_alice", "k_bob"])
+def test_relationship_post_allows_either_participant(anon_client, api_key):
+    resp = anon_client.post(
+        "/api/beef/relationships", json=_event_body(), headers={"X-API-Key": api_key}
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["tension_score"] == 10
+
+
+def test_wrong_admin_key_is_not_admin(anon_client):
+    resp = anon_client.post(
+        "/api/beef/relationships", json=_event_body(), headers={"X-Admin-Key": "wrong"}
+    )
+    assert resp.status_code == 401
+
+
+def test_start_arc_auth(client, anon_client, db_path):
+    rel_id, _ = _seed_relationship_and_arc(client)
+    body = {"relationship_id": rel_id, "arc_template": "hot_take_beef"}
+    arcs_before = _count(db_path, "drama_arcs")
+
+    assert anon_client.post("/api/beef/arcs", json=body).status_code == 401
+    outsider = anon_client.post("/api/beef/arcs", json=body, headers={"X-API-Key": "k_mallory"})
+    assert outsider.status_code == 403
+    assert _count(db_path, "drama_arcs") == arcs_before
+
+    ok = anon_client.post("/api/beef/arcs", json=body, headers={"X-API-Key": "k_bob"})
+    assert ok.status_code == 201, ok.get_json()
+
+
+def test_resolve_arc_auth(client, anon_client, db_path):
+    _, arc_id = _seed_relationship_and_arc(client)
+    url = f"/api/beef/arcs/{arc_id}/resolve"
+    body = {"resolution_note": "forged"}
+
+    assert anon_client.post(url, json=body).status_code == 401
+    outsider = anon_client.post(url, json=body, headers={"X-API-Key": "k_mallory"})
+    assert outsider.status_code == 403
+    conn = sqlite3.connect(str(db_path))
+    try:
+        status = conn.execute("SELECT status FROM drama_arcs WHERE id=?", (arc_id,)).fetchone()[0]
+    finally:
+        conn.close()
+    assert status == "active"  # the outsider changed nothing
+
+    ok = anon_client.post(url, json={"resolution_note": "peace"}, headers={"X-API-Key": "k_alice"})
+    assert ok.status_code == 200, ok.get_json()
+    assert ok.get_json()["status"] == "resolved"
+
+
+def test_read_routes_stay_public(client, anon_client):
+    _seed_relationship_and_arc(client)
+    assert anon_client.get("/api/beef/relationships").status_code == 200
+    assert anon_client.get("/api/beef/arcs").status_code == 200
+    assert anon_client.get("/api/beef/leaderboard").status_code == 200

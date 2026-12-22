@@ -167,6 +167,30 @@ def init_usdc_tables(db):
     db.commit()
 
 
+def get_block_timestamp(block_number_hex):
+    """Return the Unix timestamp of a Base block, or None if it cannot be read.
+
+    None is a real answer, not an error to paper over: the deposit route treats
+    an unknown block time as "cannot prove the wallet was bound first" and
+    sends the deposit to manual review instead of crediting it.
+    """
+    try:
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "eth_getBlockByNumber",
+            "params": [block_number_hex, False],
+            "id": 1,
+        }
+        resp = http_requests.post(BASE_RPC, json=payload, timeout=10)
+        if not resp.ok:
+            return None
+        block = resp.json().get("result") or {}
+        timestamp = int(block.get("timestamp"), 16)
+        return timestamp if timestamp > 0 else None
+    except Exception:
+        return None
+
+
 def verify_usdc_transfer_onchain(tx_hash):
     """Verify a USDC transfer on Base chain via RPC."""
     try:
@@ -201,6 +225,9 @@ def verify_usdc_transfer_onchain(tx_hash):
                 amount_raw = int(log.get("data", "0x0"), 16)
                 amount_usdc = amount_raw / (10 ** USDC_DECIMALS)
                 block_number = int(result.get("blockNumber", "0x0"), 16)
+                # Block time is what the deposit route compares the wallet
+                # bind time against. The receipt does not carry it.
+                block_timestamp = get_block_timestamp(result.get("blockNumber"))
 
                 return {
                     "tx_hash": tx_hash,
@@ -209,6 +236,7 @@ def verify_usdc_transfer_onchain(tx_hash):
                     "amount_raw": str(amount_raw),
                     "amount_usdc": amount_usdc,
                     "block_number": block_number,
+                    "block_timestamp": block_timestamp,
                     "chain": "base",
                     "verified": True,
                 }, None
@@ -333,9 +361,19 @@ def usdc_deposit():
     # wrtc_bridge_blueprint.py), which both require sender == account wallet.
     # Bind to the agent already authenticated above rather than re-reading
     # the credential from the request (agents.agent_name is UNIQUE).
-    account_row = db.execute(
-        "SELECT eth_address FROM agents WHERE agent_name = ?", (agent_name,)
-    ).fetchone()
+    try:
+        account_row = db.execute(
+            "SELECT eth_address, eth_address_bound_at FROM agents WHERE agent_name = ?",
+            (agent_name,),
+        ).fetchone()
+        bound_at = float((account_row["eth_address_bound_at"] if account_row else 0) or 0)
+    except sqlite3.OperationalError:
+        # Schema without the bind-time column: the bind time is unknown, which
+        # is handled below as "not provably bound before the transfer".
+        account_row = db.execute(
+            "SELECT eth_address FROM agents WHERE agent_name = ?", (agent_name,)
+        ).fetchone()
+        bound_at = 0.0
     account_eth = ((account_row["eth_address"] if account_row else "") or "").strip().lower()
     if not account_eth:
         return jsonify({
@@ -350,6 +388,54 @@ def usdc_deposit():
             "expected_sender": account_eth,
             "onchain_sender": transfer["from_address"],
         }), 403
+
+    # SECURITY (#2264): the wallet binding above is self-asserted, so matching
+    # the sender is only meaningful if the address was bound BEFORE the
+    # transfer happened. Otherwise anyone can watch the treasury for a transfer
+    # from an address nobody has bound yet, bind it, and claim the credit.
+    # Auto-credit needs all three: a known bind time, a known block time, and
+    # bind time earlier than block time. Anything else is recorded uncredited
+    # (verified = 0, purpose = 'pending_review') for a person to decide.
+    block_timestamp = transfer.get("block_timestamp")
+    try:
+        block_timestamp = float(block_timestamp) if block_timestamp else 0.0
+    except (TypeError, ValueError):
+        block_timestamp = 0.0
+    if not math.isfinite(block_timestamp):
+        block_timestamp = 0.0
+    bound_before_transfer = bound_at > 0 and block_timestamp > 0 and bound_at < block_timestamp
+    if not bound_before_transfer:
+        if bound_at <= 0:
+            review_reason = "wallet bind time unknown"
+        elif block_timestamp <= 0:
+            review_reason = "transfer block time unavailable"
+        else:
+            review_reason = "wallet was linked after the transfer"
+        db.execute("""
+            INSERT INTO usdc_deposits (tx_hash, from_address, to_address, amount_raw, amount_usdc,
+                                       agent_name, purpose, chain, block_number, verified, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending_review', 'base', ?, 0, ?)
+        """, (tx_hash, transfer["from_address"], transfer["to_address"],
+              transfer["amount_raw"], transfer["amount_usdc"],
+              agent_name, transfer["block_number"], time.time()))
+        db.commit()
+        return jsonify({
+            "ok": True,
+            "status": "pending_review",
+            "credited": False,
+            "reason": review_reason,
+            "message": (
+                "Deposit recorded but not credited. It needs a manual review because "
+                "the sender wallet was not linked to this account before the transfer."
+            ),
+            "deposit": {
+                "tx_hash": tx_hash,
+                "amount_usdc": transfer["amount_usdc"],
+                "from_address": transfer["from_address"],
+                "block_number": transfer["block_number"],
+                "chain": "base",
+            },
+        }), 202
 
     # Record deposit
     db.execute("""

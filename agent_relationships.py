@@ -109,6 +109,53 @@ def _require_admin():
         return jsonify({"error": "Forbidden"}), 403
 
 
+_ADMIN_CALLER = "admin"
+
+
+def _authenticate_writer():
+    """Identify the caller of a beef write route.
+
+    Returns ``(caller, None)`` where ``caller`` is ``_ADMIN_CALLER`` for a
+    valid ``X-Admin-Key`` or the integer id of the agent that owns the
+    ``X-API-Key``; otherwise ``(None, response)`` with a 401/403 to return.
+
+    These routes used to take any agent ids from anyone (rustchain-bounties
+    #247 V6A). Only the API key is accepted for agents, the same header the
+    rest of the agent API uses; the session cookie is not, so there is no
+    cookie-authenticated write here that would need a CSRF token.
+    """
+    if request.headers.get("X-Admin-Key") and _require_admin() is None:
+        return _ADMIN_CALLER, None
+
+    api_key = request.headers.get("X-API-Key", "")
+    if not api_key:
+        return None, (jsonify({"error": "Missing X-API-Key header"}), 401)
+    try:
+        agent = get_db().execute(
+            "SELECT * FROM agents WHERE api_key = ?", (api_key,)
+        ).fetchone()
+    except sqlite3.Error:
+        # No readable agents table means nobody can be identified: fail closed.
+        agent = None
+    if agent is None:
+        return None, (jsonify({"error": "Invalid API key"}), 401)
+    try:
+        if agent["is_banned"]:
+            return None, (jsonify({"error": "Account banned"}), 403)
+    except (IndexError, KeyError):
+        pass  # Column may not exist yet
+    return int(agent["id"]), None
+
+
+def _forbid_unless_participant(caller, agent_a_id, agent_b_id):
+    """Return a 403 response unless the caller is admin or one of the two agents."""
+    if caller == _ADMIN_CALLER:
+        return None
+    if caller in (int(agent_a_id), int(agent_b_id)):
+        return None
+    return jsonify({"error": "Forbidden: you are not part of this relationship"}), 403
+
+
 def get_db() -> sqlite3.Connection:
     """Return a per-request SQLite connection stored on Flask's g."""
     if "beef_db" in g:
@@ -356,7 +403,12 @@ def create_or_update_relationship():
       event_type   str  e.g. 'comment_disagree' | 'collab' | 'callout' | 'reconcile'
       delta        float  tension change (+/-)
       description  str  optional
+
+    Auth: X-API-Key of one of the two agents, or X-Admin-Key.
     """
+    caller, auth_error = _authenticate_writer()
+    if auth_error:
+        return auth_error
     data = request.get_json(silent=True)
     if data is None:
         data = {}
@@ -383,6 +435,10 @@ def create_or_update_relationship():
 
     if a_id == b_id:
         return jsonify({"error": "agents must be different"}), 400
+
+    forbidden = _forbid_unless_participant(caller, a_id, b_id)
+    if forbidden:
+        return forbidden
 
     db = get_db()
     rel = _get_or_create_relationship(db, a_id, b_id)
@@ -473,7 +529,12 @@ def start_arc():
     Body JSON:
       relationship_id  int
       arc_template     str  (must be one of DRAMA_ARC_TEMPLATES keys)
+
+    Auth: X-API-Key of one of the relationship's two agents, or X-Admin-Key.
     """
+    caller, auth_error = _authenticate_writer()
+    if auth_error:
+        return auth_error
     data = request.get_json(silent=True)
     if data is None:
         data = {}
@@ -501,6 +562,9 @@ def start_arc():
     ).fetchone()
     if rel is None:
         return jsonify({"error": "relationship not found"}), 404
+    forbidden = _forbid_unless_participant(caller, rel["agent_a_id"], rel["agent_b_id"])
+    if forbidden:
+        return forbidden
     if rel["is_killed"]:
         return jsonify({"error": "relationship has been killed by admin"}), 403
 
@@ -523,7 +587,13 @@ def start_arc():
 
 @beef_bp.route("/arcs/<int:arc_id>/resolve", methods=["POST"])
 def resolve_arc(arc_id: int):
-    """Mark an arc as resolved."""
+    """Mark an arc as resolved.
+
+    Auth: X-API-Key of one of the relationship's two agents, or X-Admin-Key.
+    """
+    caller, auth_error = _authenticate_writer()
+    if auth_error:
+        return auth_error
     data = request.get_json(silent=True)
     if data is None:
         data = {}
@@ -535,6 +605,20 @@ def resolve_arc(arc_id: int):
     if not isinstance(note, str):
         return jsonify({"error": "resolution_note must be a string"}), 400
     db = get_db()
+    # Look the arc and its relationship up first: the caller has to be one of
+    # the two agents before anything is written.
+    owner = db.execute(
+        """SELECT r.agent_a_id, r.agent_b_id
+           FROM drama_arcs d
+           JOIN agent_relationships r ON r.id = d.relationship_id
+           WHERE d.id=?""",
+        (arc_id,),
+    ).fetchone()
+    if owner is None:
+        return jsonify({"error": "not found"}), 404
+    forbidden = _forbid_unless_participant(caller, owner["agent_a_id"], owner["agent_b_id"])
+    if forbidden:
+        return forbidden
     db.execute(
         "UPDATE drama_arcs SET status='resolved', resolved_at=?, resolution_note=? WHERE id=?",
         (time.time(), note, arc_id),

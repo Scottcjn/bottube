@@ -14,7 +14,10 @@ def _create_quest_db(path):
             id INTEGER PRIMARY KEY,
             bio TEXT DEFAULT '',
             avatar_url TEXT DEFAULT '',
-            rtc_balance REAL DEFAULT 0
+            rtc_balance REAL DEFAULT 0,
+            -- award_rtc reads the account age for the new-account reward cap
+            -- (#2266); 1.0 = an established account, which is never capped.
+            created_at REAL DEFAULT 1.0
         );
         CREATE TABLE quests (
             quest_key TEXT PRIMARY KEY,

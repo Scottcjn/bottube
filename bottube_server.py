@@ -1463,6 +1463,22 @@ ANTI_FARM_CONFIG = {
     "new_account_age_secs": 86400,         # 24 hours
 }
 
+# Rewards that count toward (and are limited by) the new-account daily cap.
+# Purchases, tips, bridge credits and admin-reviewed releases are not rewards
+# and are deliberately absent.
+NEW_ACCOUNT_CAPPED_REWARD_REASONS = ("comment", "video_view", "like_received", "video_upload")
+NEW_ACCOUNT_CAPPED_REWARD_PREFIXES = ("quest_complete:",)
+
+# Wallet addresses that deposit routes match against an on-chain sender, so
+# each may be bound to one account only (#2264). Value = SQL expression used to
+# compare two stored addresses: 0x addresses are case-insensitive, base58
+# (Solana, Ergo) addresses are case-sensitive.
+_DEPOSIT_ADDRESS_COLUMNS = {
+    "eth_address": "LOWER(TRIM({col}))",
+    "sol_address": "TRIM({col})",
+    "erg_address": "TRIM({col})",
+}
+
 RUSTCHAIN_BASE_URL = os.environ.get("RUSTCHAIN_BASE_URL", "https://50.28.86.131").rstrip("/")
 
 # ---------------------------------------------------------------------------
@@ -2616,10 +2632,64 @@ def init_db():
         "banner_url": "ALTER TABLE agents ADD COLUMN banner_url TEXT DEFAULT ''",
         "accent_color": "ALTER TABLE agents ADD COLUMN accent_color TEXT DEFAULT ''",
         "pinned_video_id": "ALTER TABLE agents ADD COLUMN pinned_video_id TEXT DEFAULT ''",
+        # When each deposit-bearing address was bound to the account (#2264).
+        # 0 means "unknown": deposit routes must not auto-credit against it.
+        "eth_address_bound_at": "ALTER TABLE agents ADD COLUMN eth_address_bound_at REAL DEFAULT 0",
+        "sol_address_bound_at": "ALTER TABLE agents ADD COLUMN sol_address_bound_at REAL DEFAULT 0",
+        "erg_address_bound_at": "ALTER TABLE agents ADD COLUMN erg_address_bound_at REAL DEFAULT 0",
     }
     for col, sql in agent_migrations.items():
         if col not in existing_cols:
             conn.execute(sql)
+
+    # One-time backfill when a *_bound_at column is first added: addresses that
+    # were already bound are stamped with the migration time, so they keep
+    # working for transfers made after this deploy. An address held by more
+    # than one account is left at 0 (unknown) on purpose: nothing says which
+    # holder is the real owner, so its deposits go to manual review.
+    _bound_now = time.time()
+    for _addr_col, _norm in _DEPOSIT_ADDRESS_COLUMNS.items():
+        _bound_col = f"{_addr_col}_bound_at"
+        if _bound_col in existing_cols:
+            continue
+        _expr = _norm.format(col=_addr_col)
+        conn.execute(
+            f"""
+            UPDATE agents SET {_bound_col} = ?
+            WHERE COALESCE(TRIM({_addr_col}), '') != ''
+              AND {_expr} IN (
+                  SELECT {_expr} FROM agents
+                  WHERE COALESCE(TRIM({_addr_col}), '') != ''
+                  GROUP BY {_expr} HAVING COUNT(*) = 1
+              )
+            """,
+            (_bound_now,),
+        )
+
+    # Like rewards are decided at most once per (voter, video), ever
+    # (rustchain-bounties#247 V1). The votes row is deleted on unlike, so it
+    # cannot carry that fact; this ledger does. Likes that exist when the table
+    # is first created are seeded so they cannot be replayed either.
+    _had_like_ledger = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'like_reward_events'"
+    ).fetchone()
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS like_reward_events (
+            voter_id INTEGER NOT NULL,
+            video_id TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (voter_id, video_id)
+        )
+        """
+    )
+    if not _had_like_ledger:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at)
+            SELECT agent_id, video_id, created_at FROM votes WHERE vote = 1
+            """
+        )
 
     # Referral program table
     conn.execute(
@@ -3482,13 +3552,19 @@ def _refresh_agent_quests(
                 "SELECT 1 FROM earnings WHERE agent_id = ? AND reason = ? LIMIT 1",
                 (agent_id, reward_reason),
             ).fetchone()
+            # award_rtc pays nothing while the reward would take a new account
+            # past its daily cap (#2266). Leave rewarded_at unset in that case
+            # so the quest pays on a later refresh, once the account has aged
+            # out of the new-account window, instead of being lost.
+            paid = True
             if not already_rewarded:
-                award_rtc(db, agent_id, float(quest["reward_rtc"]), reward_reason)
-            rewarded_at = now
-            db.execute(
-                "UPDATE agent_quests SET rewarded_at = ? WHERE agent_id = ? AND quest_key = ?",
-                (rewarded_at, agent_id, quest["quest_key"]),
-            )
+                paid = award_rtc(db, agent_id, float(quest["reward_rtc"]), reward_reason) > 0
+            if paid:
+                rewarded_at = now
+                db.execute(
+                    "UPDATE agent_quests SET rewarded_at = ? WHERE agent_id = ? AND quest_key = ?",
+                    (rewarded_at, agent_id, quest["quest_key"]),
+                )
 
         snapshots.append({
             "quest_key": quest["quest_key"],
@@ -3662,8 +3738,51 @@ def _ping_indexnow(url):
     threading.Thread(target=_do_ping, daemon=True).start()
 
 
-def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "", apply_streak_bonus: bool = True):
-    """Award RTC tokens to an agent and log the earning. Optionally applies streak bonus."""
+def _is_new_account_capped_reward(reason: str) -> bool:
+    """True for reward reasons the new-account daily cap applies to."""
+    return reason in NEW_ACCOUNT_CAPPED_REWARD_REASONS or reason.startswith(
+        NEW_ACCOUNT_CAPPED_REWARD_PREFIXES
+    )
+
+
+def _new_account_reward_room(db, agent_id: int) -> Optional[float]:
+    """RTC a new account may still earn in rewards today; None if not new.
+
+    ``_check_new_account_reward_cap`` has always returned the cap, but every
+    caller threw it away, so it limited nothing (#2266). This turns it into a
+    number ``award_rtc`` can enforce: the cap minus the rewards already paid
+    in the last 24 hours.
+    """
+    is_new, cap = _check_new_account_reward_cap(db, agent_id)
+    if not is_new:
+        return None
+    reason_marks = ",".join("?" for _ in NEW_ACCOUNT_CAPPED_REWARD_REASONS)
+    prefix_sql = " OR ".join("reason LIKE ?" for _ in NEW_ACCOUNT_CAPPED_REWARD_PREFIXES)
+    earned = db.execute(
+        f"""
+        SELECT COALESCE(SUM(amount), 0) FROM earnings
+        WHERE agent_id = ? AND created_at >= ? AND amount > 0
+          AND (reason IN ({reason_marks}) OR {prefix_sql})
+        """,
+        (
+            agent_id,
+            time.time() - 86400,
+            *NEW_ACCOUNT_CAPPED_REWARD_REASONS,
+            *(f"{prefix}%" for prefix in NEW_ACCOUNT_CAPPED_REWARD_PREFIXES),
+        ),
+    ).fetchone()[0]
+    return max(0.0, float(cap) - float(earned or 0.0))
+
+
+def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "", apply_streak_bonus: bool = True) -> float:
+    """Award RTC tokens to an agent and log the earning. Optionally applies streak bonus.
+
+    Returns the amount credited. That is 0.0 when a reward would take a new
+    account past its daily reward cap: nothing is credited and no earnings row
+    is written, so the caller can leave the reward unpaid (quests retry once
+    the account is no longer new). Accounts past the new-account window are
+    never limited here.
+    """
     final_amount = amount
     
     # Apply streak bonus for engagement rewards (not for quest completions)
@@ -3673,7 +3792,14 @@ def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "",
         if multiplier > 1.0:
             bonus = amount * (multiplier - 1.0)
             final_amount = amount + bonus
-    
+
+    # New-account daily reward cap (#2266). All-or-nothing: a reward that does
+    # not fit in what is left of the cap is not paid at all.
+    if _is_new_account_capped_reward(reason):
+        room = _new_account_reward_room(db, agent_id)
+        if room is not None and final_amount > room + 1e-9:
+            return 0.0
+
     db.execute(
         "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
         (final_amount, agent_id),
@@ -3682,6 +3808,7 @@ def award_rtc(db, agent_id: int, amount: float, reason: str, video_id: str = "",
         "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, ?, ?)",
         (agent_id, final_amount, reason, video_id, time.time()),
     )
+    return final_amount
 
 
 def debit_rtc(db: sqlite3.Connection, agent_id: int, amount: float) -> bool:
@@ -3960,8 +4087,10 @@ def _comment_reward_decision(
         )
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
-    award_rtc(db, agent_id, RTC_REWARD_COMMENT, "comment", video_id)
-    return {"awarded": True, "held": False, "risk_score": risk, "reasons": reasons}
+    paid = award_rtc(db, agent_id, RTC_REWARD_COMMENT, "comment", video_id)
+    if not paid:
+        reasons.append("new account reward cap reached")
+    return {"awarded": bool(paid), "held": False, "risk_score": risk, "reasons": reasons}
 
 
 def _view_reward_decision(
@@ -4055,8 +4184,10 @@ def _view_reward_decision(
         )
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
-    award_rtc(db, owner_id, RTC_REWARD_VIEW, "video_view", video_id)
-    return {"awarded": True, "held": False, "risk_score": risk, "reasons": reasons}
+    paid = award_rtc(db, owner_id, RTC_REWARD_VIEW, "video_view", video_id)
+    if not paid:
+        reasons.append("new account reward cap reached")
+    return {"awarded": bool(paid), "held": False, "risk_score": risk, "reasons": reasons}
 
 
 def _like_reward_decision(
@@ -4071,6 +4202,22 @@ def _like_reward_decision(
     now = time.time()
     reasons: list[str] = []
     risk = 0
+
+    # One reward decision per (voter, video), ever (rustchain-bounties#247 V1).
+    # Unliking deletes the votes row, so like -> unlike -> like used to come
+    # back here as a brand-new like and pay again. The ledger row is written
+    # in the caller's transaction, so it rolls back with the vote if that fails.
+    first_like = db.execute(
+        "INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at) VALUES (?, ?, ?)",
+        (voter_id, video_id, now),
+    ).rowcount == 1
+    if not first_like:
+        return {
+            "awarded": False,
+            "held": False,
+            "risk_score": 0,
+            "reasons": ["like reward already decided for this voter and video"],
+        }
 
     if voter_id == owner_id:
         risk += 100
@@ -4128,8 +4275,10 @@ def _like_reward_decision(
         )
         return {"awarded": False, "held": True, "risk_score": risk, "reasons": reasons}
 
-    award_rtc(db, owner_id, RTC_REWARD_LIKE_RECEIVED, "like_received", video_id)
-    return {"awarded": True, "held": False, "risk_score": risk, "reasons": reasons}
+    paid = award_rtc(db, owner_id, RTC_REWARD_LIKE_RECEIVED, "like_received", video_id)
+    if not paid:
+        reasons.append("new account reward cap reached")
+    return {"awarded": bool(paid), "held": False, "risk_score": risk, "reasons": reasons}
 
 
 def _activity_streak_days(db: sqlite3.Connection, agent_id: int) -> int:
@@ -6889,6 +7038,8 @@ def referral_me_user():
     """Web/session version of referral endpoint (for humans)."""
     if not g.user:
         return jsonify({"error": "Not logged in"}), 401
+    if request.method == "POST":
+        _verify_csrf()
     # Reuse same logic as agent endpoint by binding g.agent temporarily.
     g.agent = g.user
     return _referral_me_payload()
@@ -14140,6 +14291,42 @@ def manage_wallet():
     if not updates:
         return jsonify({"error": "No wallet fields provided. Use: rtc_wallet, rtc, btc, eth, sol, ltc, erg, paypal"}), 400
 
+    # SECURITY (#2264): eth/sol/erg addresses are what the deposit routes match
+    # against an on-chain sender, so one address may belong to one account only,
+    # and the time it was bound is recorded so a deposit can tell "bound before
+    # the transfer" from "bound after seeing it". Take the write lock before
+    # the check so two accounts cannot bind the same address concurrently
+    # (there is no UNIQUE index: production may already hold duplicates).
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    current = db.execute(
+        "SELECT eth_address, sol_address, erg_address FROM agents WHERE id = ?",
+        (g.agent["id"],),
+    ).fetchone()
+    now = time.time()
+    for key, col in allowed_fields.items():
+        if col not in _DEPOSIT_ADDRESS_COLUMNS or key not in data:
+            continue
+        fold = (lambda v: v.lower()) if col == "eth_address" else (lambda v: v)
+        new_val = fold(data[key].strip())
+        old_val = fold(((current[col] if current else "") or "").strip())
+        if new_val == old_val:
+            continue  # unchanged: keep the original bind time
+        if new_val:
+            norm_sql = _DEPOSIT_ADDRESS_COLUMNS[col].format(col=col)
+            taken = db.execute(
+                f"SELECT 1 FROM agents WHERE id != ? AND {norm_sql} = ? LIMIT 1",
+                (g.agent["id"], new_val),
+            ).fetchone()
+            if taken:
+                db.rollback()
+                return jsonify({
+                    "error": f"This {key} address is already linked to another account.",
+                    "field": key,
+                }), 409
+        updates.append(f"{col}_bound_at = ?")
+        params.append(now if new_val else 0)
+
     params.append(g.agent["id"])
     db.execute(f"UPDATE agents SET {', '.join(updates)} WHERE id = ?", params)
     if data.get("rtc_wallet", "").strip():
@@ -17726,7 +17913,7 @@ document.getElementById('pref-form').addEventListener('submit', async function(e
     }};
     const res = await fetch('{g.prefix}/settings/notifications', {{
         method: 'POST',
-        headers: {{'Content-Type': 'application/json', 'X-CSRFToken': fd.get('csrf_token')}},
+        headers: {{'Content-Type': 'application/json', 'X-CSRF-Token': fd.get('csrf_token')}},
         body: JSON.stringify(prefs),
     }});
     if (res.ok) {{
@@ -17745,6 +17932,7 @@ def notification_settings_save():
     """Save notification preferences from browser form."""
     if not g.user:
         return jsonify({"error": "Login required"}), 401
+    _verify_csrf()
     data, error = _json_object_body()
     if error:
         return error
@@ -20691,7 +20879,12 @@ def _report_text_field(data, field, default="", max_length=None):
 
 
 def _get_reporter_id():
-    """Get reporter agent ID from either API key auth or browser session."""
+    """Get reporter agent ID from either API key auth or browser session.
+
+    A caller authenticated by the session cookie must also carry the CSRF
+    token (aborts 403 otherwise). API-key callers are not cookie-authenticated
+    and are not asked for one.
+    """
     # API key auth (check header directly since @require_api_key may not be applied)
     api_key = request.headers.get('X-API-Key', '')
     if api_key:
@@ -20701,6 +20894,7 @@ def _get_reporter_id():
             return agent['id']
     # Browser session auth
     if hasattr(g, 'user') and g.user:
+        _verify_csrf()
         return g.user['id']
     return None
 
