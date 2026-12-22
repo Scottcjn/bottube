@@ -278,7 +278,7 @@ def test_clock_skew_margin(app, client):
     _set_alice_binding(app, TRANSFER_TIME - BIND_SKEW_MARGIN_SECS + 1)
     inside = "0x" + "7" * 64
     _assert_pending_review(
-        client, _deposit(client, "k_alice", inside), inside, "wallet was verified after the transfer"
+        client, _deposit(client, "k_alice", inside), inside, "wallet verification was too recent for automatic credit"
     )
 
     _set_alice_binding(app, TRANSFER_TIME - BIND_SKEW_MARGIN_SECS)
@@ -332,7 +332,9 @@ def test_review_deposit_cannot_be_reclaimed_or_double_credited(app, client):
     "verified_at,block_timestamp,expected",
     [
         (1000, 1000 + 120, (True, "")),
-        (1000, 1000 + 119, (False, "wallet was verified after the transfer")),
+        (1000, 1000 + 119, (False, "wallet verification was too recent for automatic credit")),
+        (1000, 1000, (False, "wallet verification was too recent for automatic credit")),
+        (1001, 1000, (False, "wallet was verified after the transfer")),
         (0, 5000, (False, "wallet ownership not verified")),
         (None, 5000, (False, "wallet ownership not verified")),
         ("junk", 5000, (False, "wallet ownership not verified")),

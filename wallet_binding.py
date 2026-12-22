@@ -167,6 +167,33 @@ def deposit_autocredit_decision(*, verified_at, block_timestamp,
         return False, "wallet ownership not verified"
     if block_time <= 0:
         return False, "transfer block time unavailable"
-    if verified + float(margin_secs) > block_time:
+    if verified > block_time:
         return False, "wallet was verified after the transfer"
+    if verified + float(margin_secs) > block_time:
+        # Verified first, but inside the clock-skew margin: say so, instead of
+        # telling the user something that is not true.
+        return False, "wallet verification was too recent for automatic credit"
     return True, ""
+
+
+def signature_backend_status() -> dict:
+    """Which signature libraries this install can actually import.
+
+    ``{"eth": None, "sol": None}`` when both work; otherwise the value is the
+    import error. Used for the startup readiness line: a missing library does
+    not stop the server, it makes that chain's verification answer 503 and
+    leaves every deposit from that chain in manual review.
+    """
+    status = {}
+    try:
+        from eth_account import Account  # noqa: F401
+        from eth_account.messages import encode_defunct  # noqa: F401
+        status["eth"] = None
+    except Exception as exc:
+        status["eth"] = f"{type(exc).__name__}: {exc}"
+    try:
+        from nacl.signing import VerifyKey  # noqa: F401
+        status["sol"] = None
+    except Exception as exc:
+        status["sol"] = f"{type(exc).__name__}: {exc}"
+    return status

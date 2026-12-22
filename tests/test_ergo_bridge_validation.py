@@ -348,7 +348,7 @@ def test_ergo_deposit_still_rejects_a_sender_mismatch(client, monkeypatch):
     [
         (-3600, ERG_BLOCK_TIME, 200, None),                                    # verified well before
         (+60, ERG_BLOCK_TIME, 202, "wallet was verified after the transfer"),
-        (-10, ERG_BLOCK_TIME, 202, "wallet was verified after the transfer"),  # inside skew margin
+        (-10, ERG_BLOCK_TIME, 202, "wallet verification was too recent for automatic credit"),  # inside skew margin
         (-3600, None, 202, "transfer block time unavailable"),
     ],
 )

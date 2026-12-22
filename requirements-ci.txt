@@ -15,5 +15,6 @@ numpy==2.4.6
 PyNaCl==1.6.2
 pillow==13.0.0
 # Wallet ownership proof (#2264): EIP-191 personal_sign recovery for eth
-# addresses. Solana proof uses PyNaCl above. Production needs this too.
+# addresses. Solana proof uses PyNaCl above. Production installs these two
+# from requirements.txt; keep the versions equal (tests/test_runtime_requirements.py).
 eth-account==0.13.7

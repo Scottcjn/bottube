@@ -527,6 +527,174 @@ def test_comment_reward_over_the_cap_is_reported_as_deferred(client):
     assert _deferred(newbie) == pytest.approx(bottube_server.RTC_REWARD_COMMENT)
 
 
+def test_deferred_rewards_keep_the_video_they_were_earned_on(client):
+    """Two videos on the same day are two deferred rows, and each payout is
+    written to earnings against its own video."""
+    newbie = _insert_agent("newbie", created_at=time.time())
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        award = bottube_server.award_rtc
+        award(db, newbie, 0.5, "video_upload", "vidfirst01", apply_streak_bonus=False)  # uses the cap
+        award(db, newbie, 0.2, "video_view", "vidAAAAA01", apply_streak_bonus=False)
+        award(db, newbie, 0.3, "video_view", "vidBBBBB02", apply_streak_bonus=False)
+        award(db, newbie, 0.1, "video_view", "vidAAAAA01", apply_streak_bonus=False)   # same video: same row
+        db.commit()
+    assert _query(
+        "SELECT video_id, amount_total FROM deferred_rewards WHERE agent_id = ? ORDER BY id", (newbie,)
+    ) == [("vidAAAAA01", pytest.approx(0.3)), ("vidBBBBB02", pytest.approx(0.3))]
+
+    _set_agent(newbie, created_at=time.time() - 40 * DAY)   # seasoned: no cap
+    _age_earnings(newbie, 2 * DAY)
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        assert bottube_server._release_deferred_rewards(
+            db, newbie, bottube_server._reward_room(db, newbie)
+        ) == pytest.approx(0.6)
+        db.commit()
+    assert sorted(_query(
+        "SELECT video_id, amount FROM earnings WHERE agent_id = ? AND reason = 'video_view'", (newbie,)
+    )) == [("vidAAAAA01", pytest.approx(0.3)), ("vidBBBBB02", pytest.approx(0.3))]
+
+
+def test_deferred_rewards_table_from_an_earlier_build_is_rebuilt(client):
+    """A database that ran the first build of this branch has the uniqueness
+    key without video_id. init_db rebuilds it and keeps the rows."""
+    newbie = _insert_agent("newbie", created_at=time.time())
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.executescript(
+            """
+            DROP TABLE deferred_rewards;
+            CREATE TABLE deferred_rewards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                day TEXT NOT NULL,
+                video_id TEXT DEFAULT '',
+                amount_total REAL NOT NULL DEFAULT 0,
+                amount_paid REAL NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE (agent_id, reason, day)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO deferred_rewards (agent_id, reason, day, video_id, amount_total, amount_paid,"
+            " created_at, updated_at) VALUES (?, 'comment', '2026-01-01', NULL, 1.5, 0.5, 10.0, 11.0)",
+            (newbie,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    bottube_server.init_db()
+    bottube_server.init_db()  # idempotent
+
+    assert _query(
+        "SELECT agent_id, reason, day, video_id, amount_total, amount_paid, created_at FROM deferred_rewards"
+    ) == [(newbie, "comment", "2026-01-01", "", 1.5, 0.5, 10.0)]
+    assert "UNIQUE (agent_id, reason, day, video_id)" in _scalar(
+        "SELECT sql FROM sqlite_master WHERE name = 'deferred_rewards'"
+    )
+    assert _scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'deferred_rewards_old'") == 0
+
+
+def _backlog(agent_id: int, rows: int, amount: float = 0.01) -> None:
+    """`rows` deferred rewards, oldest first by created_at, one per video."""
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.executemany(
+            "INSERT INTO deferred_rewards (agent_id, reason, day, video_id, amount_total, amount_paid,"
+            " created_at, updated_at) VALUES (?, 'video_view', '2026-01-01', ?, ?, 0, ?, ?)",
+            [(agent_id, f"backlog{i:05d}", amount, 100.0 + i, 100.0 + i) for i in range(rows)],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_release_pays_a_backlog_larger_than_one_batch(client):
+    """More rows than one batch (200): an uncapped account is paid all of
+    them in one call, not just the first batch."""
+    agent = _insert_agent("seasoned", created_at=OLD)
+    rows = 2 * bottube_server._DEFERRED_RELEASE_BATCH + 50
+    _backlog(agent, rows)
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        paid = bottube_server._release_deferred_rewards(db, agent, None)
+        db.commit()
+    assert paid == pytest.approx(rows * 0.01)
+    assert _deferred(agent) == pytest.approx(0)
+    assert _balance(agent) == pytest.approx(rows * 0.01)
+    assert _scalar("SELECT COUNT(*) FROM earnings WHERE agent_id = ?", (agent,)) == rows
+
+
+def test_new_reward_waits_behind_the_whole_backlog(client):
+    """Strict first in, first out. With a backlog bigger than one batch, a new
+    reward is never credited ahead of older deferred rows."""
+    cfg = bottube_server.REWARD_TRUST_CONFIG
+    agent = _insert_agent("slow", created_at=time.time() - 3 * DAY)   # unverified: probation cap
+    rows = bottube_server._DEFERRED_RELEASE_BATCH + 100
+    _backlog(agent, rows)
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        paid_now = bottube_server.award_rtc(db, agent, 0.25, "comment", "newvideo01", apply_streak_bonus=False)
+        db.commit()
+    assert paid_now == 0.0   # the new reward itself got nothing
+    cap = cfg["probation_daily_cap"]
+    assert _balance(agent) == pytest.approx(cap)
+    # Exactly the oldest rows were paid, in order, and nothing newer.
+    paid_rows = _query(
+        "SELECT video_id FROM deferred_rewards WHERE agent_id = ? AND amount_paid > 0 ORDER BY created_at",
+        (agent,),
+    )
+    assert [r[0] for r in paid_rows] == [f"backlog{i:05d}" for i in range(int(round(cap / 0.01)))]
+    assert _scalar(
+        "SELECT amount_paid FROM deferred_rewards WHERE agent_id = ? AND video_id = 'newvideo01'", (agent,)
+    ) == 0
+
+    # Once the cap is gone the whole backlog and the new reward are paid, with
+    # the backlog first.
+    _set_agent(agent, created_at=time.time() - 40 * DAY)
+    with bottube_server.app.app_context():
+        db = bottube_server.get_db()
+        assert bottube_server.award_rtc(
+            db, agent, 0.1, "comment", "newvideo02", apply_streak_bonus=False
+        ) == pytest.approx(0.1)
+        db.commit()
+    assert _deferred(agent) == pytest.approx(0)
+    assert _balance(agent) == pytest.approx(rows * 0.01 + 0.25 + 0.1)
+    last_two = _query(
+        "SELECT video_id FROM earnings WHERE agent_id = ? ORDER BY id DESC LIMIT 2", (agent,)
+    )
+    assert [r[0] for r in last_two] == ["newvideo02", "newvideo01"]
+
+
+def test_wallet_proof_readiness_line(monkeypatch):
+    import wallet_binding
+
+    lines = []
+    assert bottube_server._log_wallet_proof_readiness(lines.append) is True
+    assert len(lines) == 1 and "ready" in lines[0]
+
+    # A blocked import is what a server without the package looks like.
+    monkeypatch.setitem(sys.modules, "eth_account", None)
+    status = wallet_binding.signature_backend_status()
+    assert status["sol"] is None
+    assert "ImportError" in status["eth"] or "ModuleNotFoundError" in status["eth"]
+
+    lines.clear()
+    assert bottube_server._log_wallet_proof_readiness(lines.append) is False
+    assert len(lines) == 1
+    assert "WARNING" in lines[0] and "eth-account" in lines[0] and "503" in lines[0]
+    assert "requirements.txt" in lines[0]
+
+    monkeypatch.setitem(sys.modules, "nacl.signing", None)
+    lines.clear()
+    assert bottube_server._log_wallet_proof_readiness(lines.append) is False
+    assert len(lines) == 2 and any("PyNaCl" in line for line in lines)
+
+
 # ---------------------------------------------------------------------------
 # #247 V1 like replay
 # ---------------------------------------------------------------------------
@@ -603,6 +771,7 @@ def test_likes_that_predate_the_ledger_cannot_be_replayed(client):
     conn = sqlite3.connect(bottube_server.DB_PATH)
     try:
         conn.execute("DROP TABLE like_reward_events")
+        conn.execute("DELETE FROM schema_migrations")
         conn.execute(
             "INSERT INTO votes (agent_id, video_id, vote, created_at) VALUES (?, 'likereplay5A', 1, 5.0)",
             (voter,),
@@ -619,9 +788,11 @@ def test_likes_that_predate_the_ledger_cannot_be_replayed(client):
 
 
 def _rebuild_like_ledger():
+    """Put the database back to "before the like ledger existed" and migrate."""
     conn = sqlite3.connect(bottube_server.DB_PATH)
     try:
         conn.execute("DROP TABLE like_reward_events")
+        conn.execute("DELETE FROM schema_migrations")
         conn.commit()
     finally:
         conn.close()
@@ -650,70 +821,162 @@ def test_ledger_is_seeded_from_held_like_rewards(client):
     assert _like_earnings(owner) == 0
 
 
-def test_ledger_is_seeded_from_paid_like_rewards_of_removed_likes(client):
-    """A paid like that was later removed: earnings names the video but not
-    the voter. Accounts that existed then cannot be rewarded on that video;
-    accounts created afterwards can."""
-    owner = _insert_agent("owner")
-    _insert_agent("oldvoter")
-    _insert_video(owner, "likeseed02A")
-    _insert_video(owner, "likeseed03A")
+def _paid_like(owner: int, video_id: str, created_at: float) -> None:
     conn = sqlite3.connect(bottube_server.DB_PATH)
     try:
-        # One paid like on 02A with no vote left behind.
         conn.execute(
             "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at)"
-            " VALUES (?, 0.001, 'like_received', 'likeseed02A', 5.0)",
-            (owner,),
+            " VALUES (?, 0.001, 'like_received', ?, ?)",
+            (owner, video_id, created_at),
         )
         conn.commit()
     finally:
         conn.close()
-    _rebuild_like_ledger()
-    assert _like_earnings(owner) == 1
-
-    assert _vote(client, "oldvoter", "likeseed02A", 1)["reward"]["awarded"] is False
-    # A video with no unexplained payments is not affected.
-    assert _vote(client, "oldvoter", "likeseed03A", 1)["reward"]["awarded"] is True
-    # An account created after the ledger was seeded cannot be the unknown
-    # past voter. (Move the seed time back instead of waiting.)
-    conn = sqlite3.connect(bottube_server.DB_PATH)
-    try:
-        conn.execute(
-            "UPDATE like_reward_events SET created_at = ? WHERE voter_id = 0", (time.time() - 80 * DAY,)
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    _insert_agent("newvoter", created_at=time.time() - 40 * DAY)
-    assert _vote(client, "newvoter", "likeseed02A", 1)["reward"]["awarded"] is True
-    assert _like_earnings(owner) == 3
 
 
-def test_paid_likes_that_still_exist_do_not_mark_the_video(client):
-    """Payments fully explained by current likes leave the video open to
-    first-time voters."""
+def test_paid_likes_without_a_named_voter_mark_the_video(client):
+    """The conservative policy. A paid like reward names the video, never the
+    voter. On such a video an account that already existed at the last
+    pre-ledger payment gets no reward for the owner; a newer account does."""
+    now = time.time()
     owner = _insert_agent("owner")
-    liker = _insert_agent("liker")
-    _insert_agent("other")
+    _insert_agent("oldvoter", created_at=now - 30 * DAY)
+    _insert_agent("newvoter", created_at=now - 5 * DAY)
+    _insert_video(owner, "likeseed02A")
+    _insert_video(owner, "likeseed03A")
+    _paid_like(owner, "likeseed02A", now - 20 * DAY)
+    _paid_like(owner, "likeseed02A", now - 10 * DAY)   # the last one sets the marker time
+    _rebuild_like_ledger()
+
+    assert _query("SELECT video_id, created_at FROM like_reward_events WHERE voter_id = 0") == [
+        ("likeseed02A", pytest.approx(now - 10 * DAY))
+    ]
+    old = _vote(client, "oldvoter", "likeseed02A", 1)
+    assert old["reward"]["awarded"] is False
+    assert "before the reward ledger existed" in old["reward"]["reasons"][0]
+    # The like itself still counts.
+    assert _scalar("SELECT likes FROM videos WHERE video_id = 'likeseed02A'") == 1
+    # A video with no pre-ledger like payment is not affected.
+    assert _vote(client, "oldvoter", "likeseed03A", 1)["reward"]["awarded"] is True
+    # An account created after the last pre-ledger payment cannot be the
+    # unrecorded voter.
+    assert _vote(client, "newvoter", "likeseed02A", 1)["reward"]["awarded"] is True
+    assert _like_earnings(owner) == 4
+
+
+def test_counts_are_not_used_to_guess_who_was_paid(client):
+    """One paid like and one current like on the same video. The old seed
+    compared the two counts and concluded the payment was the current like's.
+    Nothing says so: the video is marked."""
+    now = time.time()
+    owner = _insert_agent("owner")
+    liker = _insert_agent("liker", created_at=now - 30 * DAY)
+    _insert_agent("other", created_at=now - 30 * DAY)
     _insert_video(owner, "likeseed04A")
     conn = sqlite3.connect(bottube_server.DB_PATH)
     try:
         conn.execute(
-            "INSERT INTO votes (agent_id, video_id, vote, created_at) VALUES (?, 'likeseed04A', 1, 5.0)",
-            (liker,),
-        )
-        conn.execute(
-            "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at)"
-            " VALUES (?, 0.001, 'like_received', 'likeseed04A', 5.0)",
-            (owner,),
+            "INSERT INTO votes (agent_id, video_id, vote, created_at) VALUES (?, 'likeseed04A', 1, ?)",
+            (liker, now - 10 * DAY),
         )
         conn.commit()
     finally:
         conn.close()
+    _paid_like(owner, "likeseed04A", now - 10 * DAY)
     _rebuild_like_ledger()
-    assert _scalar("SELECT COUNT(*) FROM like_reward_events WHERE voter_id = 0") == 0
-    assert _vote(client, "other", "likeseed04A", 1)["reward"]["awarded"] is True
+
+    assert _scalar("SELECT COUNT(*) FROM like_reward_events WHERE voter_id = 0") == 1
+    assert _scalar(
+        "SELECT COUNT(*) FROM like_reward_events WHERE voter_id = ? AND video_id = 'likeseed04A'", (liker,)
+    ) == 1
+    assert _vote(client, "other", "likeseed04A", 1)["reward"]["awarded"] is False
+
+
+def test_like_ledger_migration_is_atomic(client, monkeypatch):
+    """A seed that dies part-way leaves no table and no marker, so the next
+    start runs the whole migration again instead of trusting half a ledger."""
+    owner = _insert_agent("owner")
+    voter = _insert_agent("voter")
+    _insert_video(owner, "likeatomic1A")
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.execute("DROP TABLE like_reward_events")
+        conn.execute("DROP TABLE schema_migrations")
+        conn.execute(
+            "INSERT INTO votes (agent_id, video_id, vote, created_at) VALUES (?, 'likeatomic1A', 1, 5.0)",
+            (voter,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    real_seed = bottube_server._seed_like_reward_ledger
+
+    def _dies_half_way(conn):
+        conn.execute(
+            "INSERT INTO like_reward_events (voter_id, video_id, created_at) VALUES (999, 'partial', 1.0)"
+        )
+        raise RuntimeError("killed during seeding")
+
+    monkeypatch.setattr(bottube_server, "_seed_like_reward_ledger", _dies_half_way)
+    with pytest.raises(RuntimeError):
+        bottube_server.init_db()
+    tables = {r[0] for r in _query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "like_reward_events" not in tables
+    assert "schema_migrations" not in tables
+
+    monkeypatch.setattr(bottube_server, "_seed_like_reward_ledger", real_seed)
+    bottube_server.init_db()
+    assert _query("SELECT voter_id, video_id FROM like_reward_events") == [(voter, "likeatomic1A")]
+    assert _query("SELECT name FROM schema_migrations") == [(bottube_server.LIKE_LEDGER_MIGRATION,)]
+
+
+def test_like_ledger_marker_not_table_existence_decides(client, monkeypatch):
+    owner = _insert_agent("owner")
+    voter = _insert_agent("voter")
+    _insert_video(owner, "likemarker1A")
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO votes (agent_id, video_id, vote, created_at) VALUES (?, 'likemarker1A', 1, 5.0)",
+            (voter,),
+        )
+        # A ledger table that exists but was never marked complete (what an
+        # interrupted non-atomic build would have left): it must be seeded.
+        conn.execute("DELETE FROM schema_migrations")
+        conn.commit()
+    finally:
+        conn.close()
+    bottube_server.init_db()
+    assert _query("SELECT voter_id, video_id FROM like_reward_events") == [(voter, "likemarker1A")]
+
+    # With the marker in place the seed never runs again.
+    def _must_not_run(conn):
+        raise AssertionError("seed ran twice")
+
+    monkeypatch.setattr(bottube_server, "_seed_like_reward_ledger", _must_not_run)
+    bottube_server.init_db()
+    bottube_server.init_db()
+    assert _scalar("SELECT COUNT(*) FROM schema_migrations") == 1
+
+
+def test_like_holds_are_streamed_not_loaded(client):
+    import inspect
+
+    owner = _insert_agent("owner")
+    conn = sqlite3.connect(bottube_server.DB_PATH)
+    try:
+        conn.executemany(
+            "INSERT INTO reward_holds (agent_id, event_type, event_ref, amount, status, created_at)"
+            " VALUES (?, 'like_received', ?, 0.001, 'pending', 5.0)",
+            [(owner, ref) for ref in ("vidAAAAA:7", "vid:with:colons:8", "novoter", "vidBBBBB:x", ":9", "")],
+        )
+        conn.commit()
+        rows = bottube_server._like_hold_voters(conn)
+        assert inspect.isgenerator(rows)
+        assert list(rows) == [(7, "vidAAAAA", 5.0), (8, "vid:with:colons", 5.0)]
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------

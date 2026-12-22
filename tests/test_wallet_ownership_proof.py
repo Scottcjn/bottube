@@ -702,3 +702,32 @@ def test_resolve_input_validation(client):
         (0, "pending_review")
     ]
     assert _usdc_balance("alice") == 0.0
+
+
+def test_listing_tolerates_only_a_missing_optional_table(client):
+    """A server without the Ergo module has no ergo_deposits table: fine, and
+    the response says so. USDC deposits are still listed."""
+    _insert_agent("alice")
+    usdc_id = _pending_usdc("alice")
+    _execute("DROP TABLE ergo_deposits")
+
+    resp = client.get("/api/admin/deposits", headers=_admin())
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert [(d["chain"], d["id"]) for d in body["deposits"]] == [("usdc", usdc_id)]
+    assert body["tables_missing"] == ["ergo_deposits"]
+
+
+def test_listing_reports_a_broken_table_instead_of_hiding_it(client, caplog):
+    """A table that is there but cannot be read is an error, not an empty
+    queue: 500 and a log line, never a calm "nothing waiting"."""
+    alice = _insert_agent("alice")
+    _pending_usdc("alice")
+    _pending_erg(alice)
+    _execute("ALTER TABLE usdc_deposits RENAME COLUMN purpose TO purpose_renamed")
+
+    with caplog.at_level("ERROR"):
+        resp = client.get("/api/admin/deposits", headers=_admin())
+    assert resp.status_code == 500
+    assert "deposits" not in resp.get_json()
+    assert any("admin deposit listing failed" in record.getMessage() for record in caplog.records)

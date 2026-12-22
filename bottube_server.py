@@ -47,6 +47,32 @@ if __name__ == "__main__":
 
 import feed_cowatch as _feed_cowatch
 import wallet_binding
+
+
+def _log_wallet_proof_readiness(emit=print) -> bool:
+    """Say at startup whether wallet signatures can be checked. Returns True
+    when both libraries import.
+
+    Deploys do not install Python packages, so a missing library would
+    otherwise show up only as users getting 503 when they try to verify.
+    """
+    names = {"eth": "eth-account (Ethereum, eth_account)", "sol": "PyNaCl (Solana, nacl)"}
+    status = wallet_binding.signature_backend_status()
+    missing = {chain: err for chain, err in status.items() if err}
+    if not missing:
+        emit("[wallet-proof] ready: eth-account and PyNaCl import; eth and sol wallets can be verified")
+        return True
+    for chain, err in sorted(missing.items()):
+        emit(
+            f"[wallet-proof] !!! WARNING !!! {names[chain]} cannot be imported ({err}). "
+            f"{chain} wallet verification will answer 503, no {chain} wallet can be verified, "
+            f"and every deposit from an {chain} wallet will wait for manual review. "
+            "Fix: pip install -r requirements.txt in the interpreter that runs this server."
+        )
+    return False
+
+
+_log_wallet_proof_readiness()
 from flask import (
     Flask,
     Response,
@@ -2581,56 +2607,142 @@ def close_db(exc):
 LIKE_LEDGER_LEGACY_VOTER = 0
 
 
+# Name of the completion marker (schema_migrations.name) for the one-time
+# like-ledger build. The marker, not the table's existence, says it finished.
+LIKE_LEDGER_MIGRATION = "like_reward_ledger_seed_v1"
+# How long a starting process waits for another process that is running the
+# same one-time migration (it holds the write lock for the whole seed).
+MIGRATION_BUSY_TIMEOUT_MS = 10 * 60 * 1000
+
+
+def _like_hold_voters(conn):
+    """Yield (voter_id, video_id, created_at) for every held like reward.
+
+    Streams from the cursor: the hold table is never loaded into memory.
+    """
+    now = time.time()
+    cursor = conn.execute(
+        "SELECT event_ref, created_at FROM reward_holds WHERE event_type = 'like_received'"
+    )
+    for event_ref, created_at in cursor:
+        video_id, sep, voter = str(event_ref or "").rpartition(":")
+        if not sep or not video_id or not voter.isdigit():
+            continue
+        yield int(voter), video_id, float(created_at or now)
+
+
 def _seed_like_reward_ledger(conn):
     """Fill the like-reward ledger from what the old code left behind.
 
-    Three sources, from most to least precise:
-      * votes: every like that exists right now.
-      * reward_holds: like rewards that were held name the voter in event_ref
+    The ledger means "the reward for this voter liking this video was already
+    decided". Two sources say that about a named voter and are copied as is:
+
+      * votes: every like that exists right now. The old code decided its
+        reward when the like was made.
+      * reward_holds: a held like reward names the voter in event_ref
         ("<video_id>:<voter_id>"), including likes since removed.
-      * earnings: a paid like reward names the video but not the voter. Where
-        a video has more paid like rewards than known voters, some paid likes
-        were removed and nobody can say whose they were. Those videos get a
-        marker row (voter 0); _like_reward_decision then refuses the reward to
-        any voter whose account already existed at that moment, because such
-        a voter may be one of the unknown ones.
+
+    The third source does not name anyone. A paid like reward in ``earnings``
+    records the video and the owner who was paid, never the voter, and if that
+    like was later removed there is no votes row either. Nothing in the
+    database can say whose like it was. Counting does not help: the number of
+    paid rewards on a video and the number of known voters are two different
+    populations (known voters include likes that were held or never paid), so
+    comparing them proves nothing in either direction.
+
+    POLICY (chosen on purpose, conservative): only a voter-specific record
+    establishes who was already rewarded. Where the record is not
+    voter-specific, the uncertainty is resolved against paying twice. Every
+    video that had at least one like reward paid before this ledger existed
+    gets a marker row (voter 0) stamped with the time of the LAST such
+    payment. _like_reward_decision then pays nothing for a like on that video
+    from an account that already existed at that time, because that account
+    could be the unrecorded voter. An account created after that last payment
+    cannot be, and is rewarded normally.
+
+    What that costs an honest user: a video owner whose video already earned
+    a like reward before this migration gets no reward (RTC_REWARD_LIKE_RECEIVED)
+    for first-time likes from accounts older than that video's last
+    pre-migration like payment. Likes from newer accounts, and all likes on
+    videos with no pre-migration like payment, pay as before. The voter loses
+    nothing: like rewards go to the owner. The like itself always counts.
     """
-    now = time.time()
     conn.execute(
         """
         INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at)
         SELECT agent_id, video_id, created_at FROM votes WHERE vote = 1
         """
     )
-    held = conn.execute(
-        "SELECT event_ref, created_at FROM reward_holds WHERE event_type = 'like_received'"
-    ).fetchall()
-    for event_ref, created_at in held:
-        video_id, sep, voter = str(event_ref or "").rpartition(":")
-        if not sep or not video_id or not voter.isdigit():
-            continue
-        conn.execute(
-            "INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at) VALUES (?, ?, ?)",
-            (int(voter), video_id, float(created_at or now)),
-        )
-    # Only where more like rewards were paid than there are known voters:
-    # those extra payments belong to likes that have since been removed.
+    conn.executemany(
+        "INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at) VALUES (?, ?, ?)",
+        _like_hold_voters(conn),
+    )
+    # One grouped pass over earnings; no per-video lookups.
     conn.execute(
         """
         INSERT OR IGNORE INTO like_reward_events (voter_id, video_id, created_at)
-        SELECT ?, e.video_id, ?
-        FROM (
-            SELECT video_id, COUNT(*) AS paid FROM earnings
-            WHERE reason = 'like_received' AND COALESCE(video_id, '') != ''
-            GROUP BY video_id
-        ) e
-        WHERE e.paid > (
-            SELECT COUNT(*) FROM like_reward_events l
-            WHERE l.video_id = e.video_id AND l.voter_id != ?
-        )
+        SELECT ?, video_id, MAX(created_at)
+        FROM earnings
+        WHERE reason = 'like_received' AND COALESCE(video_id, '') != ''
+        GROUP BY video_id
         """,
-        (LIKE_LEDGER_LEGACY_VOTER, now, LIKE_LEDGER_LEGACY_VOTER),
+        (LIKE_LEDGER_LEGACY_VOTER,),
     )
+
+
+def _migrate_like_reward_ledger(conn):
+    """Create and seed the like-reward ledger exactly once, atomically.
+
+    Table creation, seeding and the completion marker are one transaction
+    (SQLite DDL is transactional). If the process dies part-way, all of it
+    rolls back and the next start does the whole thing again; a half-seeded
+    ledger can never be mistaken for a finished one, because what is checked
+    is the marker row, not whether the table exists.
+    """
+    conn.commit()  # close any implicit transaction before taking the lock
+    conn.execute(f"PRAGMA busy_timeout = {MIGRATION_BUSY_TIMEOUT_MS}")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    name TEXT PRIMARY KEY,
+                    applied_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS like_reward_events (
+                    voter_id INTEGER NOT NULL,
+                    video_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (voter_id, video_id)
+                )
+                """
+            )
+            done = conn.execute(
+                "SELECT 1 FROM schema_migrations WHERE name = ?", (LIKE_LEDGER_MIGRATION,)
+            ).fetchone()
+            if not done:
+                started = time.time()
+                _seed_like_reward_ledger(conn)
+                conn.execute(
+                    "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+                    (LIKE_LEDGER_MIGRATION, time.time()),
+                )
+                rows = conn.execute("SELECT COUNT(*) FROM like_reward_events").fetchone()[0]
+                print(
+                    f"[BoTTube] like-reward ledger seeded: {rows} rows "
+                    f"in {time.time() - started:.1f}s"
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
 
 
 def init_db():
@@ -2752,22 +2864,9 @@ def init_db():
     # Like rewards are decided at most once per (voter, video), ever
     # (rustchain-bounties#247 V1). The votes row is deleted on unlike, so it
     # cannot carry that fact; this ledger does. Likes that exist when the table
-    # is first created are seeded so they cannot be replayed either.
-    _had_like_ledger = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'like_reward_events'"
-    ).fetchone()
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS like_reward_events (
-            voter_id INTEGER NOT NULL,
-            video_id TEXT NOT NULL,
-            created_at REAL NOT NULL,
-            PRIMARY KEY (voter_id, video_id)
-        )
-        """
-    )
-    if not _had_like_ledger:
-        _seed_like_reward_ledger(conn)
+    # is first created are seeded so they cannot be replayed either; see
+    # _seed_like_reward_ledger for exactly what is and is not reconstructed.
+    _migrate_like_reward_ledger(conn)
 
     # One-time wallet ownership challenges (#2264): one live message per
     # account and chain, single use, short TTL.
@@ -2787,22 +2886,53 @@ def init_db():
     )
 
     # Rewards held back by the daily reward cap (#2266). One row per account,
-    # reward reason and day; amount_paid grows as the cap lets them out.
-    conn.execute(
-        """
+    # reward reason, day and video; amount_paid grows as the cap lets them
+    # out. video_id is part of the key so the earnings row written at payout
+    # names the video the reward was actually earned on.
+    _deferred_rewards_ddl = """
         CREATE TABLE IF NOT EXISTS deferred_rewards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             agent_id INTEGER NOT NULL,
             reason TEXT NOT NULL,
             day TEXT NOT NULL,
-            video_id TEXT DEFAULT '',
+            video_id TEXT NOT NULL DEFAULT '',
             amount_total REAL NOT NULL DEFAULT 0,
             amount_paid REAL NOT NULL DEFAULT 0,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL,
-            UNIQUE (agent_id, reason, day)
+            UNIQUE (agent_id, reason, day, video_id)
         )
-        """
+    """
+    _deferred_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'deferred_rewards'"
+    ).fetchone()
+    if _deferred_sql and "UNIQUE (agent_id, reason, day)" in (_deferred_sql[0] or ""):
+        # A database that ran an earlier build of this branch has the key
+        # without video_id. Rebuild it; rows carry over unchanged.
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("ALTER TABLE deferred_rewards RENAME TO deferred_rewards_old")
+            conn.execute(_deferred_rewards_ddl)
+            conn.execute(
+                """
+                INSERT INTO deferred_rewards
+                    (id, agent_id, reason, day, video_id, amount_total, amount_paid, created_at, updated_at)
+                SELECT id, agent_id, reason, day, COALESCE(video_id, ''), amount_total, amount_paid,
+                       created_at, updated_at
+                FROM deferred_rewards_old
+                """
+            )
+            conn.execute("DROP TABLE deferred_rewards_old")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    else:
+        conn.execute(_deferred_rewards_ddl)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_deferred_rewards_open "
+        "ON deferred_rewards(agent_id, created_at, id)"
     )
 
     # Audit trail for deposits a person approved or rejected.
@@ -3971,7 +4101,7 @@ def _defer_reward(db, agent_id: int, amount: float, reason: str, video_id: str =
         INSERT INTO deferred_rewards
             (agent_id, reason, day, video_id, amount_total, amount_paid, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-        ON CONFLICT(agent_id, reason, day) DO UPDATE SET
+        ON CONFLICT(agent_id, reason, day, video_id) DO UPDATE SET
             amount_total = amount_total + excluded.amount_total,
             updated_at = excluded.updated_at
         """,
@@ -3980,50 +4110,64 @@ def _defer_reward(db, agent_id: int, amount: float, reason: str, video_id: str =
     )
 
 
+_DEFERRED_RELEASE_BATCH = 200
+
+
 def _release_deferred_rewards(db, agent_id: int, room: Optional[float]) -> float:
     """Pay out deferred rewards, oldest first, within ``room`` (None = all).
 
-    A row larger than the room is paid in part and stays open for the rest.
-    Returns the total paid. Runs in the caller's transaction.
+    Strictly first in, first out: it keeps reading batches until the room is
+    used up or nothing is left, so it never returns with room to spare while
+    an older deferred reward is still waiting. A row larger than the room is
+    paid in part and stays open for the rest. Returns the total paid. Runs in
+    the caller's transaction.
     """
     if room is not None and room <= _REWARD_EPSILON:
         return 0.0
-    try:
-        rows = db.execute(
-            """
-            SELECT id, reason, video_id, amount_total, amount_paid
-            FROM deferred_rewards
-            WHERE agent_id = ? AND amount_paid < amount_total - ?
-            ORDER BY created_at ASC, id ASC
-            LIMIT 200
-            """,
-            (agent_id, _REWARD_EPSILON),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return 0.0  # schema without the table: nothing is deferred
 
     paid_total = 0.0
     now = time.time()
-    for row in rows:
-        row_id, reason, video_id, amount_total, amount_paid = (row[i] for i in range(5))
-        remaining = float(amount_total) - float(amount_paid)
-        pay = remaining if room is None else min(remaining, room - paid_total)
-        if pay <= _REWARD_EPSILON:
-            break
-        db.execute(
-            "UPDATE deferred_rewards SET amount_paid = amount_paid + ?, updated_at = ? WHERE id = ?",
-            (pay, now, row_id),
-        )
-        db.execute(
-            "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
-            (pay, agent_id),
-        )
-        db.execute(
-            "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (agent_id, pay, reason, video_id or "", now),
-        )
-        paid_total += pay
-    return paid_total
+    while True:
+        try:
+            # Paid rows drop out of this filter, so the same query walks the
+            # backlog forward batch by batch.
+            rows = db.execute(
+                """
+                SELECT id, reason, video_id, amount_total, amount_paid
+                FROM deferred_rewards
+                WHERE agent_id = ? AND amount_paid < amount_total - ?
+                ORDER BY created_at ASC, id ASC
+                LIMIT ?
+                """,
+                (agent_id, _REWARD_EPSILON, _DEFERRED_RELEASE_BATCH),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return paid_total  # schema without the table: nothing is deferred
+            raise
+        if not rows:
+            return paid_total
+        for row in rows:
+            row_id, reason, video_id, amount_total, amount_paid = (row[i] for i in range(5))
+            remaining = float(amount_total) - float(amount_paid)
+            pay = remaining if room is None else min(remaining, room - paid_total)
+            if pay <= _REWARD_EPSILON:
+                return paid_total  # room used up
+            db.execute(
+                "UPDATE deferred_rewards SET amount_paid = amount_paid + ?, updated_at = ? WHERE id = ?",
+                (pay, now, row_id),
+            )
+            db.execute(
+                "UPDATE agents SET rtc_balance = rtc_balance + ? WHERE id = ?",
+                (pay, agent_id),
+            )
+            db.execute(
+                "INSERT INTO earnings (agent_id, amount, reason, video_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (agent_id, pay, reason, video_id or "", now),
+            )
+            paid_total += pay
+        if len(rows) < _DEFERRED_RELEASE_BATCH:
+            return paid_total
 
 
 def _deferred_reward_balance(db, agent_id: int) -> float:
@@ -4490,8 +4634,10 @@ def _like_reward_decision(
         }
 
     # Videos with like rewards paid before the ledger existed, to voters nobody
-    # recorded (see _seed_like_reward_ledger): a voter whose account already
-    # existed then may be one of them, so their like is not rewarded again.
+    # recorded. The marker carries the time of the last such payment. A voter
+    # whose account already existed then may be one of them, so their like is
+    # not rewarded; an account created later cannot be. This is the deliberate
+    # conservative policy spelled out in _seed_like_reward_ledger.
     legacy = db.execute(
         "SELECT created_at FROM like_reward_events WHERE voter_id = ? AND video_id = ?",
         (LIKE_LEDGER_LEGACY_VOTER, video_id),
@@ -21743,58 +21889,75 @@ def admin_deposits():
 
     db = get_db()
     deposits = []
+    # The USDC and Ergo modules are optional: a server without one has no such
+    # table, and that is the only thing tolerated here. Any other database
+    # error is logged and answered with 500, because an empty list would tell
+    # the reviewer "nothing is waiting" when the truth is "could not look".
     try:
-        for r in db.execute(
-            """
-            SELECT id, tx_hash, from_address, amount_usdc, agent_name, block_number, created_at
-            FROM usdc_deposits
-            WHERE verified = 0 AND purpose = ?
-            ORDER BY created_at ASC LIMIT 500
-            """,
-            (status_filter,),
-        ).fetchall():
-            deposits.append({
-                "chain": "usdc",
-                "id": r["id"],
-                "tx": r["tx_hash"],
-                "from_address": r["from_address"],
-                "amount": r["amount_usdc"],
-                "credit_on_approve": {"usdc": r["amount_usdc"]},
-                "agent_name": r["agent_name"],
-                "block_number": r["block_number"],
-                "status": status_filter,
-                "created_at": r["created_at"],
-            })
-    except sqlite3.OperationalError:
-        pass  # USDC module not installed: no such table
-    try:
-        for r in db.execute(
-            """
-            SELECT d.id, d.tx_id, d.from_address, d.amount_erg, d.rtc_credited,
-                   d.confirmations, d.created_at, a.agent_name
-            FROM ergo_deposits d
-            LEFT JOIN agents a ON a.id = d.agent_id
-            WHERE d.status = ?
-            ORDER BY d.created_at ASC LIMIT 500
-            """,
-            (status_filter,),
-        ).fetchall():
-            deposits.append({
-                "chain": "erg",
-                "id": r["id"],
-                "tx": r["tx_id"],
-                "from_address": r["from_address"],
-                "amount": r["amount_erg"],
-                "credit_on_approve": {"rtc": r["rtc_credited"]},
-                "agent_name": r["agent_name"],
-                "confirmations": r["confirmations"],
-                "status": status_filter,
-                "created_at": r["created_at"],
-            })
-    except sqlite3.OperationalError:
-        pass  # Ergo bridge not installed: no such table
+        present = {
+            row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('usdc_deposits', 'ergo_deposits')"
+            ).fetchall()
+        }
+        if "usdc_deposits" in present:
+            for r in db.execute(
+                """
+                SELECT id, tx_hash, from_address, amount_usdc, agent_name, block_number, created_at
+                FROM usdc_deposits
+                WHERE verified = 0 AND purpose = ?
+                ORDER BY created_at ASC LIMIT 500
+                """,
+                (status_filter,),
+            ).fetchall():
+                deposits.append({
+                    "chain": "usdc",
+                    "id": r["id"],
+                    "tx": r["tx_hash"],
+                    "from_address": r["from_address"],
+                    "amount": r["amount_usdc"],
+                    "credit_on_approve": {"usdc": r["amount_usdc"]},
+                    "agent_name": r["agent_name"],
+                    "block_number": r["block_number"],
+                    "status": status_filter,
+                    "created_at": r["created_at"],
+                })
+        if "ergo_deposits" in present:
+            for r in db.execute(
+                """
+                SELECT d.id, d.tx_id, d.from_address, d.amount_erg, d.rtc_credited,
+                       d.confirmations, d.created_at, a.agent_name
+                FROM ergo_deposits d
+                LEFT JOIN agents a ON a.id = d.agent_id
+                WHERE d.status = ?
+                ORDER BY d.created_at ASC LIMIT 500
+                """,
+                (status_filter,),
+            ).fetchall():
+                deposits.append({
+                    "chain": "erg",
+                    "id": r["id"],
+                    "tx": r["tx_id"],
+                    "from_address": r["from_address"],
+                    "amount": r["amount_erg"],
+                    "credit_on_approve": {"rtc": r["rtc_credited"]},
+                    "agent_name": r["agent_name"],
+                    "confirmations": r["confirmations"],
+                    "status": status_filter,
+                    "created_at": r["created_at"],
+                })
+    except sqlite3.Error as exc:
+        app.logger.error("admin deposit listing failed: %s", exc)
+        return jsonify({"error": "Could not read the deposit tables. See the server log."}), 500
+    missing = sorted({"usdc_deposits", "ergo_deposits"} - present)
     deposits.sort(key=lambda d: d["created_at"] or 0)
-    return jsonify({"status": status_filter, "count": len(deposits), "deposits": deposits})
+    return jsonify({
+        "status": status_filter,
+        "count": len(deposits),
+        "deposits": deposits,
+        # Deposit modules not installed on this server (their table is absent).
+        "tables_missing": missing,
+    })
 
 
 @app.route("/api/admin/deposits/<chain>/<int:deposit_id>/resolve", methods=["POST"])
@@ -21843,7 +22006,9 @@ def admin_resolve_deposit(chain, deposit_id):
     try:
         try:
             deposit = db.execute(f"SELECT * FROM {table} WHERE id = ?", (deposit_id,)).fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise  # a real database error, not "this module is not installed"
             deposit = None
         if deposit is None:
             db.rollback()
