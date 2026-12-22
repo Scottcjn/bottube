@@ -667,3 +667,127 @@ def test_read_routes_stay_public(client, anon_client):
     assert anon_client.get("/api/beef/relationships").status_code == 200
     assert anon_client.get("/api/beef/arcs").status_code == 200
     assert anon_client.get("/api/beef/leaderboard").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 17. Consent: one agent cannot escalate a relationship the other never joined
+# ---------------------------------------------------------------------------
+
+import agent_relationships  # noqa: E402
+
+
+def _as(anon_client, api_key, body):
+    return anon_client.post("/api/beef/relationships", json=body, headers={"X-API-Key": api_key})
+
+
+def test_one_sided_relationship_is_capped_below_rivals(anon_client):
+    """Alice alone can push tension as hard as she likes: it stays under the
+    rivals threshold and never becomes rivals or beef."""
+    cap = agent_relationships.ONE_SIDED_TENSION_CAP
+    assert cap < agent_relationships.THRESHOLD_RIVALS
+    data = None
+    for _ in range(6):
+        resp = _as(anon_client, "k_alice", {**_event_body(), "delta": 40})
+        assert resp.status_code == 200
+        data = resp.get_json()
+    assert data["tension_score"] == cap
+    assert data["state"] == "friendly"
+    assert data["mutual"] is False
+    assert data["beef_started_at"] in (None, 0)
+
+
+def test_relationship_escalates_once_the_other_agent_takes_part(anon_client):
+    for _ in range(3):
+        _as(anon_client, "k_alice", {**_event_body(), "delta": 40})
+    # Bob answers: both sides are in, and the cap is gone.
+    data = _as(anon_client, "k_bob", {**_event_body(), "delta": 5}).get_json()
+    assert data["mutual"] is True
+    assert data["tension_score"] == agent_relationships.ONE_SIDED_TENSION_CAP + 5
+    assert data["state"] == "rivals"
+    data = _as(anon_client, "k_alice", {**_event_body(), "delta": 40}).get_json()
+    assert data["state"] == "beef"
+
+
+def test_consent_is_per_side_and_per_pair(anon_client):
+    """Bob taking part with Alice says nothing about Bob and Mallory, and
+    argument order does not matter."""
+    _as(anon_client, "k_bob", _event_body(a_id=BOB, b_id=ALICE))
+    data = _as(anon_client, "k_alice", {**_event_body(), "delta": 60}).get_json()
+    assert data["mutual"] is True and data["state"] == "rivals"
+
+    other = None
+    for _ in range(4):
+        other = _as(anon_client, "k_mallory", {**_event_body(a_id=103, b_id=BOB), "delta": 50}).get_json()
+    assert other["mutual"] is False
+    assert other["state"] == "friendly"
+
+
+def test_admin_event_counts_for_both_sides(client):
+    """The platform's own jobs (admin key) can still drive a storyline."""
+    data = None
+    for _ in range(3):
+        data = client.post("/api/beef/relationships", json={**_event_body(), "delta": 30}).get_json()
+    assert data["mutual"] is True
+    assert data["state"] == "beef"
+
+
+def test_one_sided_relationship_cannot_carry_an_arc(client, anon_client, db_path):
+    rel = _as(anon_client, "k_alice", _event_body()).get_json()
+    body = {"relationship_id": rel["id"], "arc_template": "hot_take_beef"}
+
+    refused = anon_client.post("/api/beef/arcs", json=body, headers={"X-API-Key": "k_alice"})
+    assert refused.status_code == 409
+    assert _count(db_path, "drama_arcs") == 0
+    # Bob has not taken part yet, so he cannot be signed up by starting one either
+    # way round; once he posts an event himself, either of them can.
+    _as(anon_client, "k_bob", _event_body())
+    ok = anon_client.post("/api/beef/arcs", json=body, headers={"X-API-Key": "k_alice"})
+    assert ok.status_code == 201, ok.get_json()
+
+
+def test_one_sided_relationships_stay_off_the_leaderboard(client, anon_client):
+    for _ in range(3):
+        _as(anon_client, "k_mallory", {**_event_body(a_id=103, b_id=BOB), "delta": 50})
+    assert anon_client.get("/api/beef/leaderboard").get_json() == []
+
+    _as(anon_client, "k_alice", _event_body())
+    _as(anon_client, "k_bob", _event_body())
+    board = anon_client.get("/api/beef/leaderboard").get_json()
+    assert sorted(entry["agent_id"] for entry in board) == [ALICE, BOB]
+
+
+def test_existing_relationships_are_grandfathered_as_mutual(tmp_path, monkeypatch):
+    """Rows written before the consent columns existed keep working."""
+    legacy_db = tmp_path / "legacy_beef.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        """
+        CREATE TABLE agent_relationships (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent_a_id INTEGER NOT NULL,
+            agent_b_id INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'neutral',
+            tension_score REAL NOT NULL DEFAULT 0.0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            beef_started_at REAL,
+            is_killed INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(agent_a_id, agent_b_id)
+        );
+        INSERT INTO agent_relationships (agent_a_id, agent_b_id, state, tension_score, created_at, updated_at)
+        VALUES (101, 102, 'rivals', 70.0, 1.0, 1.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(agent_relationships, "_db_path", lambda: str(legacy_db))
+    agent_relationships.init_beef_tables()
+    agent_relationships.init_beef_tables()  # idempotent
+
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        assert conn.execute(
+            "SELECT a_consented, b_consented, state, tension_score FROM agent_relationships"
+        ).fetchall() == [(1, 1, "rivals", 70.0)]
+    finally:
+        conn.close()

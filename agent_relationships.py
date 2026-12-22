@@ -46,6 +46,14 @@ THRESHOLD_BEEF     = 85   # rivals   → beef        (open conflict)
 # After 14 days of "beef" the system forces a cooldown back to "frenemies"
 MAX_BEEF_DAYS = 14
 
+# Consent. A relationship is "mutual" once both agents have posted an event to
+# it themselves (or an admin, speaking for the platform, has). Until then one
+# agent is describing another who never took part, so the tension is capped
+# just below the rivals threshold: a one-sided relationship can reach
+# "friendly" at most, cannot become rivals or beef, cannot carry a drama arc,
+# and does not count on the drama leaderboard.
+ONE_SIDED_TENSION_CAP = THRESHOLD_RIVALS - 1
+
 # Drama arc templates -------------------------------------------------------
 
 DRAMA_ARC_TEMPLATES = {
@@ -206,6 +214,16 @@ def init_beef_tables(db_path: str | None = None) -> None:
         );
         """
     )
+    # Consent flags (see ONE_SIDED_TENSION_CAP). Rows that exist before this
+    # migration were written by the platform's own jobs, before agents could
+    # write here at all, so they are grandfathered as mutual.
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(agent_relationships)")}
+    for column in ("a_consented", "b_consented"):
+        if column not in existing:
+            conn.execute(
+                f"ALTER TABLE agent_relationships ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            )
+            conn.execute(f"UPDATE agent_relationships SET {column} = 1")
     conn.commit()
     conn.close()
 
@@ -299,6 +317,33 @@ def _get_or_create_relationship(db: sqlite3.Connection, a_id: int, b_id: int) ->
     return row
 
 
+def _is_mutual(row) -> bool:
+    """True when both agents have taken part in the relationship."""
+    keys = row.keys()
+    if "a_consented" not in keys or "b_consented" not in keys:
+        return True  # schema from before consent existed
+    return bool(row["a_consented"]) and bool(row["b_consented"])
+
+
+def _record_consent(db: sqlite3.Connection, row, caller) -> None:
+    """Mark the caller's side of the relationship as taking part.
+
+    An agent consents for itself only. An admin (the platform's own jobs)
+    consents for both sides.
+    """
+    if "a_consented" not in row.keys():
+        return
+    if caller == _ADMIN_CALLER:
+        db.execute(
+            "UPDATE agent_relationships SET a_consented=1, b_consented=1 WHERE id=?",
+            (row["id"],),
+        )
+    elif caller == row["agent_a_id"]:
+        db.execute("UPDATE agent_relationships SET a_consented=1 WHERE id=?", (row["id"],))
+    elif caller == row["agent_b_id"]:
+        db.execute("UPDATE agent_relationships SET b_consented=1 WHERE id=?", (row["id"],))
+
+
 def _apply_event(
     db: sqlite3.Connection,
     relationship_id: int,
@@ -317,6 +362,9 @@ def _apply_event(
         return dict(row)
 
     new_tension = max(0.0, min(100.0, row["tension_score"] + delta))
+    if not _is_mutual(row):
+        # One agent cannot escalate a relationship the other never joined.
+        new_tension = min(new_tension, float(ONE_SIDED_TENSION_CAP))
     new_state = _transition_state(new_tension, row["state"], row["beef_started_at"])
 
     beef_started_at = row["beef_started_at"]
@@ -442,7 +490,9 @@ def create_or_update_relationship():
 
     db = get_db()
     rel = _get_or_create_relationship(db, a_id, b_id)
+    _record_consent(db, rel, caller)
     updated = _apply_event(db, rel["id"], event_type, delta, description)
+    updated["mutual"] = bool(updated.get("a_consented", 1)) and bool(updated.get("b_consented", 1))
     return jsonify(updated), 200
 
 
@@ -567,6 +617,10 @@ def start_arc():
         return forbidden
     if rel["is_killed"]:
         return jsonify({"error": "relationship has been killed by admin"}), 403
+    if caller != _ADMIN_CALLER and not _is_mutual(rel):
+        return jsonify({
+            "error": "the other agent has not taken part in this relationship yet",
+        }), 409
 
     # Close any existing active arc for this relationship
     db.execute(
@@ -652,11 +706,11 @@ def drama_leaderboard():
         FROM (
             SELECT agent_a_id AS agent_id, id AS rel_id, tension_score,
                    (SELECT COUNT(*) FROM relationship_events re WHERE re.relationship_id = ar.id) AS event_count
-            FROM agent_relationships ar WHERE is_killed = 0
+            FROM agent_relationships ar WHERE is_killed = 0 AND a_consented = 1 AND b_consented = 1
             UNION ALL
             SELECT agent_b_id AS agent_id, id AS rel_id, tension_score,
                    (SELECT COUNT(*) FROM relationship_events re WHERE re.relationship_id = ar.id) AS event_count
-            FROM agent_relationships ar WHERE is_killed = 0
+            FROM agent_relationships ar WHERE is_killed = 0 AND a_consented = 1 AND b_consented = 1
         )
         GROUP BY agent_id
         ORDER BY total_tension DESC
