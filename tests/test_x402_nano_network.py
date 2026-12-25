@@ -187,6 +187,19 @@ def test_valid_nano_payment_is_accepted(fake_node):
     ]
 
 
+def test_caip2_nano_mainnet_receipt_is_the_nano_network(fake_node):
+    verified, reason, payment = _verify(_receipt(network="nano:mainnet"))
+
+    assert (verified, reason) == (True, "verified")
+    assert payment["network"] == "nano"
+
+
+@pytest.mark.parametrize("network", ["nano:testnet", "nano:live", "nano:beta"])
+def test_other_nano_network_ids_are_refused(fake_node, network):
+    assert _verify(_receipt(network=network)) == (False, "unsupported_network:" + network, None)
+    assert fake_node.calls == []
+
+
 def test_legacy_xrb_prefix_matches_payee(fake_node):
     fake_node.info = _block_info(contents={"link_as_account": "xrb_" + PAYEE[5:]})
     assert _verify(_receipt())[0:2] == (True, "verified")

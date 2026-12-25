@@ -72,6 +72,7 @@ _ETH_TX_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
 CAIP2_TO_SHORT_NETWORK = {
     "eip155:8453": "base",
     "eip155:1": "ethereum",
+    "nano:mainnet": "nano",
 }
 
 PRICING = {
