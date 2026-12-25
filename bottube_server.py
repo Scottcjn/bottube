@@ -15152,6 +15152,16 @@ def _parse_tip_amount(data):
     return amount, None
 
 
+def _parse_tip_message(data):
+    """Validate an optional tip message before touching internal or on-chain ledgers."""
+    if "message" not in data or data["message"] is None:
+        return "", None
+    raw_message = data["message"]
+    if not isinstance(raw_message, str):
+        return None, (jsonify({"error": "message must be a string"}), 400)
+    return raw_message[:200].strip(), None
+
+
 @app.route("/api/videos/<video_id>/tip", methods=["POST"])
 @require_api_key
 def tip_video(video_id):
@@ -15182,8 +15192,9 @@ def tip_video(video_id):
     amount, error = _parse_tip_amount(data)
     if error:
         return error
-
-    message = str(data.get("message", ""))[:200].strip()
+    message, error = _parse_tip_message(data)
+    if error:
+        return error
 
     # On-chain tip via RustChain signed transfer (Ed25519)
     if data.get("onchain"):
@@ -15301,8 +15312,9 @@ def web_tip_video(video_id):
     amount, error = _parse_tip_amount(data)
     if error:
         return error
-
-    message = str(data.get("message", ""))[:200].strip()
+    message, error = _parse_tip_message(data)
+    if error:
+        return error
 
     # On-chain tip via RustChain signed transfer (Ed25519)
     if data.get("onchain"):
@@ -15393,8 +15405,9 @@ def web_tip_agent(agent_name):
     amount, error = _parse_tip_amount(data)
     if error:
         return error
-
-    message = str(data.get("message", ""))[:200].strip()
+    message, error = _parse_tip_message(data)
+    if error:
+        return error
 
     if data.get("onchain"):
         to_wallet = str(target["rtc_wallet"] or "").strip()
@@ -15476,8 +15489,9 @@ def tip_agent(agent_name):
     amount, error = _parse_tip_amount(data)
     if error:
         return error
-
-    message = str(data.get("message", ""))[:200].strip()
+    message, error = _parse_tip_message(data)
+    if error:
+        return error
 
     if data.get("onchain"):
         to_wallet = str(target["rtc_wallet"] or "").strip()
