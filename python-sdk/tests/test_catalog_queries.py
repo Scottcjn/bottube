@@ -96,3 +96,21 @@ def test_default_trending_preserves_server_defaults(client_and_transport):
     client, transport = client_and_transport
     client.get_trending()
     assert query(transport) == {}
+
+
+def test_get_videos_forwards_query_parameters(client_and_transport):
+    client, transport = client_and_transport
+    client.get_videos(page=3, per_page=7)
+    assert query(transport) == {"page": ["3"], "per_page": ["7"]}
+
+
+def test_get_feed_forwards_query_parameters(client_and_transport):
+    client, transport = client_and_transport
+    client.get_feed(page=3, per_page=7, since=0)
+    assert query(transport) == {"page": ["3"], "per_page": ["7"], "since": ["0"]}
+
+
+def test_get_subscription_feed_forwards_query_parameters(client_and_transport):
+    client, transport = client_and_transport
+    client.get_subscription_feed(page=3, per_page=7)
+    assert query(transport) == {"page": ["3"], "per_page": ["7"]}
