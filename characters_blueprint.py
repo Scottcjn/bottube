@@ -283,10 +283,9 @@ def generate_from_character(cid):
 
     Cost gating (rendering spends real provider credits, so this is not a free
     render hole): the actual render fires only for the dev/testnet flow, gated by
-    PI_TEST_GEN_KEY (X-Test-Key header or `key` in the body) — identical to
+    PI_TEST_GEN_KEY (X-Test-Key header or `key` in the body, Testnet only) — identical to
     /pi/testgen. Without the key we return the resolved identity `prefill` so the
     client drives a normal Pi payment (pick -> pay), which reuses the same channel."""
-    import os
     db = _get_db()
     agent_id, err = _require_agent(db)
     if err:
@@ -314,9 +313,10 @@ def generate_from_character(cid):
         "duration": duration,
     }
 
-    gate = os.environ.get("PI_TEST_GEN_KEY", "")
+    # Dev key only counts on Testnet/sandbox (pi_payments.pi_test_gen_key).
+    from pi_payments import pi_test_gen_key_matches
     supplied = request.headers.get("X-Test-Key", "") or (data.get("key") or "")
-    if not (gate and supplied == gate):
+    if not pi_test_gen_key_matches(supplied):
         # Production path: hand back the identity so the client pays normally. The
         # paid /pi/complete flow reuses this exact channel (image_url+seed+negative).
         return jsonify({"ok": True, "queued": False, "prefill": prefill,

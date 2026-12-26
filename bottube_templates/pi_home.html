@@ -85,11 +85,11 @@
 {% endblock %}
 
 {% block content %}
-<!-- This app and its server API key are Testnet-only. Pi payments created with
+{% if pi_sdk_sandbox %}<!-- This app and its server API key are Testnet-only. Pi payments created with
      sandbox:false belong to the production app environment and are invisible to
      the Testnet API key (/v2/payments/:id returns 404), so keep both SDK flows on
-     sandbox:true until the app and backend are deliberately migrated together. -->
-<script>window.PI_SANDBOX = true;</script>
+     sandbox:true until the app and backend are deliberately migrated together. -->{% endif %}
+<script>window.PI_SANDBOX = {{ 'true' if pi_sdk_sandbox else 'false' }};</script>
 
 <div class="pi-wrap">
     <div class="pi-hero">
@@ -243,18 +243,18 @@
         <button id="pi-generate" class="pi-generate" type="button" disabled>Generate</button>
         <div class="pi-hint">You pay only when you tap Generate. The price is shown on the button.</div>
 
-        <!-- TEMP diagnostic: 0.1 Test-Pi button to isolate whether any payment approves. Remove after testing. -->
+        {% if pi_sdk_sandbox %}<!-- TEMP diagnostic: 0.1 Test-Pi button to isolate whether any payment approves. Remove after testing. -->
         <button id="pi-test-payment" type="button"
             style="display:block;width:100%;margin-top:10px;padding:11px;border:1px dashed #7d4dff;border-radius:12px;background:transparent;color:#b79bff;font-size:13px;font-weight:700;cursor:pointer;"
             onclick="window.piBuy && window.piBuy('test_payment')">
             🧪 Test payment (0.1 Test Pi) · diagnostic
-        </button>
+        </button>{% endif %}
 
-        <!-- DEV flow test: generate WITHOUT paying (only visible with ?tg=<key>). Remove before public launch. -->
+        {% if pi_sdk_sandbox %}<!-- DEV flow test: generate WITHOUT paying (only visible with ?tg=<key>). Remove before public launch. -->
         <button id="pi-devgen" type="button" hidden
             style="display:block;width:100%;margin-top:10px;padding:12px;border:1px dashed #2ba640;border-radius:12px;background:transparent;color:#7fe0a0;font-size:13px;font-weight:800;cursor:pointer;">
             🎬 DEV: generate this model — no payment
-        </button>
+        </button>{% endif %}
 
         <div class="pi-gen-status" id="pi-gen-status"></div>
 
@@ -470,7 +470,7 @@
   }
 
   var _init;
-  var _SANDBOX = /[?&]pi_sandbox=1/.test(location.search) || window.PI_SANDBOX === true;
+  {% if pi_sdk_sandbox %}var _SANDBOX = /[?&]pi_sandbox=1/.test(location.search) || window.PI_SANDBOX === true;{% else %}var _SANDBOX = false;{% endif %}
   function piInit() { if (!_init) { _init = Promise.resolve(Pi.init({ version: "2.0", sandbox: _SANDBOX })); } return _init; }
 
   async function piSignIn(opts) {
@@ -563,9 +563,9 @@ function piSignInUI() {
         if (b) b.disabled = false;
         var m = (err && err.message) || String(err);
         if (m === "timeout" || m === "bridge_timeout") {
-            say("Pi's app bridge did not connect. Launch PiTube with Open App in the Pi Developer Portal (a pasted address-bar URL cannot connect). You can still tap Generate — paying signs you in.");
+            {% if pi_sdk_sandbox %}say("Pi's app bridge did not connect. Launch PiTube with Open App in the Pi Developer Portal (a pasted address-bar URL cannot connect). You can still tap Generate — paying signs you in.");{% else %}say("Pi's app bridge did not connect. Open PiTube from the Pi Browser (a pasted address-bar URL cannot connect). You can still tap Generate — paying signs you in.");{% endif %}
         } else if (/authentication failed/i.test(m)) {
-            say("Pi rejected Testnet authorization. Confirm this account has tester access and launch PiTube from its Developer Portal entry.");
+            {% if pi_sdk_sandbox %}say("Pi rejected Testnet authorization. Confirm this account has tester access and launch PiTube from its Developer Portal entry.");{% else %}say("Pi did not authorize sign-in. Close PiTube, open it again from the Pi Browser, and allow access.");{% endif %}
         } else if (/not loaded|undefined/i.test(m)) {
             say("Open this page inside the Pi Browser to sign in.");
         } else {
@@ -1001,7 +1001,7 @@ function piSignInUI() {
 <script>
 (function () {
   var PI_CFG = { products: {}, enabledProducts: new Set(), videoModels: [] };
-  var _PAY_SANDBOX = /[?&]pi_sandbox=1/.test(location.search) || window.PI_SANDBOX === true;
+  {% if pi_sdk_sandbox %}var _PAY_SANDBOX = /[?&]pi_sandbox=1/.test(location.search) || window.PI_SANDBOX === true;{% else %}var _PAY_SANDBOX = false;{% endif %}
 
   function _payStatus(msg) {
     var el = document.getElementById("pi-gen-status");
@@ -1159,6 +1159,8 @@ function piSignInUI() {
                   _payStatus("Payment complete — your video is queued for rendering…");
                   if (window.setPiProgress) window.setPiProgress("queued");
                   pollPiGeneration(result.status_url, 0);
+                } else if (result.fulfilled === false) {
+                  _payStatus(result.note || "Your Pi payment went through, but this item could not be made.");
                 } else {
                   _payStatus("Payment complete.");
                 }
@@ -1173,9 +1175,9 @@ function piSignInUI() {
       window._piPayInFlight = false;
       var message = e && e.message ? e.message : String(e);
       if (/authentication failed/i.test(message)) {
-        _payStatus("Pi rejected payment permission. In the Developer Portal, confirm this Pi account is a test user and the app's review/re-approval status allows payments.");
+        {% if pi_sdk_sandbox %}_payStatus("Pi rejected payment permission. In the Developer Portal, confirm this Pi account is a test user and the app's review/re-approval status allows payments.");{% else %}_payStatus("Pi did not grant payment permission. Close PiTube, open it again from the Pi Browser, and allow payments.");{% endif %}
       } else {
-        _payStatus("Couldn't start payment: " + message + " (launch from the Pi Developer Portal)");
+        {% if pi_sdk_sandbox %}_payStatus("Couldn't start payment: " + message + " (launch from the Pi Developer Portal)");{% else %}_payStatus("Couldn't start payment: " + message + " (open PiTube from the Pi Browser)");{% endif %}
       }
     }
   }
@@ -1191,6 +1193,8 @@ function piSignInUI() {
           _payStatus("Pending payment finalized — rendering in progress…");
           if (window.setPiProgress) window.setPiProgress("queued");
           pollPiGeneration(result.status_url, 0);
+        } else if (result.fulfilled === false) {
+          _payStatus(result.note || "Your Pi payment went through, but this item could not be made.");
         } else {
           _payStatus("Pending payment finalized.");
         }
@@ -1299,7 +1303,7 @@ function piSignInUI() {
   window.piBuy = piBuy;
   window.fetchPiHealth = fetchPiHealth;
 
-  // DEV flow test: ?tg=<key> reveals a button that generates via /pi/testgen (no Pi payment).
+{% if pi_sdk_sandbox %}  // DEV flow test: ?tg=<key> reveals a button that generates via /pi/testgen (no Pi payment).
   (function () {
     var m = location.search.match(/[?&]tg=([^&]+)/);
     if (!m) return;
@@ -1339,7 +1343,7 @@ function piSignInUI() {
         })
         .catch(function (e) { _payStatus("DEV test failed: " + e.message); btn.disabled = false; });
     });
-  })();
+  })();{% endif %}
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", fetchPiHealth);
