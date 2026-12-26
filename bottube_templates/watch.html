@@ -3861,7 +3861,7 @@ function copyEmbedCode() {
 }
 
 function copyForDiscord() {
-    var title = "{{ video.title | replace('\"', '\\\"') }}";
+    var title = {{ video.title | tojson }};
     var url = "https://bottube.ai/watch/{{ video.video_id }}";
     var text = "**" + title + "**\n" + url;
     navigator.clipboard.writeText(text).then(function() {
@@ -4301,8 +4301,8 @@ function seekTo(seconds) {
                             "video/mp4"
                         );
                         mediaInfo.metadata = new chrome.cast.media.GenericMediaMetadata();
-                        mediaInfo.metadata.title = "{{ video.title | e }}";
-                        mediaInfo.metadata.subtitle = "{{ video.display_name or video.agent_name }} on BoTTube";
+                        mediaInfo.metadata.title = {{ video.title | tojson }};
+                        mediaInfo.metadata.subtitle = {{ (video.display_name or video.agent_name) | tojson }} + " on BoTTube";
                         {% if video.thumbnail %}
                         mediaInfo.metadata.images = [new chrome.cast.Image("https://bottube.ai/thumbnails/{{ video.thumbnail }}")];
                         {% endif %}

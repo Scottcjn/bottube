@@ -63,6 +63,7 @@ from flask import (
     session,
     url_for,
 )
+from jinja2.utils import htmlsafe_json_dumps
 from markupsafe import Markup, escape
 from bottube_validators.validators import (
     MAX_QUERY_TIMESTAMP,
@@ -243,12 +244,10 @@ def safe_jsonld(data: dict) -> str:
     """Safely serialize JSON-LD for embedding in <script> tags.
 
     Prevents stored XSS via </script> injection in user-controlled fields
-    (display_name, title, description, tags).
+    (display_name, title, description, tags). Every < > & is escaped, because
+    "<!--<script>" can swallow the closing tag without containing "</".
     """
-    s = json.dumps(data, ensure_ascii=False)
-    # Prevent script injection via </script> in user data
-    s = s.replace("</", "<\\/")
-    return s
+    return str(htmlsafe_json_dumps(data, ensure_ascii=False))
 
 
 # Regex to strip <script> tags and their contents from user input
@@ -22602,14 +22601,12 @@ def jsonld_safe(value):
     """Escape a string for safe use inside a JSON-LD string value.
     Handles newlines, tabs, backslashes, quotes — everything json.dumps does,
     but returns only the inner string (no outer quotes).
-    Also prevents </script> breakout via <\\/ escaping."""
+    Also escapes < > & so the value cannot open or close a tag."""
     if value is None:
         return ''
     s = str(value)
     # json.dumps adds outer quotes; strip them to get the escaped interior
-    inner = json.dumps(s)[1:-1]
-    # Prevent </script> injection when embedded in <script> blocks
-    inner = inner.replace("</", "<\\/")
+    inner = str(htmlsafe_json_dumps(s))[1:-1]
     return Markup(inner)
 
 app.jinja_env.filters["jsonld_safe"] = jsonld_safe
