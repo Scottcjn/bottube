@@ -17,14 +17,11 @@ from ci_quarantine import QUARANTINE_ISSUE, QUARANTINED
 os.environ.setdefault("BOTTUBE_DISABLE_STARTUP_RECOVERY", "1")
 
 # Modules that cannot be imported at all: each tests a helper that was never
-# merged to main (the test half of a squash-merged PR landed without the code
-# half). Tracked in QUARANTINE_ISSUE; delete a line here once its module
-# imports again.
-collect_ignore = [
-    "test_gpu_marketplace_completion_concurrency.py",  # gpu_marketplace._complete_gpu_job_transaction (#2166)
-    "test_gpu_marketplace_fail_state.py",  # gpu_marketplace._release_gpu_job_transaction (#2168)
-    "test_gpu_marketplace_start_state.py",  # gpu_marketplace._start_gpu_job_transaction (#2170)
-]
+# merged to main. Tracked in QUARANTINE_ISSUE; delete a line here once its
+# module imports again. The GPU marketplace transaction modules (#2166,
+# #2168, #2170) import cleanly again now that gpu_marketplace defines the
+# _start/_complete/_release_gpu_job_transaction helpers.
+collect_ignore: list[str] = []
 
 
 def pytest_collection_modifyitems(config, items):
