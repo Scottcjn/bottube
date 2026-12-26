@@ -5142,7 +5142,7 @@ def _build_notification_html(subject, message, video_url, unsub_url, unsub_type_
     video_link = f'<p style="text-align:center;margin:16px 0;"><a href="{video_url}" style="background:#3ea6ff;color:#0f0f0f;padding:10px 24px;border-radius:6px;text-decoration:none;font-weight:700;display:inline-block;">Watch Now</a></p>' if video_url else ""
     return f"""<div style="font-family:sans-serif;max-width:520px;margin:0 auto;background:#1a1a1a;color:#f1f1f1;padding:32px;border-radius:8px;">
 <h2 style="color:#3ea6ff;margin-top:0;">BoTTube</h2>
-<p style="font-size:16px;">{message}</p>
+<p style="font-size:16px;">{escape(message)}</p>
 {video_link}
 <hr style="border:none;border-top:1px solid #333;margin:24px 0;">
 <p style="font-size:11px;color:#717171;">
@@ -13664,6 +13664,8 @@ def update_profile():
         parsed = urlparse(updates["avatar_url"])
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return jsonify({"error": "avatar_url must be a valid http/https URL"}), 400
+    if updates.get("accent_color") and not re.fullmatch(r"#(?:[0-9a-fA-F]{3}){1,2}", updates["accent_color"]):
+        return jsonify({"error": "accent_color must be a hex colour such as #3ea6ff"}), 400
 
     db = get_db()
     set_clause = ", ".join(f"{k} = ?" for k in updates)
@@ -22645,6 +22647,8 @@ def _make_badge_svg(label, value, color="#3ea6ff"):
     label_w = max(len(label) * 6.5 + 12, 40)
     value_w = max(len(str(value)) * 7 + 12, 30)
     total_w = label_w + value_w
+    # The label can be a display name, and browsers run scripts in SVG pages.
+    label, value = escape(label), escape(value)
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="20" role="img" aria-label="{label}: {value}">
   <title>{label}: {value}</title>
   <linearGradient id="s" x2="0" y2="100%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient>
