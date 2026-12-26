@@ -356,11 +356,15 @@ def _status_url_for(product: str, job_id: str) -> str:
 
 
 def _generation_ready() -> bool:
-    """Master switch for paid generation: Testnet + feature flag + >=1 provider key.
-    Per-product provider-key gating happens in _enabled_products()."""
+    """Master switch for paid generation: feature flag + >=1 provider key.
+    Per-product provider-key gating happens in _enabled_products().
+
+    Network-agnostic since 2026-12-25: this used to require PI_SANDBOX, which meant
+    flipping PI_SANDBOX=0 for Mainnet silently reduced the catalogue to test_payment.
+    The real guards are PI_GENERATION_ENABLED and the provider keys; the network is
+    decided by PI_SANDBOX + the matching app key, not by what we are willing to sell."""
     return (
-        PI_SANDBOX
-        and PI_GENERATION_ENABLED
+        PI_GENERATION_ENABLED
         and (
             bool(os.environ.get("FAL_KEY", ""))
             or bool(os.environ.get("DASHSCOPE_API_KEY", ""))

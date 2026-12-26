@@ -5780,12 +5780,29 @@ def require_api_key(f):
                 }), 403
         except (IndexError, KeyError):
             pass  # Column may not exist yet
-        # Update last_active
-        db.execute(
-            "UPDATE agents SET last_active = ? WHERE id = ?",
-            (time.time(), agent["id"]),
-        )
-        db.commit()
+        # Update last_active. This is BOOKKEEPING, not part of the caller's request.
+        # Until 2026-12-22 it was unguarded, so an OperationalError here ("database is
+        # locked" once SQLite stayed busy past the 5s busy_timeout) propagated out of
+        # the decorator and Flask answered HTTP 500 BEFORE the view function ran at all.
+        # That is what silently dropped description updates on PATCH /api/videos/<id>:
+        # on 2026-12-20 both parts of Episode 4 got 500s at 17:00:51 and 17:00:56 and
+        # their links were lost, while a re-send at 18:27 returned 200. It affected every
+        # @require_api_key endpoint, not just PATCH. A missed liveness timestamp is
+        # harmless; failing the caller's request because of one is not.
+        try:
+            db.execute(
+                "UPDATE agents SET last_active = ? WHERE id = ?",
+                (time.time(), agent["id"]),
+            )
+            db.commit()
+        except sqlite3.OperationalError as _last_active_exc:
+            app.logger.warning(
+                "last_active update skipped for agent %s: %s", agent["id"], _last_active_exc
+            )
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                pass
         g.agent = agent
         return f(*args, **kwargs)
     return decorated
@@ -6351,7 +6368,7 @@ HQ_UPLOAD_AGENTS = frozenset(
     for name in os.environ.get("BOTTUBE_HQ_UPLOAD_AGENTS", "sophia-elya").split(",")
     if name.strip()
 )
-HQ_MAX_DURATION = 360          # seconds (raised from 180 on 2026-10-22 for the 5:14 McNeese film)
+HQ_MAX_DURATION = int(os.environ.get("BOTTUBE_HQ_MAX_DURATION", "600"))   # seconds (180 -> 360 on 2026-10-22; -> 600 on 2026-12-25 for 6-7 min films, Scott)
 HQ_MAX_FILE_MB = 300           # final (stored) file
 HQ_MAX_LONG_SIDE = 1920        # 1080p box: 1920x1080 landscape, 1080x1920 portrait
 HQ_MAX_SHORT_SIDE = 1080
