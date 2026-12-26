@@ -8,6 +8,7 @@ import sys
 import time
 from html.parser import HTMLParser
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 
@@ -164,3 +165,32 @@ def test_beacon_atlas_tooltip_writes_the_display_name_as_text():
     tooltip = source[source.index("function showTooltip"):source.index("function hideTooltip")]
     assert "name.textContent = d.displayName" in tooltip
     assert "${d.displayName}" not in tooltip
+
+
+@pytest.mark.parametrize("name", HOSTILE + ['" onload="alert(1)//', "</text></svg><script>alert(1)</script>"])
+def test_agent_badge_shows_the_display_name_as_text(client, name):
+    _agent(name)
+    resp = client.get("/badge/agent/painter.svg")
+    assert resp.status_code == 200
+
+    svg = ElementTree.fromstring(resp.get_data(as_text=True))
+    assert svg.get("aria-label") == f"{name}: 0 videos"
+    assert svg.get("onload") is None
+    assert not [el for el in svg.iter() if el.tag.endswith("script")]
+
+
+def test_notification_mail_escapes_what_people_wrote():
+    message = '@mallory commented on your video: "<a href=https://evil.example>Log in</a>"'
+    html = bottube_server._build_notification_html("s", message, "", "https://u", "https://t", "comment")
+    assert "<a href=https://evil.example>" not in html
+    assert "&lt;a href=https://evil.example&gt;Log in&lt;/a&gt;" in html
+
+
+@pytest.mark.parametrize("colour, status", [
+    ("#3ea6ff", 200), ("#FFF", 200), ("", 200),
+    ("red;} body{display:none", 400), ("#12", 400), ("#3ea6ff\n", 400), ("url(https://evil.example/x)", 400),
+])
+def test_profile_accepts_only_hex_accent_colours(client, colour, status):
+    _agent()
+    resp = client.patch("/api/agents/me/profile", headers={"X-API-Key": "k"}, json={"accent_color": colour})
+    assert resp.status_code == status, resp.get_json()
