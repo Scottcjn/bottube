@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import types
 import pytest
-from flask import Flask, g
+from flask import Flask, g, request
 import chat_handlers
 
 
@@ -142,12 +142,18 @@ def test_settings_404_for_nonexistent_video(chat_app_with_videos):
 def test_websocket_chat_rejects_nonexistent_video(chat_app_with_videos, monkeypatch):
     ws_module, events = _load_websocket_server(monkeypatch)
 
-    with chat_app_with_videos.app.app_context():
-        ws_module.on_chat_message({
-            "video_id": "ghost-video",
-            "message": "hello",
-            "username": "tester"
-        })
+    # Sockets authenticate once at connect time; handlers read the identity
+    # bound to request.sid. Bind one here instead of trusting the payload.
+    with chat_app_with_videos.app.test_request_context():
+        request.sid = "existence-socket"
+        ws_module._socket_identities[request.sid] = {"id": 1, "username": "tester"}
+        try:
+            ws_module.on_chat_message({
+                "video_id": "ghost-video",
+                "message": "hello",
+            })
+        finally:
+            ws_module._socket_identities.pop(request.sid, None)
 
     assert len(events) == 1
     args, _ = events[0]
