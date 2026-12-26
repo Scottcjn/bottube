@@ -27892,24 +27892,63 @@ def admin_provenance_pending():
 # inclusion height back. Driven by a separate systemd timer so the main
 # anchor cron stays single-purpose.
 
+# How far back from the tip to look for a TX whose block is not known yet: about a day.
+_ERGO_TIP_SCAN_BLOCKS = 720
+
+
+def _ergo_public_txs(ergo_base, tx_ids, heights=None, timeout=10):
+    """Look up anchor TXs in the node's public block data, without an API key.
+
+    /wallet/transactionById answers only to the node's one API key, and that
+    key can also spend the wallet, so this public site must not hold it.
+
+    heights: block heights to look in, or None to walk back from the tip.
+    Returns {tx_id: tx} for the TXs found, each with inclusionHeight and
+    numConfirmations added the way the wallet endpoint reports them.
+    """
+    def get(path):
+        with urllib.request.urlopen(f"{ergo_base}{path}", timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    wanted, found = set(tx_ids), {}
+    tip = int(get("/info").get("fullHeight") or 0)
+    if heights is None:
+        heights = range(tip, max(0, tip - _ERGO_TIP_SCAN_BLOCKS), -1)
+    for height in heights:
+        if not wanted:
+            break
+        if not 0 < height <= tip:
+            continue
+        # With a fork at this height the node lists the best chain's block first.
+        for header_id in get(f"/blocks/at/{height}")[:1]:
+            for tx in get(f"/blocks/{header_id}/transactions").get("transactions") or []:
+                if tx.get("id") in wanted:
+                    wanted.discard(tx["id"])
+                    found[tx["id"]] = {**tx, "inclusionHeight": height,
+                                       "numConfirmations": tip - height}
+    return found
+
+
+def _ergo_anchor_tx(ergo_base, tx_hash, stored_height, timeout=10):
+    """One anchor TX by its stored height, or None. The stored height is the
+    TX's own block or the one after it; look slightly wider to be safe."""
+    heights = [int(stored_height) + d for d in (0, -1, 1, -2, 2, -3, 3)]
+    return _ergo_public_txs(ergo_base, [tx_hash], heights, timeout).get(tx_hash)
+
+
 @app.route("/api/admin/provenance/reap-confirmations", methods=["POST", "GET"])
 def admin_provenance_reap_confirmations():
     """Update anchor_block_height on rows whose TX has now confirmed.
 
     Strategy: SELECT DISTINCT anchor_tx_hash WHERE block_height=0. For
-    each one, query /wallet/transactionById on the configured Ergo node.
-    If the TX has at least 1 confirmation, derive inclusion height from
-    `inclusionHeight` (or chain_height - numConfirmations + 1 fallback)
-    and UPDATE every row in that batch.
+    those, walk back from the tip of the configured Ergo node. If a TX has
+    at least 1 confirmation, UPDATE every row in that batch with its height.
     """
     if not _ts_admin_ok():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     _provenance_ensure_anchor_columns()
 
     ergo_base = os.environ.get("ERGO_BASE", "http://localhost:9053")
-    ergo_key = os.environ.get("ERGO_API_KEY", "")
-    if not ergo_key:
-        return jsonify({"ok": False, "error": "ERGO_API_KEY not set"}), 503
 
     try:
         limit = max(1, min(200, int((request.args.get("limit") or
@@ -27934,23 +27973,20 @@ def admin_provenance_reap_confirmations():
     updated_rows = 0
     confirmed_txs = 0
     failures = []
-    for tx_hash in pending_txs:
+    on_chain, lookup_error = {}, "not in a block yet"
+    if pending_txs:
         try:
-            req = urllib.request.Request(
-                f"{ergo_base}/wallet/transactionById?id={tx_hash}",
-                headers={"api_key": ergo_key},
-            )
-            with urllib.request.urlopen(req, timeout=10) as r:
-                data = json.loads(r.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            failures.append({"tx": tx_hash, "error": f"HTTP {e.code}"})
-            continue
+            on_chain = _ergo_public_txs(ergo_base, pending_txs)
         except Exception as e:
-            failures.append({"tx": tx_hash, "error": str(e)[:120]})
+            lookup_error = str(e)[:120]
+    for tx_hash in pending_txs:
+        data = on_chain.get(tx_hash)
+        if data is None:
+            failures.append({"tx": tx_hash, "error": lookup_error})
             continue
 
-        num_confs = int((data or {}).get("numConfirmations", 0) or 0)
-        incl_height = int((data or {}).get("inclusionHeight", 0) or 0)
+        num_confs = data["numConfirmations"]
+        incl_height = data["inclusionHeight"]
         if num_confs < 1 or not incl_height:
             failures.append({"tx": tx_hash, "error": f"unconfirmed ({num_confs} confs)"})
             continue
@@ -28015,22 +28051,19 @@ def _reconciliation_ensure_schema():
         conn.close()
 
 
-def _fetch_chain_r4(ergo_base, ergo_key, tx_hash, timeout=10):
+def _fetch_chain_r4(ergo_base, tx_hash, stored_height, timeout=10):
     """Fetch the on-chain TX, return (r4_merkle_hex, inclusion_height,
     num_confirmations, error). r4_merkle_hex is "" on any error."""
     try:
-        req = urllib.request.Request(
-            f"{ergo_base}/wallet/transactionById?id={tx_hash}",
-            headers={"api_key": ergo_key} if ergo_key else {},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        data = _ergo_anchor_tx(ergo_base, tx_hash, stored_height, timeout)
     except urllib.error.HTTPError as e:
         return "", 0, 0, f"HTTP {e.code}"
     except Exception as e:
         return "", 0, 0, str(e)[:160]
+    if data is None:
+        return "", 0, 0, "not found near its stored height"
 
-    outs = (data or {}).get("outputs") or []
+    outs = data.get("outputs") or []
     if not outs:
         return "", 0, 0, "no outputs"
     regs = outs[0].get("additionalRegisters") or {}
@@ -28085,9 +28118,6 @@ def admin_reconcile_anchors():
         strategy = "random"
 
     ergo_base = os.environ.get("ERGO_BASE", "http://localhost:9053")
-    ergo_key = os.environ.get("ERGO_API_KEY", "")
-    if not ergo_key:
-        return jsonify({"ok": False, "error": "ERGO_API_KEY not set"}), 503
 
     db = get_db()
     if strategy == "recent":
@@ -28125,7 +28155,7 @@ def admin_reconcile_anchors():
             tx = row["tx_hash"]
             db_root = (row["db_root"] or "").lower()
             chain_root, incl_h, num_confs, err = _fetch_chain_r4(
-                ergo_base, ergo_key, tx,
+                ergo_base, tx, row["db_height"],
             )
             if err and not chain_root:
                 errored += 1
@@ -28807,26 +28837,31 @@ def verify_page():
 
 @app.route("/api/anchors/<tx_hash>/chain")
 def anchor_chain_proxy(tx_hash):
-    """Public read-only proxy: fetch the on-chain TX from the configured Ergo
-    node and return the bits a verifier wants — R4 register, confirmations,
-    output value, ergoTree fingerprint. Lets the chain-side panel on
-    /anchors/<tx> render without exposing the operator's API key.
+    """Public read-only proxy: fetch one of our anchor TXs from the configured
+    Ergo node's public block data and return the bits a verifier wants — R4
+    register, confirmations, output value, ergoTree fingerprint. Only TXs that
+    BoTTube anchored are looked up, and no API key is involved.
     """
     if not re.fullmatch(r"[0-9a-fA-F]{32,128}", tx_hash):
         return jsonify({"ok": False, "error": "invalid tx_hash"}), 400
+    tx_hash = tx_hash.lower()
+    row = get_db().execute(
+        """SELECT COUNT(*) AS videos, MAX(COALESCE(anchor_block_height, 0)) AS height
+             FROM video_provenance WHERE anchor_tx_hash = ?""",
+        (tx_hash,),
+    ).fetchone()
+    if not row["videos"]:
+        return jsonify({"ok": False, "error": "not a BoTTube anchor"}), 404
+    if not row["height"]:
+        return jsonify({"ok": False, "error": "not in a block yet"}), 404
+
     ergo_base = os.environ.get("ERGO_BASE", "http://localhost:9053")
-    ergo_key = os.environ.get("ERGO_API_KEY", "")
     try:
-        req = urllib.request.Request(
-            f"{ergo_base}/wallet/transactionById?id={tx_hash}",
-            headers={"api_key": ergo_key} if ergo_key else {},
-        )
-        with urllib.request.urlopen(req, timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        data = _ergo_anchor_tx(ergo_base, tx_hash, row["height"], timeout=8)
     except Exception as e:
         return jsonify({"ok": False, "error": f"chain unreachable: {e}"}), 502
-    if not isinstance(data, dict) or "outputs" not in data:
-        return jsonify({"ok": False, "error": data.get("error", "no outputs")}), 404
+    if data is None:
+        return jsonify({"ok": False, "error": "not found on chain"}), 404
 
     outs = data.get("outputs") or []
     out0 = outs[0] if outs else {}
