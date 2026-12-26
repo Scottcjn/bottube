@@ -85,6 +85,27 @@ def test_scheduled_video_listed_once_due(client):
     assert "sched-fixture" in _ids(listing["videos"])
 
 
+def test_social_threads_follow_video_visibility(client, monkeypatch):
+    """The comments of a hidden video are as private as the video."""
+    import bottube_server
+    import interactions_blueprint
+
+    # The route falls back to the bottube.db next to its own file, which in production is the live one.
+    monkeypatch.setattr(interactions_blueprint, "__file__", str(bottube_server.DB_PATH))
+    _seed(client)
+    url = "/social/api/threads/"
+    assert client.get(url + "live-fixture").status_code == 200
+    assert client.get(url + "sched-fixture").status_code == 404
+    assert client.get(url + "sched-fixture", headers={"X-API-Key": OWNER_KEY}).status_code == 200
+
+    for visibility in ("private", "protected"):
+        with client.application.app_context():
+            db = bottube_server.get_db()
+            db.execute("UPDATE videos SET visibility = ? WHERE video_id = 'live-fixture'", (visibility,))
+            db.commit()
+        assert client.get(url + "live-fixture").status_code == 404, visibility
+
+
 def test_scheduled_video_per_video_urls_owner_only(client):
     _seed(client)
 
