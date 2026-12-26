@@ -276,7 +276,8 @@ def _video_payment(price, **over):
 
 def test_paid_but_unfulfillable_is_settled_at_pi_once_and_said_plainly(pay, monkeypatch):
     c, db = pay
-    monkeypatch.setattr(pp, "PI_SANDBOX", False)           # generation locked on mainnet
+    monkeypatch.setattr(pp, "PI_SANDBOX", False)
+    monkeypatch.setattr(pp, "PI_GENERATION_ENABLED", False)   # switched off after approve
     price = pp.pi_price_for("video_wan25", 5)
     state = {"completed": False}
     monkeypatch.setattr(pp, "_pi_get_payment", lambda _i: _video_payment(
@@ -306,6 +307,7 @@ def test_paid_but_unfulfillable_is_settled_at_pi_once_and_said_plainly(pay, monk
 def test_unpaid_disabled_product_still_503(pay, monkeypatch):
     c, db = pay
     monkeypatch.setattr(pp, "PI_SANDBOX", False)
+    monkeypatch.setattr(pp, "PI_GENERATION_ENABLED", False)
     price = pp.pi_price_for("video_wan25", 5)
     monkeypatch.setattr(pp, "_pi_get_payment", lambda _i: _video_payment(price, transaction=None))
     monkeypatch.setattr(pp.requests, "post", _no_pi_post)
@@ -348,3 +350,86 @@ def test_ungranted_row_is_reclaimed_and_message_is_honest(pay, monkeypatch):
     assert r2.status_code == 200 and r2.get_json()["job_id"] == "job-1"
     assert len(posted) == 1
     assert _row(db, "p", "status, granted, job_id") == ("completed", 1, "job-1")
+
+
+# --------------------------------------------------------------------------- #
+# Together with #2410: generation is sold on either network
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("sandbox", [True, False])
+def test_generation_is_sold_on_either_network(monkeypatch, sandbox):
+    monkeypatch.setattr(pp, "PI_SANDBOX", sandbox)
+    monkeypatch.setattr(pp, "PI_GENERATION_ENABLED", True)
+    monkeypatch.setenv("FAL_KEY", "x")
+    assert {"test_payment", "video_wan25", "audio_sfx"} <= pp._enabled_products()
+    monkeypatch.setattr(pp, "PI_GENERATION_ENABLED", False)
+    assert pp._enabled_products() == {"test_payment"}
+
+
+def test_testnet_server_refuses_mainnet_payment_before_it_is_signed(pay, monkeypatch):
+    c, db = pay
+    monkeypatch.setattr(pp, "PI_SANDBOX", True)
+    monkeypatch.setattr(pp, "_pi_get_payment", lambda _i: _tp(network="Pi Network", transaction=None))
+    monkeypatch.setattr(pp.requests, "post", _no_pi_post)
+    r = c.post("/pi/approve", json={"payment_id": "p"})
+    assert r.status_code == 400 and "Testnet" in r.get_json()["error"]
+    # Already paid: never strand it, settle it.
+    monkeypatch.setattr(pp, "_pi_get_payment", lambda _i: _tp(network="Pi Network"))
+    monkeypatch.setattr(pp.requests, "post", lambda *a, **k: R())
+    assert c.post("/pi/complete", json={"payment_id": "p", "txid": "tx"}).status_code == 200
+
+
+@pytest.mark.parametrize("pi_took_it", [True, False])
+def test_timeout_on_complete_rereads_pi(pay, monkeypatch, pi_took_it):
+    """The SDK stops calling once Pi has the payment completed, so a lost answer must
+    be settled in the same request."""
+    c, db = pay
+    state = {"completed": False}
+
+    def post(*_a, **_k):
+        state["completed"] = pi_took_it
+        raise pp.requests.Timeout("answer lost")
+
+    monkeypatch.setattr(pp, "_pi_get_payment", lambda _i: _tp(
+        status=dict(TP["status"], developer_completed=state["completed"])))
+    monkeypatch.setattr(pp.requests, "post", post)
+    r = c.post("/pi/complete", json={"payment_id": "p", "txid": "tx"})
+    if pi_took_it:
+        assert r.status_code == 200 and _row(db, "p") == ("completed", 1)
+    else:
+        assert r.status_code == 502 and "do not pay again" in r.get_json()["error"]
+        assert _row(db, "p") == ("approved", 0)
+
+
+@pytest.mark.parametrize("why", ["product removed", "row lost, price moved"])
+def test_paid_payment_is_settled_even_when_we_cannot_match_it(pay, monkeypatch, why):
+    c, db = pay
+    monkeypatch.setattr(pp, "PI_GENERATION_ENABLED", True)     # the model itself is on sale
+    monkeypatch.setenv("FAL_KEY", "x")
+    price = pp.pi_price_for("video_wan25", 5)
+    if why == "product removed":
+        with sqlite3.connect(db) as k:
+            k.execute("INSERT INTO pi_payments (payment_id,pi_uid,product,amount_pi,status,created_at,updated_at)"
+                      " VALUES ('p','u1','video_wan25',?,'approved',?,?)", (price, time.time(), time.time()))
+        monkeypatch.delitem(pp.PI_PRODUCTS, "video_wan25")
+    else:
+        price += 1
+    monkeypatch.setattr(pp, "_pi_get_payment", lambda _i: _video_payment(price, transaction=None))
+    monkeypatch.setattr(pp.requests, "post", _no_pi_post)
+    assert c.post("/pi/complete", json={"payment_id": "p", "txid": "tx"}).status_code == 400   # not paid
+    monkeypatch.setattr(pp, "_pi_get_payment", lambda _i: _video_payment(price))
+    posted = []
+    monkeypatch.setattr(pp.requests, "post", lambda url, **k: posted.append(url) or R())
+    r = c.post("/pi/complete", json={"payment_id": "p", "txid": "tx"})
+    assert r.status_code == 200 and r.get_json()["fulfilled"] is False
+    assert len(posted) == 1
+    assert _row(db, "p", "status, granted, generation_status") == ("completed", 0, "unfulfilled")
+
+
+def test_late_approve_does_not_rewind_a_completed_payment(pay, monkeypatch):
+    c, db = pay
+    monkeypatch.setattr(pp, "_pi_get_payment", lambda _i: _tp())
+    monkeypatch.setattr(pp.requests, "post", lambda *a, **k: R())
+    assert c.post("/pi/complete", json={"payment_id": "p", "txid": "tx"}).status_code == 200
+    assert c.post("/pi/approve", json={"payment_id": "p"}).status_code == 200
+    assert _row(db, "p") == ("completed", 1)
