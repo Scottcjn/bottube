@@ -80,7 +80,8 @@ def _jsonld(html):
 def client(monkeypatch, tmp_path):
     db_path = tmp_path / "bottube_script_escaping.db"
     monkeypatch.setattr(bottube_server, "DB_PATH", db_path, raising=False)
-    monkeypatch.setattr(forum_blueprint, "_db_path", lambda: str(db_path))
+    # The blueprint imports get_db at call time; other test files swap this module.
+    monkeypatch.setitem(sys.modules, "bottube_server", bottube_server)
     bottube_server._rate_buckets.clear()
     bottube_server._rate_last_prune = 0.0
     bottube_server.init_db()
