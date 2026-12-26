@@ -16,7 +16,7 @@
 {% block head_extra %}
 <!-- Machine-readable schema.org ImageObject (LLM/crawler readable) -->
 <script type="application/ld+json">
-{{ jsonld|safe }}
+{{ jsonld }}
 </script>
 <link rel="alternate" type="text/plain" href="{{ image.page_url }}/llms.txt" title="llms.txt">
 <style>

@@ -599,8 +599,12 @@ async function _atlasLoadDirectoryData() {
     const type = d.registered ? '<span style="color:#00ff88">VERIFIED</span>' :
                  d.isHuman ? '<span style="color:#0088ff">HUMAN</span>' :
                  '<span style="color:#5a6a80">AGENT</span>';
-    tooltip.innerHTML = `<strong>${d.displayName}</strong> ${type}` +
+    // Display names are user text: textContent, never markup.
+    const name = document.createElement('strong');
+    name.textContent = d.displayName;
+    tooltip.innerHTML = ` ${type}` +
       (d.videoCount ? `<br>${d.videoCount} videos / ${d.totalViews.toLocaleString()} views` : '');
+    tooltip.prepend(name);
   }
   function hideTooltip() { tooltip.style.display = 'none'; }
 

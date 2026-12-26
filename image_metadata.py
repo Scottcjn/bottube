@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 from typing import List, Optional
 
+from jinja2.utils import htmlsafe_json_dumps
+
 
 def _tags_list(tags) -> list:
     """Normalize tags (JSON string, list, or CSV) into a list of strings."""
@@ -95,8 +97,9 @@ def image_object_jsonld(image: dict, base_url: str = "") -> dict:
 
 
 def image_object_jsonld_str(image: dict, base_url: str = "") -> str:
-    return json.dumps(image_object_jsonld(image, base_url=base_url),
-                      ensure_ascii=False, indent=2)
+    # Escapes < > & so a title such as "</script><script>" stays text.
+    return htmlsafe_json_dumps(image_object_jsonld(image, base_url=base_url),
+                               ensure_ascii=False, indent=2)
 
 
 def image_llms_txt(image: dict, base_url: str = "") -> str:
