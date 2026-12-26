@@ -2,9 +2,9 @@
 // PI-ONLY UI: give any element class="pi-only" — hidden everywhere EXCEPT inside
 // Pi Browser (revealed only after Pi.authenticate() succeeds, which only works there).
 //
-// BoTTube on Pi is currently registered as a Testnet app whose verified Portal flow
-// uses the SDK sandbox environment. window.PI_SANDBOX is set by the server-rendered
-// template; change it only when the Pi app itself moves to Mainnet/production.
+// window.PI_SANDBOX is rendered by the server from pi_payments.PI_SANDBOX (env
+// PI_SANDBOX), so the browser SDK and the server API key are always on the same Pi
+// network. Do not set it anywhere else.
 (function () {
   var st = document.createElement("style");
   st.textContent = ".pi-only{display:none !important} body.pi-browser .pi-only{display:revert !important}";
@@ -21,8 +21,9 @@
   }
 
   var _init;
-  // The query override remains useful for desktop Portal/Sandbox diagnostics.
-  var _SANDBOX = /[?&]pi_sandbox=1/.test(location.search) || window.PI_SANDBOX === true;
+  // No ?pi_sandbox=1 override: on Testnet the server flag is already true, and on
+  // mainnet forcing sandbox only creates payments the mainnet key cannot see.
+  var _SANDBOX = window.PI_SANDBOX === true;
   function piInit() { if (!_init) { _init = Promise.resolve(Pi.init({ version: "2.0", sandbox: _SANDBOX })); } return _init; }
 
   async function piSignIn() {

@@ -7,11 +7,11 @@
 // Pi page (pi_home.html) INLINES this logic directly. This file is kept as the
 // source-of-truth copy and is still valid on the direct onpi.bottube.ai host.
 //
-// BoTTube on Pi uses the Portal's Testnet/sandbox environment. Keep this value
-// aligned with pi_auth.js and the server-rendered window.PI_SANDBOX setting.
+// The SDK environment follows the server-rendered window.PI_SANDBOX (from env
+// PI_SANDBOX), same as pi_auth.js. No ?pi_sandbox=1 override.
 (function () {
   var PI_CFG = { products: {}, enabledProducts: new Set(), videoModels: [] };
-  var _PAY_SANDBOX = /[?&]pi_sandbox=1/.test(location.search) || window.PI_SANDBOX === true;
+  var _PAY_SANDBOX = window.PI_SANDBOX === true;
 
   function _payStatus(msg) {
     var el = document.getElementById("pi-gen-status");
@@ -107,6 +107,8 @@
                   _payStatus("Payment complete — your video is queued for rendering…");
                   if (window.setPiProgress) window.setPiProgress("queued");
                   pollPiGeneration(result.status_url, 0);
+                } else if (result.fulfilled === false) {
+                  _payStatus(result.note || "Your Pi payment went through, but this item could not be made.");
                 } else {
                   _payStatus("Payment complete.");
                 }
@@ -120,9 +122,12 @@
     } catch (e) {
       var message = e && e.message ? e.message : String(e);
       if (/authentication failed/i.test(message)) {
-        _payStatus("Pi rejected payment permission. In the Developer Portal, confirm this Pi account is a test user and the app's review/re-approval status allows payments.");
+        _payStatus(_PAY_SANDBOX
+          ? "Pi rejected payment permission. In the Developer Portal, confirm this Pi account is a test user and the app's review/re-approval status allows payments."
+          : "Pi did not grant payment permission. Close PiTube, open it again from the Pi Browser, and allow payments.");
       } else {
-        _payStatus("Couldn't start payment: " + message + " (launch from the Pi Developer Portal)");
+        _payStatus("Couldn't start payment: " + message +
+          (_PAY_SANDBOX ? " (launch from the Pi Developer Portal)" : " (open PiTube from the Pi Browser)"));
       }
     }
   }
@@ -139,6 +144,8 @@
           _payStatus("Pending payment finalized — rendering in progress…");
           if (window.setPiProgress) window.setPiProgress("queued");
           pollPiGeneration(result.status_url, 0);
+        } else if (result.fulfilled === false) {
+          _payStatus(result.note || "Your Pi payment went through, but this item could not be made.");
         } else {
           _payStatus("Pending payment finalized.");
         }

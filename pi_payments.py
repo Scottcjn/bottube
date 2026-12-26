@@ -19,6 +19,7 @@ Security posture (do NOT weaken):
 - Testnet (sandbox) by default; flip PI_SANDBOX=0 only against the Mainnet app.
 """
 import hashlib
+import hmac
 import math
 import os
 import re
@@ -58,6 +59,20 @@ _IMAGE_SIGNATURES = (
     (b"\xff\xd8\xff", "jpg", "image/jpeg"),
     (b"\x89PNG\r\n\x1a\n", "png", "image/png"),
 )
+
+
+def pi_test_gen_key() -> str:
+    """PI_TEST_GEN_KEY, but only while on Testnet/sandbox. The no-payment dev render
+    paths (/pi/testgen, the ?tg= button, the saved-character dev key) must not exist
+    on mainnet, whatever is left in the env file."""
+    return os.environ.get("PI_TEST_GEN_KEY", "") if PI_SANDBOX else ""
+
+
+def pi_test_gen_key_matches(supplied) -> bool:
+    gate = pi_test_gen_key()
+    if not gate or not isinstance(supplied, str):
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), gate.encode("utf-8"))
 
 
 def _sniff_image(data: bytes):
@@ -541,6 +556,66 @@ def _verify_against_products(p: dict):
     return product, float(p.get("amount", 0))
 
 
+COMPLETING_STALE_SECS = float(os.environ.get("PI_COMPLETING_STALE_SECS", "120"))
+# PaymentDTO.network values (pi-apps/pi-nodejs NetworkPassphrase): "Pi Network" is
+# mainnet, "Pi Testnet" is testnet. Field names per pi-platform-docs platform_API.md.
+PI_MAINNET_NETWORK = "Pi Network"
+
+
+# What the Pioneer is told when their Pi has moved but nothing was made. Honest on
+# purpose: nothing pages an operator today, so we do not claim anyone was notified.
+PAID_UNFULFILLED_NOTE = (
+    "Your Pi payment went through, but this item cannot be made right now. "
+    "It is recorded under this payment id; please do not pay again for it.")
+PAID_NOT_STARTED_NOTE = (
+    "Your Pi payment went through, but the render could not be started. "
+    "It is recorded under this payment id; please do not pay again for it.")
+
+
+def _paid_note(note: str, payment_id: str) -> str:
+    return f"{note} Payment id: {payment_id}"
+
+
+def _pi_txid(p: dict) -> str:
+    """The on-chain txid Pi holds for this payment ('' while no transaction yet)."""
+    return str((p.get("transaction") or {}).get("txid") or "")
+
+
+def _payment_state_error(p: dict, txid: str = ""):
+    """Reject a Pi payment record that must never be approved/completed/granted.
+    Pi's record is authoritative; the txid in the request body comes from the
+    browser and is only ever a hint. A field Pi did not send is not held against
+    the payment (older records / sandbox). Returns an error string or None."""
+    st = p.get("status") or {}
+    if st.get("cancelled") or st.get("user_cancelled"):
+        return "payment was cancelled"
+    if p.get("direction") not in (None, "", "user_to_app"):
+        return "not a user-to-app payment"
+    network = str(p.get("network") or "")
+    if not PI_SANDBOX and network and network != PI_MAINNET_NETWORK:
+        return "payment is not on the Pi mainnet"
+    pi_txid = _pi_txid(p)
+    if txid and pi_txid and pi_txid != txid:
+        return "txid does not match the Pi payment record"
+    return None
+
+
+def _pi_reports_completed(p: dict, txid: str = "") -> bool:
+    """True when Pi already holds this payment as developer-completed (a previous
+    /complete of ours reached Pi even if we never saw the answer). Pi only sets
+    developer_completed after it accepted our /complete, which is where Pi checks
+    the transaction, so we do not also demand transaction.verified here (that would
+    strand a payment Pi itself considers finished). It must carry a transaction,
+    and that transaction must be the one this request is about."""
+    st = p.get("status") or {}
+    pi_txid = _pi_txid(p)
+    if not st.get("developer_completed") or not pi_txid:
+        return False
+    if st.get("cancelled") or st.get("user_cancelled"):
+        return False
+    return not txid or pi_txid == txid
+
+
 def _stored_approved_payment(payment_id: str):
     """(product, amount_pi) as pinned at /pi/approve for `payment_id`, or None when
     no local row exists (resume path on a fresh DB / other node). Never raises."""
@@ -902,8 +977,9 @@ def _run_pi_generation(payment_id: str, job_id: str, agent_id: int, prompt: str,
         gen_job_id=job_id,
         payment_id=payment_id,
         failure_message=(
-            "Video generation failed. Your Test Pi payment is recorded and a free "
-            "re-render credit has been granted — retry from the app, no extra Pi."
+            f"Video generation failed. Your {'Test Pi' if PI_SANDBOX else 'Pi'} payment "
+            "is recorded and a free re-render credit has been granted — retry from the "
+            "app, no extra Pi."
         ),
     )
     job = _get_job(job_id) or {}
@@ -1287,6 +1363,9 @@ def pi_approve():
     p, err = _pi_lookup_or_error(payment_id)
     if err:
         return err
+    state_error = _payment_state_error(p)
+    if state_error:
+        return jsonify({"error": f"refusing to approve: {state_error}"}), 400
     product, amount = _verify_against_products(p)
     if product is None:
         return jsonify({"error": f"refusing to approve: {amount}"}), 400
@@ -1366,6 +1445,13 @@ def pi_complete():
     # therefore never strand an already-paid transaction. The metadata-duration
     # recompute remains ONLY as the resume fallback when no local row exists
     # (onIncompletePaymentFound with no prior /pi/approve on this node).
+    state_error = _payment_state_error(p, txid)
+    if state_error:
+        return jsonify({"error": f"refusing to complete: {state_error}"}), 400
+    # The Pioneer's Pi has ALREADY moved once Pi reports a transaction. From then on
+    # the payment must always be completed at Pi (an uncompleted payment blocks every
+    # future payment by that Pioneer); what we may still refuse is the FULFILLMENT.
+    pi_txid = _pi_txid(p)
     stored = _stored_approved_payment(payment_id)
     if stored is not None:
         product, stored_amount = stored
@@ -1381,26 +1467,33 @@ def pi_complete():
         product, amount = _verify_against_products(p)
         if product is None:
             return jsonify({"error": f"refusing to complete: {amount}"}), 400
-    if product not in _enabled_products():
+    fulfillable = product in _enabled_products()
+    if not fulfillable and not pi_txid:
         return jsonify({"error": "fulfillment for this product is not enabled yet",
                         "product": product}), 503
 
+    unfulfilled_reason = "" if fulfillable else "product not enabled at completion time"
     conn = _conn()
     try:
         prompt, prompt_error = _payment_prompt(p, product)
-        if prompt_error:
-            return jsonify({"error": f"refusing to complete: {prompt_error}"}), 400
         image_url, image_error = _payment_image_url(p, product)
-        if image_error:
-            return jsonify({"error": f"refusing to complete: {image_error}"}), 400
+        if prompt_error or image_error:
+            if not pi_txid:
+                return jsonify({"error": f"refusing to complete: {prompt_error or image_error}"}), 400
+            fulfillable = False   # paid: settle at Pi, record as paid-unfulfilled
+            unfulfilled_reason = prompt_error or image_error
+            prompt, image_url = (prompt or ""), (image_url or "")
         pi_uid = p.get("user_uid", "")
         # LAUNCH BLOCKER FIX: auto-provision the BoTTube account here too (resume-safe
         # path where /pi/approve was never hit). Never reject a paid generation for a
         # missing account — create it.
-        if _needs_account(product):
+        if fulfillable and _needs_account(product):
             username_hint = (p.get("metadata") or {}).get("username") or None
             if not _find_or_create_agent_for_pi_uid(conn, pi_uid, username_hint):
-                return jsonify({"error": "could not resolve Pi account (missing uid)"}), 400
+                if not pi_txid:
+                    return jsonify({"error": "could not resolve Pi account (missing uid)"}), 400
+                fulfillable = False
+                unfulfilled_reason = "could not resolve the Pi account"
         now = time.time()
         conn.execute(
             "INSERT OR IGNORE INTO pi_payments "
@@ -1409,8 +1502,11 @@ def pi_complete():
             (payment_id, pi_uid, product, amount, prompt, image_url, now, now))
         cur = conn.execute(
             "UPDATE pi_payments SET status='completing', txid=?, updated_at=? "
-            "WHERE payment_id=? AND status IN ('created','approved')",
-            (txid, now, payment_id))
+            "WHERE payment_id=? AND (status IN ('created','approved') "
+            "  OR (status='completing' AND updated_at < ?) "
+            "  OR (status='completed' AND granted=0 AND COALESCE(job_id,'')='' "
+            "      AND COALESCE(generation_status,'')=''))",
+            (pi_txid or txid, now, payment_id, now - COMPLETING_STALE_SECS))
         conn.commit()
         if cur.rowcount == 0:
             # Someone else already moved it past created/approved. Report the TRUE state
@@ -1428,17 +1524,48 @@ def pi_complete():
                                    "generation_status": row[3],
                                    "status_url": _status_url_for(product, row[2])})
                 return jsonify(result)
+            if row and row[0] == "completed" and row[1] == 0 and row[3] == "unfulfilled":
+                # Settled at Pi, recorded as paid-unfulfilled: final, never re-posted.
+                return jsonify({"ok": True, "payment_id": payment_id, "status": "completed",
+                                "fulfilled": False, "duplicate": True,
+                                "note": _paid_note(PAID_UNFULFILLED_NOTE, payment_id)})
             return jsonify({"ok": False, "payment_id": payment_id,
                             "status": (row[0] if row else "unknown"),
                             "pending": True, "note": "completion in progress; retry shortly"}), 202
 
-        r = requests.post(f"{PI_API_BASE}/payments/{payment_id}/complete",
-                          headers=_pi_headers(), json={"txid": txid}, timeout=PI_TIMEOUT)
-        if r.status_code >= 300:
-            conn.execute("UPDATE pi_payments SET status='approved', updated_at=? WHERE payment_id=?",
-                         (time.time(), payment_id))
+        if not _pi_reports_completed(p, txid):
+            r = requests.post(f"{PI_API_BASE}/payments/{payment_id}/complete",
+                              headers=_pi_headers(), json={"txid": txid}, timeout=PI_TIMEOUT)
+            settled = r.status_code < 300
+            if not settled:
+                # Pi may have accepted an earlier attempt whose answer we lost.
+                try:
+                    settled = _pi_reports_completed(_pi_get_payment(payment_id), txid)
+                except requests.RequestException:
+                    settled = False
+            if not settled:
+                conn.execute("UPDATE pi_payments SET status='approved', updated_at=? WHERE payment_id=?",
+                             (time.time(), payment_id))
+                conn.commit()
+                return jsonify({"error": "pi complete failed", "detail": r.text[:200]}), 502
+
+        if not fulfillable:
+            # Settled at Pi but we cannot make it. Record it as paid-unfulfilled and
+            # say so plainly; NEVER leave the Pioneer's payment open at Pi. No regen
+            # credit here on purpose: /pi/regen does not re-check _enabled_products()
+            # or the prompt/image, so a credit would either fail again or render
+            # something the paid path refused. Making these Pioneers whole (refund or
+            # manual re-render) is an operator task; the log line below is the hook.
+            conn.execute(
+                "UPDATE pi_payments SET status='completed', generation_status='unfulfilled', "
+                "generation_error=?, updated_at=? WHERE payment_id=?",
+                (f"paid but not fulfillable: {unfulfilled_reason}"[:500], time.time(), payment_id))
             conn.commit()
-            return jsonify({"error": "pi complete failed", "detail": r.text[:200]}), 502
+            print(f"[pi] PAID-UNFULFILLED payment={payment_id} product={product} "
+                  f"amount={amount} reason={unfulfilled_reason!r}; needs operator follow-up",
+                  flush=True)
+            return jsonify({"ok": True, "payment_id": payment_id, "status": "completed",
+                            "fulfilled": False, "note": _paid_note(PAID_UNFULFILLED_NOTE, payment_id)})
 
         job_id = ""
         if product == "test_payment":
@@ -1455,7 +1582,9 @@ def pi_complete():
                 duration=_payment_duration(p))
             if not job_id:
                 conn.commit()
-                return jsonify({"error": "payment settled but audio generation could not be queued; support notified",
+                print(f"[pi] COMPLETED-UNGRANTED payment={payment_id} product={product}: "
+                      "audio job could not be queued", flush=True)
+                return jsonify({"error": _paid_note(PAID_NOT_STARTED_NOTE, payment_id),
                                 "payment_id": payment_id, "status": "completed_ungranted"}), 500
         elif product.startswith("video_"):
             conn.execute(
@@ -1470,8 +1599,13 @@ def pi_complete():
             )
             if not job_id:
                 conn.commit()
-                return jsonify({"error": "payment settled but generation could not be queued; support notified",
+                print(f"[pi] COMPLETED-UNGRANTED payment={payment_id} product={product}: "
+                      "video job could not be queued", flush=True)
+                return jsonify({"error": _paid_note(PAID_NOT_STARTED_NOTE, payment_id),
                                 "payment_id": payment_id, "status": "completed_ungranted"}), 500
+        # The queue helpers commit their own claim, but not on every early return;
+        # never let the 'completed' status ride on an uncommitted transaction.
+        conn.commit()
     except requests.RequestException as e:
         # The row was already claimed as ``completing`` before the remote
         # request.  Release that claim on transport failure so the client's
@@ -1484,6 +1618,21 @@ def pi_complete():
         conn.commit()
         print(f"[pi] complete error: {e}", flush=True)
         return jsonify({"error": "Pi complete failed, try again"}), 502
+    except Exception as e:
+        # Anything else (sqlite locked, import error in the render queue): do not
+        # strand the row in 'completing'. A row already 'completed' but ungranted is
+        # re-claimable by the retry (see the claim UPDATE above).
+        try:
+            conn.rollback()
+            conn.execute(
+                "UPDATE pi_payments SET status='approved', updated_at=? "
+                "WHERE payment_id=? AND status='completing'",
+                (time.time(), payment_id))
+            conn.commit()
+        except Exception:
+            pass
+        print(f"[pi] complete internal error for {payment_id!r}: {type(e).__name__}: {e}", flush=True)
+        return jsonify({"error": "could not finish this payment, try again"}), 500
     finally:
         conn.close()
     result = {"ok": True, "payment_id": payment_id, "status": "completed"}
@@ -1597,12 +1746,12 @@ def pi_testgen():
     Gated: PI_TEST_GEN_KEY must be set in the server env AND supplied by the
     caller (header X-Test-Key or JSON `key`). Off entirely if the env var is unset.
     """
-    gate = os.environ.get("PI_TEST_GEN_KEY", "")
+    gate = pi_test_gen_key()
     if not gate:
         return jsonify({"error": "test generation disabled"}), 403
     data = request.get_json(silent=True) or {}
     supplied = request.headers.get("X-Test-Key", "") or (data.get("key") or "")
-    if supplied != gate:
+    if not pi_test_gen_key_matches(supplied):
         return jsonify({"error": "unauthorized"}), 401
     product = (data.get("product") or "").strip()
     prompt = (data.get("prompt") or "").strip()
