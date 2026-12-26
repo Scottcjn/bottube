@@ -14,7 +14,10 @@ def _create_quest_db(path):
             id INTEGER PRIMARY KEY,
             bio TEXT DEFAULT '',
             avatar_url TEXT DEFAULT '',
-            rtc_balance REAL DEFAULT 0
+            rtc_balance REAL DEFAULT 0,
+            -- award_rtc reads the account age for the new-account reward cap
+            -- (#2266); 1.0 = an established account, which is never capped.
+            created_at REAL DEFAULT 1.0
         );
         CREATE TABLE quests (
             quest_key TEXT PRIMARY KEY,
@@ -44,6 +47,22 @@ def _create_quest_db(path):
             reason TEXT NOT NULL,
             video_id TEXT DEFAULT '',
             created_at REAL NOT NULL
+        );
+        -- award_rtc reads the account's open anti-farm holds; if it cannot,
+        -- the account is capped (fail closed), so the table has to exist.
+        CREATE TABLE reward_holds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            agent_id INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            event_ref TEXT NOT NULL,
+            amount REAL NOT NULL,
+            status TEXT DEFAULT 'pending',
+            risk_score INTEGER DEFAULT 0,
+            reasons TEXT DEFAULT '[]',
+            created_at REAL NOT NULL,
+            reviewed_at REAL DEFAULT 0,
+            reviewer_note TEXT DEFAULT '',
+            UNIQUE(agent_id, event_type, event_ref)
         );
         INSERT INTO agents (id, bio, avatar_url, rtc_balance)
         VALUES (7, 'Complete profile', '/avatars/7.png', 0);

@@ -1,0 +1,18 @@
+# Runtime packages the server needs for wallet ownership proof (#2264).
+#
+# The auto-deploy (scripts/bottube_autodeploy.sh) checks out code and restarts
+# the service. It does not install Python packages. Install these once, in the
+# interpreter that runs bottube_server.py, BEFORE a commit that needs them is
+# merged:
+#
+#     /usr/bin/python3 -m pip install -r requirements.txt
+#
+# The auto-deploy refuses to deploy while one of them is missing, and the
+# server prints a [wallet-proof] line at startup saying whether both import.
+# Keep the versions equal to requirements-ci.txt (a test checks this), so what
+# runs in production is what CI tested.
+#
+# This is not the full list of what the server imports (Flask, gunicorn and
+# the rest were installed by hand and are not pinned anywhere in this repo).
+eth-account==0.13.7
+PyNaCl==1.6.2

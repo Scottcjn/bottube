@@ -12,6 +12,21 @@ All must hold, otherwise nothing changes:
 - no tracked file was edited by hand on the server
 - that commit has not failed a deploy before
 - the site is healthy before starting
+- every package pinned in the new commit's `requirements.txt` is already
+  installed in the interpreter that runs the server
+
+## Python packages
+A deploy does not install anything. `requirements.txt` lists the runtime
+packages a commit needs beyond what was installed by hand (today: `eth-account`
+and `PyNaCl`, for wallet ownership proof). Install them before merging:
+```bash
+/usr/bin/python3 -m pip install -r requirements.txt
+```
+If one is missing the deploy stops with `STOPPED ... needs Python packages` in
+`LAST_STATUS`, changes nothing, and tries again on the next run. If the service
+runs from a virtualenv, set `AUTODEPLOY_PYTHON` to that interpreter in
+`bottube-autodeploy.service`. The server also prints a `[wallet-proof]` line
+at startup that says whether both libraries import.
 
 ## What a deploy does
 Snapshots every file it may touch, checks out the commit (and deletes files the

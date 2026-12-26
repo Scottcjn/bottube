@@ -660,3 +660,27 @@ def test_sweep_on_unmigrated_db_is_silent(client, monkeypatch, caplog, tmp_path)
                        headers={"X-Admin-Key": "test-admin-key"})
     assert resp.status_code == 503
     assert "schema not ready" in resp.get_json()["error"]
+
+
+def test_sweeper_awards_inside_a_write_transaction(client, monkeypatch):
+    """award_rtc reads the daily cap and the deferred backlog before it
+    writes. The sweeper's connection is in autocommit after its own commit, so
+    it must take the write lock first or those reads can be stale (#2266)."""
+    import bottube_server
+
+    _seed(client, sched_offset=-10.0)
+    for name in ("_ping_indexnow", "ping_google_indexing", "_notify_subscribers_new_video"):
+        monkeypatch.setattr(bottube_server, name, lambda *a, **k: None)
+    monkeypatch.setattr(bottube_server, "award_ban_upload", lambda db, aid, vid: None)
+    seen = []
+    real_award = bottube_server.award_rtc
+
+    def _award(conn, *args, **kwargs):
+        seen.append(conn.in_transaction)
+        return real_award(conn, *args, **kwargs)
+
+    monkeypatch.setattr(bottube_server, "award_rtc", _award)
+    result = bottube_server._publish_sweep_once()
+    assert result["released"] == ["sched-fixture"]
+    assert seen and all(seen)
+    assert _earnings_count(client, "sched-fixture") == 1

@@ -47,12 +47,15 @@ def test_browser_notification_preferences_reject_non_booleans(client, registered
             (registered_agent["agent_name"],),
         ).fetchone()[0]
 
+    # Session POSTs carry the CSRF token (rustchain-bounties#247 V3).
     with client.session_transaction() as session:
         session["user_id"] = user_id
+        session["csrf_token"] = "test-csrf"
 
     response = client.post(
         "/settings/notifications",
         json={"subscriptions": "false"},
+        headers={"X-CSRF-Token": "test-csrf"},
     )
 
     assert response.status_code == 400

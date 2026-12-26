@@ -18,6 +18,8 @@ import time
 import requests as http_requests
 from flask import Blueprint, request, jsonify, g
 
+from wallet_binding import deposit_autocredit_decision
+
 # ---------------------------------------------------------------------------
 # CONFIGURATION
 # ---------------------------------------------------------------------------
@@ -260,6 +262,7 @@ def verify_solana_deposit(tx_signature: str):
                     "to_ata": dest_ata,
                     "amount_wrtc": ui_amount,
                     "slot": result.get("slot"),
+                    "block_time": result.get("blockTime"),
                 }, None
 
             # Also match plain "transfer" (some wallets use this)
@@ -284,6 +287,7 @@ def verify_solana_deposit(tx_signature: str):
                         "to_ata": dest_ata,
                         "amount_wrtc": ui_amount,
                         "slot": result.get("slot"),
+                        "block_time": result.get("blockTime"),
                     }, None
 
         return None, "No wRTC transfer to reserve wallet found in this transaction."
@@ -472,10 +476,40 @@ def bridge_deposit():
     # user who observes a public tx signature can claim someone else's deposit.
     _sol_row = db.execute("SELECT sol_address FROM agents WHERE id = ?", (agent["id"],)).fetchone()
     bound_sol = ((_sol_row[0] if _sol_row else "") or "").strip()
+    try:
+        _ver_row = db.execute(
+            "SELECT sol_address_verified_at FROM agents WHERE id = ?", (agent["id"],)
+        ).fetchone()
+        sol_verified_at = (_ver_row[0] if _ver_row else 0) or 0
+    except sqlite3.OperationalError:
+        sol_verified_at = 0  # database without the column: not verified
     if not bound_sol:
         return jsonify({"error": "Link your Solana address to your account before depositing"}), 400
     if info["from_address"] != bound_sol:
         return jsonify({"error": "Transaction sender does not match the Solana address linked to your account"}), 403
+
+    # SECURITY (#2264): same gate as the USDC deposit. An address the account
+    # only typed in proves nothing; auto-credit needs it verified by signature
+    # before the transfer. Otherwise record it uncredited for manual review.
+    autocredit, review_reason = deposit_autocredit_decision(
+        verified_at=sol_verified_at,
+        block_timestamp=info.get("block_time"),
+    )
+    if not autocredit:
+        db.execute(
+            "INSERT INTO wrtc_deposits (tx_signature, from_address, amount_wrtc, agent_id, status, created_at) "
+            "VALUES (?, ?, ?, ?, 'pending_review', ?)",
+            (tx_sig, info["from_address"], amount, agent["id"], time.time()),
+        )
+        db.commit()
+        return jsonify({
+            "ok": True,
+            "status": "pending_review",
+            "credited": False,
+            "reason": review_reason,
+            "message": "Deposit recorded but not credited. It needs a manual review.",
+            "tx_signature": tx_sig,
+        }), 202
 
     # Credit balance
     _award_rtc(db, agent["id"], amount, "bridge_deposit")

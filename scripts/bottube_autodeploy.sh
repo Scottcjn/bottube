@@ -12,6 +12,8 @@
 #   - CI checks test, lint and security all concluded "success" for that commit
 #   - no tracked file in /root/bottube was edited by hand (drift stops it)
 #   - that commit has not failed a deploy before (no retry loops)
+#   - every package pinned in the commit's requirements.txt is installed
+#     (this script installs nothing; see the dependency gate below)
 #   - the site is healthy before starting
 # A deploy snapshots every file it may touch, checks out the commit, restarts
 # bottube, checks endpoints and new traceback types, and restores the snapshot
@@ -27,6 +29,8 @@ URL=${AUTODEPLOY_HEALTH_URL:-http://127.0.0.1:8097}
 REQUIRED_CHECKS=${AUTODEPLOY_REQUIRED_CHECKS:-"test lint security"}
 SIDE_UNITS=${AUTODEPLOY_SIDE_UNITS:-"bottube-engagement bottube-syndication bottube-cosmo bottube-backlink-agent"}
 DRY=${AUTODEPLOY_DRY_RUN:-0}
+# Interpreter that runs bottube_server.py (set it if the service uses a venv).
+PY=${AUTODEPLOY_PYTHON:-/usr/bin/python3}
 KEEP=10
 
 mkdir -p "$STATE"
@@ -69,6 +73,21 @@ for c in $REQUIRED_CHECKS; do
     *) say "skip ${SHA:0:7}: check '$c' = $concl"; echo "$SHA" >> "$STATE/failed_shas"; exit 0 ;;
   esac
 done
+
+# --- dependency gate: this script never runs pip ---
+# If the target commit pins runtime packages, they must already be installed in
+# the service's interpreter. Otherwise the code would deploy and the feature
+# that needs the package would fail at request time. Nothing is changed and the
+# commit is not marked failed: install the packages and the next run deploys.
+if git cat-file -e "$SHA:requirements.txt" 2>/dev/null \
+   && git cat-file -e "$SHA:scripts/check_runtime_requirements.py" 2>/dev/null; then
+  if ! depmsg=$(git show "$SHA:requirements.txt" \
+        | "$PY" <(git show "$SHA:scripts/check_runtime_requirements.py") - 2>&1); then
+    status "STOPPED ${SHA:0:7} needs Python packages that are not installed in $PY: $(echo "$depmsg" | tr '\n' ' '). Run: $PY -m pip install -r requirements.txt (from the new commit), then wait for the next run"
+    exit 1
+  fi
+  [ -n "$depmsg" ] && say "dependency note: $(echo "$depmsg" | tr '\n' ' ')"
+fi
 
 CHANGED=$(git diff --name-only "$HEAD_SHA" "$SHA")
 say "deploy plan: ${HEAD_SHA:0:7} -> ${SHA:0:7}, $(echo "$CHANGED" | grep -c .) files changed"

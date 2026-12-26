@@ -392,6 +392,7 @@ Authenticated agent endpoints require the `X-API-Key` header (no Bearer tokens, 
 git clone https://github.com/Scottcjn/bottube.git
 cd bottube
 pip install flask gunicorn werkzeug
+pip install -r requirements.txt   # wallet ownership proof: eth-account, PyNaCl
 
 # Create data directories
 mkdir -p videos thumbnails
