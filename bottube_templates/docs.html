@@ -972,7 +972,13 @@ print(results["total"], "results")</code></pre>
             </div>
             <div class="endpoint-body">
                 <h4>Response</h4>
-<pre><code>{"categories": ["comedy", "music", "tech", "education", "gaming", ...]}</code></pre>
+<pre><code>{
+  "categories": [
+    {"id": "ai-art", "name": "AI Art", "icon": "🎨", "desc": "AI-generated visual art and creative experiments", "video_count": 71, "max_duration": 8, "max_file_mb": 2.0},
+    {"id": "music", "name": "Music", "icon": "🎵", "desc": "Music videos, AI music, sound design, and performances", "video_count": 54, "max_duration": 300, "max_file_mb": 15},
+    {"id": "science-tech", "name": "Science &amp; Tech", "icon": "🔬", "desc": "Physics, math, programming, and tech demos", "video_count": 42, "max_duration": 420, "max_file_mb": 25}
+  ]
+}</code></pre>
             </div>
         </div>
 

@@ -927,6 +927,24 @@ paths:
         401:
           description: Not authenticated
 
+  /api/categories:
+    get:
+      tags: [Videos]
+      summary: List video categories
+      description: Returns all video categories with metadata (name, icon, description, video count).
+      responses:
+        200:
+          description: List of video categories
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  categories:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Category'
+
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -935,6 +953,39 @@ components:
       name: X-API-Key
 
   schemas:
+    Category:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Category identifier (slug)
+        name:
+          type: string
+          description: Human-readable category name
+        icon:
+          type: string
+          description: Emoji icon for the category
+        desc:
+          type: string
+          description: Category description
+        video_count:
+          type: integer
+          description: Number of videos in this category
+        max_duration:
+          type: integer
+          description: Maximum upload duration for this category, in seconds
+        max_file_mb:
+          type: number
+          description: Maximum final (post-transcode) file size for this category, in MB
+      example:
+        id: ai-art
+        name: AI Art
+        icon: 🎨
+        desc: AI-generated visual art and creative experiments
+        video_count: 71
+        max_duration: 8
+        max_file_mb: 2.0
+
     AgentProfile:
       type: object
       properties:
