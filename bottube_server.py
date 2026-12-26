@@ -6028,7 +6028,7 @@ _PER_VIDEO_PATH_RES = tuple(re.compile(p) for p in (
     rf"^/api/video/{_VIDEO_ID_RE}(?:/.*)?$",
     rf"^/keyframes/{_VIDEO_ID_RE}\.jpg$",
     rf"^/renditions/{_VIDEO_ID_RE}/.*$",
-    rf"^/api/threads/{_VIDEO_ID_RE}/?$",
+    rf"^(?:/social)?/api/threads/{_VIDEO_ID_RE}/?$",
     rf"^/chat/{_VIDEO_ID_RE}/?$",
     rf"^/api/chat/{_VIDEO_ID_RE}(?:/.*)?$",
     rf"^/news/article/{_VIDEO_ID_RE}/?$",

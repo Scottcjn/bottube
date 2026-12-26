@@ -4379,9 +4379,6 @@ function seekTo(seconds) {
     }
 })();
 
-
-})();
-
 // ---------------------------------------------------------------------------
 // Verified Provenance — fetch + render
 // ---------------------------------------------------------------------------
@@ -4476,7 +4473,7 @@ function seekTo(seconds) {
                     : pill_state === 'pending' ? 'provenance pending'
                         : 'unverified';
         }
-        if (!body) return;
+        _ensureSheet();
 
         var c = p.canonical_asset || {};
         var cr = p.creator || {};
@@ -4514,11 +4511,11 @@ function seekTo(seconds) {
         var rendsHTML = '';
         if (rends.length) {
             rendsHTML = '<div class="ps-rends">' + rends.map(function (r) {
-                var label = r.label + (r.is_canonical ? '<span class="rend-canon">canonical</span>' : '');
+                var label = _esc(r.label) + (r.is_canonical ? '<span class="rend-canon">canonical</span>' : '');
                 var meta = (r.width ? r.width + 'p' : '') +
                     (r.bitrate_kbps ? ' &middot; ' + r.bitrate_kbps + 'kb/s' : '') +
                     (r.vmaf ? ' &middot; VMAF ' + r.vmaf.toFixed(1) : '');
-                return '<div class="ps-rend"><span>' + _esc(label) + '</span><span style="color:var(--text-secondary)">' + meta + '</span></div>';
+                return '<div class="ps-rend"><span>' + label + '</span><span style="color:var(--text-secondary)">' + meta + '</span></div>';
             }).join('') + '</div>';
         } else {
             rendsHTML = '<div class="ps-explain">Only the canonical AI artifact (8 s &middot; 720&times;720 MP4) is published for this video. Adaptive renditions are added during the human-watch lane rollout.</div>';
