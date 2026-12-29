@@ -456,8 +456,9 @@ def test_repository_configs_are_valid_offline():
     # + 3 scheduled-publishing routes (GET /api/videos/scheduled,
     # GET+POST /api/admin/publish-sweep)
     # + 3 wallet-proof / deposit-review routes (GET /api/agents/me/wallet/challenge,
-    # GET /api/admin/deposits, POST /api/admin/deposits/<chain>/<id>/resolve).
-    assert policy["inventory"]["application_operations"] == 372
+    # GET /api/admin/deposits, POST /api/admin/deposits/<chain>/<id>/resolve)
+    # + GET /ads.txt (404 unless ADSENSE_PUBLISHER_ID is set).
+    assert policy["inventory"]["application_operations"] == 373
     assert len(policy["drift"]["missing_in_code"]) == 23
     assert canary["status"] == "pass"
     assert canary["inventory"]["canary_operations"] == 14

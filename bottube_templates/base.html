@@ -42,7 +42,7 @@
     <meta name="google-site-verification" content="bkfaNyLjJZI8b35iZYe3I5dqr2ymoreq__ZfU3UgaYM" />
 
     <!-- Content Security Policy -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://pagead2.googlesyndication.com https://www.googletagmanager.com https://www.google-analytics.com https://stats.g.doubleclick.net https://www.gstatic.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://imasdk.googleapis.com{% if is_pi_host %} https://sdk.minepi.com{% endif %}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' {% if not is_pi_host %}https://api.bottube.ai https://bottube.ai {% endif %}https://www.google-analytics.com https://region1.google-analytics.com https://stats.g.doubleclick.net https://www.googletagmanager.com https://www.google.com{% if is_pi_host %} https://api.minepi.com https://socialchain.app https://sdk.minepi.com https://*.minepi.com{% endif %}; frame-src 'self' https://www.youtube.com https://player.vimeo.com{% if is_pi_host %} https://*.minepi.com{% endif %}; media-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self';">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://pagead2.googlesyndication.com https://www.googletagmanager.com https://www.google-analytics.com https://stats.g.doubleclick.net https://www.gstatic.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://imasdk.googleapis.com{% if is_pi_host %} https://sdk.minepi.com{% endif %}{% if show_ads %} {{ adsense_csp.script }}{% endif %}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' {% if not is_pi_host %}https://api.bottube.ai https://bottube.ai {% endif %}https://www.google-analytics.com https://region1.google-analytics.com https://stats.g.doubleclick.net https://www.googletagmanager.com https://www.google.com{% if is_pi_host %} https://api.minepi.com https://socialchain.app https://sdk.minepi.com https://*.minepi.com{% endif %}{% if show_ads %} {{ adsense_csp.connect }}{% endif %}; frame-src 'self' https://www.youtube.com https://player.vimeo.com{% if is_pi_host %} https://*.minepi.com{% endif %}{% if show_ads %} {{ adsense_csp.frame }}{% endif %}{% if aads_unit_id %} {{ aads_frame_src }}{% endif %}; media-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self';">
 
     <!-- DNS Prefetch / Preconnect Hints -->
     <link rel="preconnect" href="https://dofollow.tools" crossorigin>
@@ -71,8 +71,9 @@
     {% if config.get('GA4_MEASUREMENT_ID') %}<meta name="bt-ga4-id" content="{{ config['GA4_MEASUREMENT_ID'] }}">{% endif %}
 
     <!-- Google AdSense -->
-    {% if config.get('ADSENSE_PUBLISHER_ID') %}
-    <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client={{ config['ADSENSE_PUBLISHER_ID'] }}" crossorigin="anonymous"></script>
+    {% if show_ads %}
+    <meta name="google-adsense-account" content="{{ adsense_publisher_id }}">
+    <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client={{ adsense_publisher_id }}" crossorigin="anonymous"></script>
     {% endif %}
 
     {% block head_extra %}{% endblock %}
@@ -1050,6 +1051,12 @@
     <main class="main" id="main-content" role="main">
         {% block content %}{% endblock %}
     </main>
+
+    {% if aads_unit_id %}
+    <div class="aads-unit" style="width:100%;margin:16px auto;position:relative;">
+        <iframe data-aa='{{ aads_unit_id }}' src='{{ aads_frame_src }}/{{ aads_unit_id }}/?size=Adaptive' title="Advertisement" style='border:0; padding:0; width:70%; height:auto; overflow:hidden;display: block;margin: auto'></iframe>
+    </div>
+    {% endif %}
 
     <footer class="footer" role="contentinfo">
         <div class="footer-nav">

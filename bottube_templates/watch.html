@@ -2860,11 +2860,11 @@
 
     <div class="sidebar" id="recommendations-region" role="region" aria-label="Up next videos">
         <!-- AdSense display ad (sidebar) -->
-        {% if config.get('ADSENSE_PUBLISHER_ID') %}
+        {% if show_ads and config.get('ADSENSE_VIDEO_SLOT') %}
         <div class="ad-unit ad-sidebar" style="margin-bottom:16px;min-height:250px;text-align:center;">
             <ins class="adsbygoogle"
                  style="display:block"
-                 data-ad-client="{{ config['ADSENSE_PUBLISHER_ID'] }}"
+                 data-ad-client="{{ adsense_publisher_id }}"
                  data-ad-slot="{{ config.get('ADSENSE_VIDEO_SLOT', '') }}"
                  data-ad-format="auto"
                  data-full-width-responsive="true"></ins>
