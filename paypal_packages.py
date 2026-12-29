@@ -446,6 +446,19 @@ def debit_rtc_from_agent(db, agent_id: int, amount: Decimal, reason: str) -> Dec
     return debit
 
 
+def _mark_order_failed(db, order_id) -> None:
+    """Mark an order failed only while it is still open.
+
+    A slow /capture must not overwrite an order the webhook has already
+    completed or refunded: that would hide a credited payment behind "failed".
+    """
+    db.execute(
+        "UPDATE store_orders SET status = 'failed'"
+        " WHERE id = ? AND status IN ('pending', 'approved')",
+        (order_id,),
+    )
+
+
 def _complete_order(db, order, *, capture_id: str, capture_amount_usd=None):
     """Mark an order completed and credit RTC, idempotently keyed on the PayPal capture id."""
     order_amount = _to_usd(order["amount_usd"])
@@ -467,14 +480,30 @@ def _complete_order(db, order, *, capture_id: str, capture_amount_usd=None):
         if existing:
             return True, "already_completed"
 
-    db.execute(
+    # Compare-and-set: `order` was read by the caller, in /capture before a
+    # network call to PayPal, so its status can be stale. PayPal sends
+    # PAYMENT.CAPTURE.COMPLETED at about the same moment the buyer's browser
+    # returns to /capture, and both handlers used to see "pending" and both
+    # credit. Only the request whose UPDATE moves the row out of an open status
+    # may credit; the loser changes nothing. "failed" is completable because
+    # /capture marks a capture that is not COMPLETED yet as failed, and the
+    # webhook can confirm that same payment later.
+    cur = db.execute(
         """
         UPDATE store_orders
         SET status = 'completed', completed_at = ?, paypal_capture_id = ?
-        WHERE id = ?
+        WHERE id = ? AND status IN ('pending', 'approved', 'failed')
         """,
         (int(time.time()), capture_id, order["id"]),
     )
+    if cur.rowcount != 1:
+        db.rollback()
+        live = db.execute(
+            "SELECT status FROM store_orders WHERE id = ?", (order["id"],)
+        ).fetchone()
+        if live is not None and live["status"] == "completed":
+            return True, "already_completed"
+        return False, "order_not_completable"
 
     if order["agent_id"]:
         credit_rtc_to_agent(
@@ -499,6 +528,10 @@ def _complete_order(db, order, *, capture_id: str, capture_amount_usd=None):
     return True, "completed"
 
 
+# Attempts for the refund compare-and-set before giving up with "refund_conflict".
+_REFUND_CAS_ATTEMPTS = 3
+
+
 def _refund_order(
     db,
     order,
@@ -507,7 +540,35 @@ def _refund_order(
     refund_amount_usd: Decimal,
     note: str = "",
 ):
-    """Apply a (possibly partial) refund to an order, debiting RTC proportionally and idempotent on refund_id."""
+    """Apply a (possibly partial) refund to an order, debiting RTC proportionally and idempotent on refund_id.
+
+    The refunded total is updated with a compare-and-set on the value that was
+    read, so two partial refunds handled at the same time cannot overwrite each
+    other's total. The loser re-reads the order and tries again.
+    """
+    requested_refund_usd = refund_amount_usd
+    for _attempt in range(_REFUND_CAS_ATTEMPTS):
+        done, result = _refund_order_once(
+            db,
+            order["id"],
+            refund_id=refund_id,
+            refund_amount_usd=requested_refund_usd,
+            note=note,
+        )
+        if done:
+            return result
+    return False, "refund_conflict"
+
+
+def _refund_order_once(db, order_id, *, refund_id: str, refund_amount_usd: Decimal, note: str):
+    """One refund attempt against the live order row.
+
+    Returns (done, (ok, reason)). done is False only when another request
+    changed the order between our read and our write.
+    """
+    order = db.execute("SELECT * FROM store_orders WHERE id = ?", (order_id,)).fetchone()
+    if order is None:
+        return True, (False, "order_not_found")
     if refund_id:
         existing = db.execute(
             """
@@ -517,14 +578,14 @@ def _refund_order(
             (refund_id,),
         ).fetchone()
         if existing:
-            return True, "already_refunded"
+            return True, (True, "already_refunded")
 
     order_amount = _to_usd(order["amount_usd"])
     already_refunded = _to_usd(order["refund_amount_usd"] or 0)
     remaining = max(Decimal("0.00"), order_amount - already_refunded)
     refund_amount_usd = min(refund_amount_usd, remaining)
     if refund_amount_usd <= 0:
-        return True, "already_refunded"
+        return True, (True, "already_refunded")
 
     rtc_total = _to_rtc(order["rtc_amount"])
     rtc_refund = (
@@ -533,14 +594,25 @@ def _refund_order(
     new_refunded_total = already_refunded + refund_amount_usd
     new_status = "refunded" if new_refunded_total >= order_amount else "partially_refunded"
 
-    db.execute(
+    cur = db.execute(
         """
         UPDATE store_orders
         SET status = ?, refund_amount_usd = ?, refunded_at = ?
-        WHERE id = ?
+        WHERE id = ? AND status = ?
+          AND ABS(COALESCE(refund_amount_usd, 0) - ?) < 0.005
         """,
-        (new_status, float(new_refunded_total), int(time.time()), order["id"]),
+        (
+            new_status,
+            float(new_refunded_total),
+            int(time.time()),
+            order["id"],
+            order["status"],
+            float(already_refunded),
+        ),
     )
+    if cur.rowcount != 1:
+        db.rollback()
+        return False, (False, "refund_conflict")
 
     if order["agent_id"] and rtc_refund > 0:
         reversed_rtc = debit_rtc_from_agent(
@@ -586,7 +658,7 @@ def _refund_order(
         note=note or "paypal_refund",
     )
     db.commit()
-    return True, new_status
+    return True, (True, new_status)
 
 
 def verify_paypal_webhook_signature(headers, event: dict) -> tuple[bool, str]:
@@ -777,7 +849,7 @@ def capture_payment():
     try:
         capture_result = capture_paypal_order(paypal_order_id)
         if capture_result.get("status") != "COMPLETED":
-            db.execute("UPDATE store_orders SET status = 'failed' WHERE id = ?", (row["id"],))
+            _mark_order_failed(db, row["id"])
             db.commit()
             return redirect(f"{BASE_URL}/store?error=payment_failed")
 
@@ -789,7 +861,7 @@ def capture_payment():
             capture_amount_usd=capture_amount,
         )
         if not ok:
-            db.execute("UPDATE store_orders SET status = 'failed' WHERE id = ?", (row["id"],))
+            _mark_order_failed(db, row["id"])
             db.commit()
             return redirect(f"{BASE_URL}/store?error={reason}")
 
