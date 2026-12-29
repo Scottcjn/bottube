@@ -1347,6 +1347,43 @@ def _image_screening_status():
         return {"error": str(e), "uploads_possible": False}
 
 
+# Pi payment identifiers and transaction ids are plain tokens. Anything else is
+# refused before it is used: the payment id goes into the Pi API URL path AND is
+# our own primary key, so the two uses must always mean the same payment. A value
+# with URL syntax in it ("#", "?", "/", "%", "..") would be read one way by the
+# HTTP request and another way by the database.
+_PI_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def _is_pi_id(value) -> bool:
+    """True for a well-formed Pi payment id or transaction id."""
+    return isinstance(value, str) and _PI_ID_RE.fullmatch(value) is not None
+
+
+def _payment_identity_error(p: dict, payment_id: str):
+    """The record Pi returned must be the payment that was asked for. Pi sends its
+    own id as ``identifier``; a record without one is not held against the payment
+    (same rule as _payment_state_error). Returns an error string or None."""
+    identifier = p.get("identifier")
+    if identifier not in (None, "") and identifier != payment_id:
+        return "Pi returned a different payment than the one requested"
+    return None
+
+
+def _txid_used_by_other_payment(conn, pi_txid: str, payment_id: str) -> bool:
+    """True when a transaction Pi reports for this payment has already settled a
+    DIFFERENT local payment. One Pi transaction pays for exactly one payment.
+    Only Pi's own txid is checked, and only against completed rows, so a txid a
+    browser merely claimed on an unfinished payment can never block someone else."""
+    if not pi_txid:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM pi_payments WHERE txid=? AND payment_id<>? AND status='completed' LIMIT 1",
+        (pi_txid, payment_id),
+    ).fetchone()
+    return row is not None
+
+
 def _optional_str_field(data, name):
     """Return ``data[name]`` stripped, ``""`` if absent/null, or ``None`` if it is not a string."""
     value = data.get(name)
@@ -1372,9 +1409,14 @@ def pi_approve():
         return jsonify({"error": "payment_id must be a string"}), 400
     if not payment_id:
         return jsonify({"error": "payment_id required"}), 400
+    if not _is_pi_id(payment_id):
+        return jsonify({"error": "payment_id is not a valid Pi payment id"}), 400
     p, err = _pi_lookup_or_error(payment_id)
     if err:
         return err
+    identity_error = _payment_identity_error(p, payment_id)
+    if identity_error:
+        return jsonify({"error": f"refusing to approve: {identity_error}"}), 400
     state_error = _payment_state_error(p)
     if state_error:
         return jsonify({"error": f"refusing to approve: {state_error}"}), 400
@@ -1450,10 +1492,17 @@ def pi_complete():
         return jsonify({"error": "payment_id and txid must be strings"}), 400
     if not payment_id or not txid:
         return jsonify({"error": "payment_id and txid required"}), 400
+    if not _is_pi_id(payment_id):
+        return jsonify({"error": "payment_id is not a valid Pi payment id"}), 400
+    if not _is_pi_id(txid):
+        return jsonify({"error": "txid is not a valid Pi transaction id"}), 400
 
     p, err = _pi_lookup_or_error(payment_id)
     if err:
         return err
+    identity_error = _payment_identity_error(p, payment_id)
+    if identity_error:
+        return jsonify({"error": f"refusing to complete: {identity_error}"}), 400
     # H2 fix: complete verifies the amount PINNED AT APPROVE (stored amount_pi),
     # never a live recompute — a Pi/USD rate move between approve and complete can
     # therefore never strand an already-paid transaction. The metadata-duration
@@ -1516,6 +1565,9 @@ def pi_complete():
                     return jsonify({"error": "could not resolve Pi account (missing uid)"}), 400
                 fulfillable = False
                 unfulfilled_reason = "could not resolve the Pi account"
+        if _txid_used_by_other_payment(conn, pi_txid, payment_id):
+            return jsonify({"error": "refusing to complete: this Pi transaction "
+                                     "already settled another payment"}), 409
         now = time.time()
         conn.execute(
             "INSERT OR IGNORE INTO pi_payments "
@@ -1680,9 +1732,13 @@ def pi_regen():
     and model). Idempotency: one payment = at most one successful render OR one
     outstanding credit, so a credit can be consumed only once."""
     data = request.get_json(silent=True) or {}
-    payment_id = (data.get("payment_id") or "").strip()
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON body must be an object"}), 400
+    payment_id = _optional_str_field(data, "payment_id")
     if not payment_id:
         return jsonify({"error": "payment_id required"}), 400
+    if not _is_pi_id(payment_id):
+        return jsonify({"error": "payment_id is not a valid Pi payment id"}), 400
 
     conn = _conn()
     try:
