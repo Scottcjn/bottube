@@ -65,8 +65,8 @@ def test_oembed_rejects_off_domain_watch_url(client):
         base_url="https://bottube.ai",
     )
 
-    assert response.status_code == 404
-    assert response.get_json() == {"error": "Invalid URL"}
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Invalid or missing url"}
 
 
 def test_oembed_rejects_spoofed_bottube_host_suffix(client):
@@ -77,5 +77,5 @@ def test_oembed_rejects_spoofed_bottube_host_suffix(client):
         base_url="https://bottube.ai",
     )
 
-    assert response.status_code == 404
-    assert response.get_json() == {"error": "Invalid URL"}
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Invalid or missing url"}
