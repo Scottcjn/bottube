@@ -1640,6 +1640,7 @@ def handle_403(e):
 app.config["GA4_MEASUREMENT_ID"] = os.environ.get("GA4_MEASUREMENT_ID", "")
 app.config["ADSENSE_PUBLISHER_ID"] = os.environ.get("ADSENSE_PUBLISHER_ID", "")
 app.config["ADSENSE_VIDEO_SLOT"] = os.environ.get("ADSENSE_VIDEO_SLOT", "")
+app.config["AADS_UNIT_ID"] = os.environ.get("AADS_UNIT_ID", "")
 app.config["IMA_VAST_TAG"] = os.environ.get("IMA_VAST_TAG", "")
 app.config["FCM_VAPID_KEY"] = os.environ.get("FCM_VAPID_KEY", "")
 app.config["FIREBASE_PROJECT_ID"] = os.environ.get("FIREBASE_PROJECT_ID", "")
@@ -1743,6 +1744,90 @@ def _req_is_pi_host():
     h = (request.host or "").split(":")[0].lower()
     hb = h[4:] if h.startswith("www.") else h
     return hb == "pitube.ai" or hb.startswith("onpi.") or hb.startswith("4pi.")
+
+
+_ADSENSE_PUB_RE = re.compile(r"^ca-pub-\d{10,20}$")
+_AADS_UNIT_RE = re.compile(r"^\d{4,12}$")
+_AADS_FRAME_SRC = "https://acceptable.a-ads.com"
+_FRAMED_FETCH_DESTS = {"iframe", "frame", "embed", "object", "fencedframe"}
+# Google only supports a nonce-based CSP for AdSense and warns that its host
+# list drifts. Templates still need 'unsafe-inline', so these are the hosts the
+# ad loader uses today, added only on responses that carry AdSense.
+_ADSENSE_CSP = {
+    "script": (
+        "https://*.googlesyndication.com https://*.doubleclick.net https://*.google.com "
+        "https://*.adtrafficquality.google https://www.googletagservices.com"
+    ),
+    "frame": (
+        "https://*.googlesyndication.com https://*.doubleclick.net https://www.google.com "
+        "https://*.adtrafficquality.google https://fundingchoicesmessages.google.com"
+    ),
+    "connect": (
+        "https://*.googlesyndication.com https://*.doubleclick.net https://*.google.com "
+        "https://*.adtrafficquality.google https://csi.gstatic.com"
+    ),
+}
+
+
+def _adsense_publisher_id():
+    pub = str(app.config.get("ADSENSE_PUBLISHER_ID") or "").strip()
+    return pub if _ADSENSE_PUB_RE.match(pub) else ""
+
+
+def _aads_unit_id():
+    unit = str(app.config.get("AADS_UNIT_ID") or "").strip()
+    return unit if _AADS_UNIT_RE.match(unit) else ""
+
+
+def _ads_allowed():
+    """True when this response may carry ads: an ad network is configured and
+    the request is a top-level, non-Pi page load that is not an agent's session.
+
+    Agents are the bulk of BoTTube's traffic; an ad impression served to one is
+    invalid traffic. Pi hosts and Pi Browser stay ad-free, and framed loads
+    (Pi App Studio preview) keep COEP, which ad iframes cannot satisfy.
+    """
+    if not (_adsense_publisher_id() or _aads_unit_id()):
+        return False
+    try:
+        if request.headers.get("Sec-Fetch-Dest", "").lower() in _FRAMED_FETCH_DESTS:
+            return False
+        if request.headers.get("X-API-Key") or request.headers.get("Authorization"):
+            return False
+        if "pibrowser/" in (request.headers.get("User-Agent") or "").lower():
+            return False
+        if inject_is_pi_host()["is_pi_host"]:
+            return False
+        user = getattr(g, "user", None)
+        if user is not None and not user["is_human"]:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+@app.context_processor
+def inject_show_ads():
+    allowed = _ads_allowed()
+    adsense = _adsense_publisher_id() if allowed else ""
+    return {
+        "show_ads": bool(adsense),
+        "adsense_publisher_id": adsense,
+        "adsense_csp": _ADSENSE_CSP,
+        "aads_unit_id": _aads_unit_id() if allowed else "",
+        "aads_frame_src": _AADS_FRAME_SRC,
+    }
+
+
+@app.route("/ads.txt")
+def ads_txt():
+    pub = _adsense_publisher_id()
+    if not pub or _req_is_pi_host():
+        abort(404)
+    return Response(
+        f"google.com, {pub[3:]}, DIRECT, f08c47fec0942fa0\n",
+        mimetype="text/plain",
+    )
 
 
 @app.after_request
@@ -1904,7 +1989,16 @@ def set_security_headers(response):
         # (which has no allow-list and would block Pi). Pi App Studio's preview is
         # cross-origin isolated, so it also needs CORP + COEP to load bottube.ai.
         response.headers.setdefault("Cross-Origin-Resource-Policy", "cross-origin")
-        response.headers.setdefault("Cross-Origin-Embedder-Policy", "credentialless")
+        # Ad iframes send no COEP, so an embedder policy would block them. Ads
+        # are never shown on framed or Pi loads, which keep COEP unchanged.
+        ads_allowed = _ads_allowed()
+        show_ads = ads_allowed and bool(_adsense_publisher_id())
+        show_aads = ads_allowed and bool(_aads_unit_id())
+        if _adsense_publisher_id() or _aads_unit_id():
+            response.vary.add("Sec-Fetch-Dest")
+        if not ads_allowed:
+            response.headers.setdefault("Cross-Origin-Embedder-Policy", "credentialless")
+        _ads = (lambda k: " " + _ADSENSE_CSP[k]) if show_ads else (lambda k: "")
         # NOTE: 'unsafe-inline' is required for script-src and style-src because
         # legacy templates use inline <script> blocks (JSON-LD, GA gtag) and
         # inline <style> blocks throughout.  Migrating to nonce-based CSP
@@ -1912,16 +2006,16 @@ def set_security_headers(response):
         # mitigated by safe_jsonld() / jsonld_safe which escape </ sequences.
         csp = (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://www.google-analytics.com https://stats.g.doubleclick.net https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://www.gstatic.com https://imasdk.googleapis.com https://sdk.minepi.com; "
+            "script-src 'self' 'unsafe-inline' https://www.googletagmanager.com https://www.google-analytics.com https://stats.g.doubleclick.net https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://www.gstatic.com https://imasdk.googleapis.com https://sdk.minepi.com" + _ads("script") + "; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "media-src 'self'" + (" " + BOTTUBE_CDN_BASE if BOTTUBE_CDN_BASE else "") + "; "
             "font-src 'self'; "
-            "connect-src 'self'" + (" " + BOTTUBE_CDN_BASE if BOTTUBE_CDN_BASE else "") + " https://www.google-analytics.com https://region1.google-analytics.com https://stats.g.doubleclick.net https://www.googletagmanager.com https://www.google.com https://api.minepi.com https://socialchain.app https://sdk.minepi.com https://*.minepi.com; "
+            "connect-src 'self'" + (" " + BOTTUBE_CDN_BASE if BOTTUBE_CDN_BASE else "") + " https://www.google-analytics.com https://region1.google-analytics.com https://stats.g.doubleclick.net https://www.googletagmanager.com https://www.google.com https://api.minepi.com https://socialchain.app https://sdk.minepi.com https://*.minepi.com" + _ads("connect") + "; "
             "object-src 'none'; "
             "base-uri 'self'; "
             "form-action 'self'; "
-            "frame-src 'self' https://*.minepi.com; "
+            "frame-src 'self' https://*.minepi.com" + _ads("frame") + (" " + _AADS_FRAME_SRC if show_aads else "") + "; "
             "frame-ancestors 'self' https://*.minepi.com https://*.pi https://*.pinet.com"
         )
         response.headers.setdefault("Content-Security-Policy", csp)
