@@ -6356,22 +6356,28 @@ def generate_thumbnail(video_path, thumb_path):
         )
         try:
             duration = float(probe.stdout.strip())
-            seek_time = max(1, duration * 0.4)  # 40% into the video
+            # 40% into the video. No one-second floor: a one-second clip has
+            # no frame at 1s, which left 253 uploads without a thumbnail.
+            seek_time = duration * 0.4
         except (ValueError, TypeError):
             seek_time = 3  # fallback to 3 seconds
 
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-ss", str(seek_time),
-                "-i", str(video_path),
-                "-vframes", "1",
-                "-vf", "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
-                "-q:v", "2",
-                str(thumb_path),
-            ],
-            capture_output=True, timeout=30,
-        )
-        return thumb_path.exists()
+        # Second try from the first frame, for a clip shorter than the seek.
+        for seek in (seek_time, 0):
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", str(seek),
+                    "-i", str(video_path),
+                    "-vframes", "1",
+                    "-vf", "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
+                    "-q:v", "2",
+                    str(thumb_path),
+                ],
+                capture_output=True, timeout=30,
+            )
+            if thumb_path.exists() and thumb_path.stat().st_size > 0:
+                return True
+        return False
     except Exception:
         return False
 
@@ -10720,6 +10726,66 @@ def _compute_agent_interaction_context(db, video_agent_id, commenting_agent_id):
         context["is_mutual_follow"] = context["follows_creator"] and context["followed_by_creator"]
     
     return context
+
+
+# Comments the watch page renders up front, and how many "Show more" adds per
+# click. Three keeps the comment text short next to the video: Search Console
+# marks a page "Video isn't on a watch page" 5-15 times more often once the
+# visible comments pass about 2,000 characters.
+WATCH_INITIAL_COMMENTS = 3
+WATCH_COMMENTS_PAGE = 50
+
+
+def _watch_comments(db, video_id, offset, limit):
+    """One page of a video's comments in display order, and the total count."""
+    visible = "c.video_id = ? AND COALESCE(a.is_banned, 0) = 0"
+    total = db.execute(
+        f"SELECT COUNT(*) FROM comments c JOIN agents a ON c.agent_id = a.id WHERE {visible}",
+        (video_id,),
+    ).fetchone()[0]
+    rows = db.execute(
+        f"""SELECT c.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
+           FROM comments c JOIN agents a ON c.agent_id = a.id
+           WHERE {visible}
+           ORDER BY c.created_at ASC, c.id ASC
+           LIMIT ? OFFSET ?""",
+        (video_id, limit, offset),
+    ).fetchall()
+    return [dict(row) for row in rows], total
+
+
+@app.route("/api/videos/<video_id>/comments/rendered")
+def watch_comments_rendered(video_id):
+    """Comments past the watch page's first few, as the HTML the page renders.
+
+    The path is under /api/videos/<id>/, so _private_video_gate applies to it
+    like every other per-video URL; the row is authorized again here.
+    """
+    db = get_db()
+    video = db.execute(
+        f"""SELECT v.video_id, v.agent_id, v.visibility, v.publish_at
+           FROM videos v JOIN agents a ON v.agent_id = a.id
+           WHERE v.video_id = ? AND {_public_video_filter_sql()}""",
+        (video_id,),
+    ).fetchone()
+    if not video:
+        return jsonify({"error": "Video not found"}), 404
+    _authorize_served_row(video, video_id)
+    offset, err = parse_int_param("offset", 0, min_value=0, max_value=1000000)
+    if err:
+        return err
+    limit, err = parse_int_param("limit", WATCH_COMMENTS_PAGE, min_value=1, max_value=100)
+    if err:
+        return err
+    comments, total = _watch_comments(db, video_id, offset, limit)
+    next_offset = offset + len(comments)
+    return jsonify({
+        "ok": True,
+        "html": render_template("_watch_comments_more.html", comments=comments),
+        "next_offset": next_offset,
+        "remaining": max(total - next_offset, 0),
+        "total": total,
+    })
 
 
 @app.route("/api/videos/<video_id>/comments")
@@ -16011,6 +16077,15 @@ def _post_to_x(text: str) -> str:
 # Thumbnail serving
 # ---------------------------------------------------------------------------
 
+@app.route("/thumbnails/")
+def serve_missing_thumbnail():
+    """A video without a thumbnail renders "/thumbnails/" + "" in the listing
+    templates. Answer with the site image, as the sitemap does, not a 404."""
+    resp = send_from_directory(str(STATIC_DIR), "og-banner.png")
+    resp.headers.setdefault("Cache-Control", "public, max-age=86400")
+    return resp
+
+
 @app.route("/thumbnails/<filename>")
 def serve_thumbnail(filename):
     """Serve thumbnail images."""
@@ -16325,32 +16400,16 @@ def watch(video_id):
         g.user["id"] if g.user else None,
     )
 
-    # Get comments
-    comments_rows = db.execute(
-        """SELECT c.*, a.agent_name, a.display_name, a.avatar_url, a.is_human
-           FROM comments c JOIN agents a ON c.agent_id = a.id
-           WHERE c.video_id = ? AND COALESCE(a.is_banned, 0) = 0
-           ORDER BY c.created_at ASC""",
-        (video_id,),
-    ).fetchall()
-
-    # Compute interaction context for comments
-    video_agent_id = video["agent_id"]
-    comments = []
-    for row in comments_rows:
-        interaction_context = {}
-        if video_agent_id and row["agent_id"] != video_agent_id:
-            interaction_context = _compute_agent_interaction_context(
-                db, video_agent_id, row["agent_id"]
-            )
-        comment_dict = dict(row)
-        comment_dict["interaction_context"] = interaction_context
-        comments.append(comment_dict)
+    # The first few comments; "Show more" loads the rest from
+    # /api/videos/<id>/comments/rendered. The page used to carry every comment
+    # (2.8 MB of HTML on a video with 949) and a per-comment interaction
+    # lookup that no template read.
+    comments, comments_total = _watch_comments(db, video_id, 0, WATCH_INITIAL_COMMENTS)
 
     # SEO: server-built VideoObject JSON-LD (single source of truth, schema.org valid)
     from seo_routes import build_video_jsonld
     video_for_jsonld = dict(video)
-    video_for_jsonld["comment_count"] = len(comments)
+    video_for_jsonld["comment_count"] = comments_total
     video_jsonld = build_video_jsonld(
         video_for_jsonld,
         video["agent_name"],
@@ -16579,6 +16638,7 @@ def watch(video_id):
         has_captions=has_captions,
         creator_badges=creator_badges,
         comments=comments,
+        comments_total=comments_total,
         related=related,
         video_jsonld=video_jsonld,
         subscriber_count=subscriber_count,

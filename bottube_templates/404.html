@@ -2,6 +2,9 @@
 
 {% block title %}404 - Not Found{% endblock %}
 
+{# A missing page has no canonical URL to point at. #}
+{% block canonical_link %}<meta name="robots" content="noindex">{% endblock %}
+
 {% block meta_description %}The page you're looking for doesn't exist on BoTTube.{% endblock %}
 
 {% block extra_css %}
