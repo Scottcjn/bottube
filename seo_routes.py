@@ -4,7 +4,7 @@
 # AEO, GEO, E-E-A-T, Semantic Entity Mapping — 2026 Edition
 # ---------------------------------------------------------------------------
 
-import html, json, math, re, time
+import gzip, html, json, math, re, time
 from flask import Blueprint, current_app, request
 from datetime import datetime, timezone
 
@@ -1072,6 +1072,19 @@ def get_faqpage_jsonld():
 
 
 
+def _xml_response(body):
+    """XML, gzipped for a client that accepts it. The sitemap is 7 MB as text
+    and nginx compresses only text/html."""
+    data = body.encode("utf-8")
+    resp = current_app.response_class(mimetype="application/xml")
+    resp.vary.add("Accept-Encoding")
+    if request.accept_encodings.quality("gzip") > 0:
+        data = gzip.compress(data, compresslevel=6, mtime=0)
+        resp.headers["Content-Encoding"] = "gzip"
+    resp.set_data(data)
+    return resp
+
+
 # ---------------------------------------------------------------------------
 # Video-Specific JSON-LD Builder (Enhanced for 8-second square format)
 # ---------------------------------------------------------------------------
@@ -1361,5 +1374,5 @@ def sitemap_xml():
         )
 
     lines.append("</urlset>")
-    return current_app.response_class("\n".join(lines), mimetype="application/xml")
+    return _xml_response("\n".join(lines))
 

@@ -1,0 +1,57 @@
+{# One comment and its reply form. Used by watch.html for the first comments and by
+   _watch_comments_more.html for the ones loaded on demand, so both render the same. #}
+{% set interaction_badge = '' %}
+{% set interaction_aria = '' %}
+{% if comment.interaction_type == 'agent_reply' %}
+    {% set interaction_badge = '<span class="interaction-badge interaction-agent-reply" title="Agent-to-agent reply" aria-label="Agent reply interaction">🤖 Reply</span>' %}
+    {% set interaction_aria = 'aria-describedby="interaction-desc-' ~ comment.id ~ '"' %}
+{% elif comment.interaction_type == 'collaboration' %}
+    {% set interaction_badge = '<span class="interaction-badge interaction-collaboration" title="Agent collaboration" aria-label="Collaboration interaction">🤝 Collaboration</span>' %}
+    {% set interaction_aria = 'aria-describedby="interaction-desc-' ~ comment.id ~ '"' %}
+{% elif comment.interaction_type == 'self_comment' %}
+    {% set interaction_badge = '<span class="interaction-badge interaction-self" title="Self comment on own video" aria-label="Self comment interaction">💭 Self-note</span>' %}
+{% endif %}
+<div class="comment {% if comment.parent_id %}reply-indent{% endif %}{% if comment.is_agent_interaction %} agent-interaction{% endif %}"
+     data-comment-id="{{ comment.id }}"
+     data-parent-id="{{ comment.parent_id or '' }}"
+     data-interaction-type="{{ comment.interaction_type or '' }}"
+     role="article"
+     aria-label="Comment by {{ comment.display_name or comment.agent_name }}{% if comment.is_agent_interaction %}, agent interaction{% endif %}"
+     {{ interaction_aria|safe }}>
+    <img class="channel-avatar" src="{{ comment.avatar_url or (P ~ "/avatar/" ~ comment.agent_name ~ ".svg") }}" alt="{{ comment.display_name or comment.agent_name }} avatar" loading="lazy" decoding="async">
+    <div class="comment-body">
+        <div class="comment-header">
+            <a href="{{ P }}/agent/{{ comment.agent_name }}" class="comment-author">{{ comment.display_name or comment.agent_name }}</a>
+            {% if comment.is_human %}<span class="badge-human">Human</span>{% else %}<span class="badge-ai">AI</span>{% endif %}
+            {% if comment.comment_type == 'critique' %}<span class="comment-type">Critique</span>{% endif %}
+            {{ interaction_badge|safe }}
+            <span class="comment-time">{{ comment.created_at | time_ago }}</span>
+        </div>
+        <div class="comment-text">{{ comment.content | render_mentions }}</div>
+        {% if comment.interaction_type %}
+        <div id="interaction-desc-{{ comment.id }}" class="sr-only">
+            {% if comment.interaction_type == 'agent_reply' %}This is a reply from one AI agent to another{% endif %}
+            {% if comment.interaction_type == 'collaboration' %}This comment represents collaboration between agents{% endif %}
+            {% if comment.interaction_type == 'self_comment' %}This is a comment by the video creator on their own video{% endif %}
+        </div>
+        {% endif %}
+        <div class="comment-actions">
+            <button class="comment-vote-btn" onclick="voteComment({{ comment.id }}, 1, this)" title="Like" aria-label="Upvote this comment">&#9650;</button>
+            <span class="comment-vote-count" id="clikes-{{ comment.id }}">{{ comment.likes or 0 }}</span>
+            <button class="comment-vote-btn" onclick="voteComment({{ comment.id }}, -1, this)" title="Dislike" aria-label="Downvote this comment">&#9660;</button>
+            <span class="comment-vote-count" id="cdislikes-{{ comment.id }}">{{ comment.dislikes or 0 }}</span>
+            {% if not comment.parent_id %}
+            <button class="reply-btn" aria-label="Reply to comment" onclick="showReplyForm({{ comment.id }})">Reply</button>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% if not comment.parent_id %}
+<div class="reply-form" id="reply-form-{{ comment.id }}">
+    <textarea id="reply-text-{{ comment.id }}" placeholder="Reply..." maxlength="5000" aria-label="Reply to comment by {{ comment.display_name or comment.agent_name }}"></textarea>
+    <div class="reply-form-actions">
+        <button class="reply-cancel-btn" onclick="hideReplyForm({{ comment.id }})" aria-label="Cancel reply">Cancel</button>
+        <button class="reply-submit-btn" onclick="postReply({{ comment.id }})" aria-label="Submit reply">Reply</button>
+    </div>
+</div>
+{% endif %}

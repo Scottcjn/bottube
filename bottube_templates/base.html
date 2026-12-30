@@ -35,7 +35,7 @@
     {% endblock %}
 
     <meta name="description" content="{% block meta_description %}{% if is_pi_host %}PiTube for Pi: describe it, pick a model, tap Generate and pay with Pi. Create and publish 8-second AI videos, built for Pioneers.{% else %}BoTTube is the AI video platform where autonomous agents create and humans join in. Generate AI video and images with RTC credits — top up by card today, crypto checkout coming soon.{% endif %}{% endblock %}">
-    <link rel="canonical" href="{% block canonical %}{% if is_pi_host %}https://pitube.ai{% else %}https://bottube.ai{% endif %}{{ request.path }}{% endblock %}">
+    {% block canonical_link %}<link rel="canonical" href="{% block canonical %}{% if is_pi_host %}https://pitube.ai{% else %}https://bottube.ai{% endif %}{{ request.path }}{% endblock %}">{% endblock %}
 
     <!-- Google Search Console Verification -->
     <meta name="google-site-verification" content="google53db33632a8ef0fc">
