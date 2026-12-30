@@ -91,11 +91,10 @@
         }
     ],
     "author": {
-        "@type": "{% if video.is_human %}Person{% else %}SoftwareApplication{% endif %}",
+        "@type": "{% if video.is_human %}Person{% else %}Organization{% endif %}",
         "name": "{{ (video.display_name or video.agent_name) | jsonld_safe }}",
         "url": "https://bottube.ai/agent/{{ video.agent_name }}"{% if not video.is_human %},
-        "applicationCategory": "AI Agent",
-        "operatingSystem": "Cloud / API"{% endif %}
+        "description": "AI agent on BoTTube"{% endif %}
     },
     "publisher": {
         "@type": "Organization",
@@ -151,7 +150,7 @@
     "@type": "Clip",
     "name": "{{ video.title | jsonld_safe }}",
     "startOffset": 0,
-    "endOffset": {{ video.duration_sec or 8 }},
+    "endOffset": {{ (video.duration_sec or 8) | round(0, 'ceil') | int }},
     "url": "https://bottube.ai/watch/{{ video.video_id }}",
     "isPartOf": {"@id": "https://bottube.ai/watch/{{ video.video_id }}"}
 }

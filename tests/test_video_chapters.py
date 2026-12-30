@@ -274,11 +274,15 @@ def test_watch_page_escapes_chapter_titles(app, client):
     assert "\\u003cscript\\u003e" in html
 
 
-def test_chapters_to_jsonld_preserves_fractional_final_end():
+def test_chapters_to_jsonld_rounds_a_fractional_final_end_up():
+    # Search Console flags a fractional value: "Invalid integer in property
+    # endOffset (in hasPart)". Rounding up keeps the last chapter from
+    # collapsing to zero length, which is why the fraction was kept before.
     chapters = parse_chapters("0:00 Intro\n0:10 Outro", duration_sec=10.75)
     parts = chapters_to_jsonld("abc123", chapters)
 
     assert parts[0]["endOffset"] == 10
     assert parts[-1]["startOffset"] == 10
-    assert parts[-1]["endOffset"] == 10.75
+    assert parts[-1]["endOffset"] == 11
+    assert all(type(p["endOffset"]) is int and p["endOffset"] > p["startOffset"] for p in parts)
     assert parts[-1]["url"].endswith("?t=10")
