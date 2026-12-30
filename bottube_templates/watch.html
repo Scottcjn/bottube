@@ -2861,6 +2861,7 @@
     <div class="sidebar" id="recommendations-region" role="region" aria-label="Up next videos">
         <!-- AdSense display ad (sidebar) -->
         {% if show_ads and config.get('ADSENSE_VIDEO_SLOT') %}
+        <style>.ad-sidebar:has(ins.adsbygoogle[data-ad-status="unfilled"]){display:none;}</style>
         <div class="ad-unit ad-sidebar" style="margin-bottom:16px;min-height:250px;text-align:center;">
             <ins class="adsbygoogle"
                  style="display:block"
