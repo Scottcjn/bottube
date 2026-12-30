@@ -25,6 +25,7 @@ and never stored. Nothing here touches rewards, tips, wallets or auth.
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from pathlib import Path
@@ -162,12 +163,18 @@ def chapters_to_jsonld(video_id: str, chapters: list[dict], base_url: str = "htt
         end_sec = ch.get("end_sec")
         if end_sec is None:
             continue
+        # Google rejects a fractional endOffset ("Invalid integer"). Round up,
+        # so a last chapter that starts in the final second keeps a length.
+        start = int(ch["start_sec"])
+        end = math.ceil(end_sec)
+        if end <= start:
+            continue
         parts.append({
             "@type": "Clip",
             "name": ch["title"],
-            "startOffset": int(ch["start_sec"]),
-            "endOffset": end_sec,
-            "url": f"{watch_url}?t={int(ch['start_sec'])}",
+            "startOffset": start,
+            "endOffset": end,
+            "url": f"{watch_url}?t={start}",
         })
     return parts
 
