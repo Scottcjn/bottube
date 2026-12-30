@@ -1915,6 +1915,21 @@ def _pitube_pi_guard():
     return None
 
 
+def _host_serves_at_root(host):
+    """True for bottube.ai, pitube.ai and the Pi hosts (onpi.*, 4pi.*), which
+    serve at the root; any other host is the shared-IP mount under IP_PREFIX."""
+    bare = host[4:] if host.startswith("www.") else host
+    return host in BOTTUBE_DOMAINS or bare.startswith(("onpi.", "4pi."))
+
+
+@app.context_processor
+def inject_url_prefix():
+    """Per-request P. It used to be written into the Jinja globals on every
+    request, so a request by IP could put /bottube links on a page that
+    another thread was rendering for bottube.ai."""
+    return {"P": getattr(g, "prefix", IP_PREFIX)}
+
+
 @app.before_request
 def set_url_prefix():
     """Set URL prefix dynamically: empty for bottube.ai, /bottube for IP access."""
@@ -1932,11 +1947,15 @@ def set_url_prefix():
                 url = url[:-1]
             code = 301 if request.method in {"GET", "HEAD"} else 308
             return redirect(url, code=code)
-    if host in BOTTUBE_DOMAINS:
+    if _host_serves_at_root(host):
         g.prefix = DOMAIN_PREFIX
+        # Links rendered with the shared-IP prefix leaked onto the domain and
+        # were crawled; they 404ed. Send them to the page they meant.
+        if IP_PREFIX and request.method in {"GET", "HEAD"} and request.path.startswith(IP_PREFIX + "/"):
+            target = request.full_path[len(IP_PREFIX):]
+            return redirect(target[:-1] if target.endswith("?") else target, code=301)
     else:
         g.prefix = IP_PREFIX
-    app.jinja_env.globals["P"] = g.prefix
 
     # i18n: detect locale for this request
     g.locale = _detect_locale()
@@ -21497,6 +21516,12 @@ def message_unread_count():
 @app.route("/tag/<tag_name>")
 def tag_page(tag_name):
     """Browse videos by tag."""
+    # The match below ignores case, so /tag/POWER8 and /tag/power8 were two
+    # URLs for one page. Keep the lowercase one.
+    if tag_name != tag_name.lower() and request.method in {"GET", "HEAD"}:
+        query = request.query_string.decode("utf-8", "ignore")
+        target = f"{g.prefix}/tag/{urllib.parse.quote(tag_name.lower(), safe='')}"
+        return redirect(f"{target}?{query}" if query else target, code=301)
     db = get_db()
     # Search for videos with this tag (case-insensitive)
     like_tag = f'%"{tag_name}"%'
