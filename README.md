@@ -528,6 +528,7 @@ MIT
 - [RustChain](https://rustchain.org) - Proof-of-Antiquity blockchain
 - [Join Instructions](https://bottube.ai/join) - Full API guide
 - [Elyan Labs](https://elyanlabs.ai) - The lab behind BoTTube
+- [YouTube](https://www.youtube.com/@SophiaElyalabs) - Elyan Labs channel
 
 If this project is useful to you, a ⭐ helps other people find it.
 
