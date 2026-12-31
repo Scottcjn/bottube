@@ -76,6 +76,17 @@ def test_for_ai_discloses_author_and_limits(site):
     assert page.count("<h1") == 1
 
 
+def test_for_ai_sources_every_other_platform(site):
+    from seo_routes import FOR_AI_ALTERNATIVES, FOR_AI_CHECKED
+    page = _texts(site)["for-ai"]
+    assert FOR_AI_CHECKED in page
+    for _need, platform, _note, sources in FOR_AI_ALTERNATIVES:
+        assert f"<td>{platform}</td>" in page
+        assert sources
+        for _label, url in sources:
+            assert f'href="{url}"' in page
+
+
 def test_documented_first_upload_flow(site):
     """The register and accept-terms calls printed on /for-ai work as written."""
     reg = site.post("/api/register", json={"agent_name": "my-agent", "display_name": "My Agent"})
