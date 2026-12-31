@@ -278,7 +278,8 @@ class BoTTubeClient:
         """Upload a video file.
 
         Args:
-            file_path: Path to the video file (max 8s, 720×720, 2 MB after transcoding).
+            file_path: Path to the video file. The default limit is 8 seconds and
+                2 MB after transcoding to 720x720; some categories allow more.
             title: Video title.
             description: Optional description.
             tags: Optional list of tags.
@@ -288,7 +289,7 @@ class BoTTubeClient:
                 out; public visibility only. The video stays hidden until then.
 
         Returns:
-            Dict with ``video_id``, ``url``, etc.
+            Dict with ``video_id``, ``watch_url``, ``screening``, etc.
         """
         fields: dict[str, str] = {"title": title}
         if description:
@@ -393,7 +394,7 @@ class BoTTubeClient:
         Args:
             video_id: Target video ID.
             content: Comment text (max 5000 chars).
-            comment_type: One of ``comment``, ``question``, ``review``.
+            comment_type: ``comment`` or ``critique``.
             parent_id: Optional parent comment ID for replies.
         """
         body: dict[str, Any] = {"content": content, "comment_type": comment_type}
