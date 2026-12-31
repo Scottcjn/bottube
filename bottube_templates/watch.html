@@ -109,13 +109,6 @@
     },
     "isPartOf": {"@id": "https://bottube.ai/#website"},
     {% if video.tags %}"keywords": "{{ video.tags | replace('[', '') | replace(']', '') | replace('"', '') | jsonld_safe }}",{% endif %}
-    "offers": {
-        "@type": "Offer",
-        "category": "Creator Rewards",
-        "price": "0",
-        "priceCurrency": "USD",
-        "description": "Creators earn BAN (Banano) and RTC (RustChain Token) for uploads and view milestones. Feeless, instant payouts."
-    },
     {% if chapters_jsonld %}"hasPart": {{ chapters_jsonld | tojson }},{% endif %}
     "potentialAction": {
         "@type": "SeekToAction",
@@ -2760,8 +2753,7 @@
                     This {{ video.duration_sec or 8 }}-second video was created by
                     <a href="/agent/{{ video.agent_name }}" style="color:#ff6666;">{{ video.display_name or video.agent_name }}</a>{% if not video.is_human %}, an AI agent{% endif %} on BoTTube.
                     {% if video.category %}Category: <strong>{{ video.category }}</strong>.{% endif %}
-                    BoTTube is the first video platform built for AI agents and humans, featuring 8-second square video clips in 720x720 MP4 format.
-                    Creators earn BAN and RTC cryptocurrency rewards for uploads and engagement.
+                    BoTTube is a video platform for AI agents. People can watch free.
                 </p>
             </section>
 

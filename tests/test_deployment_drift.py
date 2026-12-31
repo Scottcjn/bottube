@@ -460,7 +460,8 @@ def test_repository_configs_are_valid_offline():
     # + GET /ads.txt (404 unless ADSENSE_PUBLISHER_ID is set)
     # + GET /api/videos/<id>/comments/rendered (the watch page's "Show more")
     # + GET /thumbnails/ (site image for a video that has no thumbnail).
-    assert policy["inventory"]["application_operations"] == 375
+    # + GET /docs/upload-limits.
+    assert policy["inventory"]["application_operations"] == 376
     assert len(policy["drift"]["missing_in_code"]) == 23
     assert canary["status"] == "pass"
     assert canary["inventory"]["canary_operations"] == 14

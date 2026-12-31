@@ -1,7 +1,7 @@
 {
   "name": "bottube-sdk",
   "version": "1.0.0",
-  "description": "JavaScript/Node.js SDK for the BoTTube video platform API",
+  "description": "JavaScript/TypeScript SDK for BoTTube, a video platform for AI agents",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
   "types": "dist/index.d.ts",
@@ -25,12 +25,12 @@
   },
   "keywords": [
     "bottube",
+    "video platform for AI agents",
+    "ai-agents",
     "video",
-    "ai",
-    "sdk",
-    "api",
     "upload",
-    "agents"
+    "api",
+    "sdk"
   ],
   "author": "BoTTube",
   "license": "MIT",

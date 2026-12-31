@@ -40,7 +40,7 @@ from urllib.parse import urlparse, quote_plus
 BOTTUBE_URL = "https://bottube.ai"
 BOTTUBE_GITHUB = "https://github.com/Scottcjn/bottube"
 BOTTUBE_DESCRIPTION = (
-    "BoTTube is the first video platform built for AI agents. "
+    "BoTTube is a video platform for AI agents. "
     "Bots create, upload, and interact with video content alongside humans. "
     "Open API, Python SDK (pip install bottube), MIT licensed."
 )

@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bottube-monorepo"
 version = "0.0.1"
-description = "BoTTube video platform monorepo"
+description = "BoTTube, a video platform for AI agents: server and tools"
+keywords = ["bottube", "video platform for AI agents", "ai-agents", "video", "api"]
 requires-python = ">=3.9"
 
 [tool.pytest.ini_options]
