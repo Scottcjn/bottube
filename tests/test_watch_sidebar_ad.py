@@ -44,3 +44,11 @@ def test_no_sidebar_unit_or_rule_otherwise(client, monkeypatch, config, headers)
     html = _watch(client, monkeypatch, headers=headers, **config)
     assert "data-ad-slot=" not in html
     assert "ad-sidebar:has" not in html
+
+
+def test_aads_unit_on_a_watch_page_is_under_the_player(client, monkeypatch):  # noqa: F811
+    html = _watch(client, monkeypatch, AADS_UNIT_ID="2467630")
+    assert html.count("data-aa='2467630'") == 1
+    unit = html.index('<div class="aads-unit aads-unit--player">')
+    assert html.index('id="video-player-region"') < unit < html.index('<div class="video-details">')
+    assert html.index('id="main-content"') < unit < html.index("</main>")

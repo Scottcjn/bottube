@@ -179,6 +179,22 @@ def test_both_networks_together(ads_app):
     assert AD_HOST in frame_src and AADS_HOST in frame_src
 
 
+@pytest.mark.parametrize(
+    "path, position",
+    [("/", "top"), ("/trending", "top"), ("/login", "bottom"), ("/create", "bottom"), ("/no-such-page", "bottom")],
+)
+def test_aads_unit_is_under_the_header_except_on_form_and_error_pages(aads_app, path, position):
+    html = aads_app.test_client().get(path).get_data(as_text=True)
+    assert html.count("data-aa='") == 1
+    assert html.count(f'<div class="aads-unit aads-unit--{position}">') == 1
+    unit = html.index('<div class="aads-unit ')
+    assert html.count("</main>") == 1
+    if position == "top":
+        assert html.index('id="main-content"') < unit < html.index("</main>")
+    else:
+        assert html.index("</main>") < unit < html.index('<footer class="footer"')
+
+
 @pytest.mark.parametrize("bad", ["12", "2467630/../x", "2467630' onload='x"])
 def test_malformed_aads_unit_keeps_it_off(app, bad):
     app.config["AADS_UNIT_ID"] = bad

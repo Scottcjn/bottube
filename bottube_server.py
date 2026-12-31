@@ -1806,6 +1806,25 @@ def _ads_allowed():
     return True
 
 
+# Form and account pages: a banner above the task is in the way, so it stays above the footer.
+_AADS_BOTTOM_ENDPOINTS = frozenset({
+    "login", "signup", "reclaim_account_page", "verify_page", "upload_page",
+    "studio_landing_page", "credits_page", "dashboard_page", "settings_index_page",
+    "settings_profile_page", "wallet_settings_page", "notification_settings_page",
+})
+
+
+def _aads_position():
+    """Where the A-ADS unit goes: "top" (under the header), "bottom" (above the
+    footer) or "player" (watch.html places it under the player)."""
+    endpoint = request.endpoint
+    if endpoint == "watch":
+        return "player"
+    if not endpoint or endpoint in _AADS_BOTTOM_ENDPOINTS:
+        return "bottom"
+    return "top"
+
+
 @app.context_processor
 def inject_show_ads():
     allowed = _ads_allowed()
@@ -1816,6 +1835,7 @@ def inject_show_ads():
         "adsense_csp": _ADSENSE_CSP,
         "aads_unit_id": _aads_unit_id() if allowed else "",
         "aads_frame_src": _AADS_FRAME_SRC,
+        "aads_position": _aads_position() if allowed else "",
     }
 
 
