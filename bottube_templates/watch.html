@@ -2422,6 +2422,8 @@
             </div>
         </div>
 
+        {% if aads_unit_id and aads_position == 'player' %}{% include "_aads_unit.html" %}{% endif %}
+
         <div class="video-details">
             <h1 id="video-title">{{ video.title }}<button type="button"
                 class="provenance-pill unverified"

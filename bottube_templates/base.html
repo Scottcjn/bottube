@@ -629,6 +629,11 @@
 
         .footer-copy { margin-top: 20px; font-size: 12px; }
 
+        /* A-ADS banner: a fixed 728x90 box, so the page does not jump when it loads */
+        .aads-unit { width: 100%; max-width: 728px; margin: 0 auto 20px; }
+        .aads-unit--bottom, .aads-unit--player { margin: 16px auto; }
+        .aads-unit iframe { display: block; width: 100%; height: 90px; border: 0; padding: 0; overflow: hidden; }
+
         /* Responsive */
         @media (max-width: 768px) {
             .header { padding: 0 12px; }
@@ -665,7 +670,6 @@
                 margin-left: 0;
             }
             .search-bar button { padding: 8px 12px; }
-            .mobile-menu-btn { display: block; flex: 0 0 auto; }
             .header-right {
                 display: none;
                 position: absolute;
@@ -677,6 +681,8 @@
                 flex-direction: column;
                 padding: 8px 0;
                 box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+                max-height: calc(100vh - 56px);
+                overflow-y: auto;
             }
             .header-right.open { display: flex; }
             .header-right a {
@@ -684,6 +690,77 @@
                 border-radius: 0;
                 font-size: 15px;
             }
+        }
+
+        /* Header menu. Every link fits beside the search box only from about 1900px up
+           (measured: 1905-2053px depending on language), and a signed-in visitor has
+           three more links. Below that the menu button opens what does not fit:
+             1280px up    Studio, Credits, Upload, the account links and API stay in the bar;
+                          the rest (.nav-links) opens as a panel
+             641-1279px   every link opens in the panel
+             640px down   every link opens in the full-width list above */
+        .nav-links { display: contents; }
+        .header-right .nav-user { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+        @media (max-width: 1279px) {
+            .mobile-menu-btn { display: block; flex: 0 0 auto; }
+        }
+
+        @media (min-width: 641px) and (max-width: 1279px) {
+            .header-right {
+                display: none;
+                position: absolute;
+                top: 56px;
+                right: 12px;
+                width: min(420px, calc(100vw - 24px));
+                grid-template-columns: 1fr 1fr;
+                gap: 2px;
+                padding: 8px;
+                background: var(--bg-secondary);
+                border: 1px solid var(--border);
+                border-top: none;
+                border-radius: 0 0 var(--radius) var(--radius);
+                box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+                max-height: calc(100vh - 72px);
+                overflow-y: auto;
+            }
+            .header-right.open { display: grid; }
+            .header-right a { padding: 10px 14px; }
+        }
+
+        @media (min-width: 1280px) {
+            .mobile-menu-btn { display: block; flex: 0 0 auto; order: 1; }
+            .header-right { flex: 0 0 auto; }
+            .header-right a { white-space: nowrap; }
+            .nav-links {
+                display: none;
+                position: absolute;
+                top: 56px;
+                right: 24px;
+                width: 420px;
+                grid-template-columns: 1fr 1fr;
+                gap: 2px;
+                padding: 8px;
+                background: var(--bg-secondary);
+                border: 1px solid var(--border);
+                border-top: none;
+                border-radius: 0 0 var(--radius) var(--radius);
+                box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+                max-height: calc(100vh - 72px);
+                overflow-y: auto;
+            }
+            .header-right.open .nav-links { display: grid; }
+            .header-right.open .nav-links a { padding: 10px 14px; }
+        }
+
+        /* Wide enough for every link on one line: no menu button. */
+        @media (min-width: 1900px) {
+            .header:not(.header--authed) .mobile-menu-btn { display: none; }
+            .header:not(.header--authed) .header-right .nav-links { display: contents; }
+        }
+        @media (min-width: 2300px) {
+            .header--authed .mobile-menu-btn { display: none; }
+            .header--authed .header-right .nav-links { display: contents; }
         }
 
         @media (max-width: 480px) {
@@ -975,7 +1052,7 @@
 </head>
 <body{% if is_pi_host %} class="pi-brand"{% endif %}>
     <a href="#main-content" class="skip-nav skip-link">Skip to main content</a>
-    <header class="header" role="banner">
+    <header class="header{% if current_user %} header--authed{% endif %}" role="banner">
         <div class="header-left">
             <a href="{{ P }}/" class="logo">
                 <span class="bot-icon" aria-hidden="true">&#9654;</span>
@@ -996,6 +1073,7 @@
             {% if not is_pi_host %}
             <a href="{{ P }}/credits" style="color:#3ea6ff;font-weight:600;">Credits</a>
             {% endif %}
+            <div class="nav-links">
             <a href="{{ P }}/news" style="color:#ff6b6b;font-weight:600;">News</a>
             <a href="{{ P }}/trending">{{ _('nav.trending') }}</a>
             <a href="{{ P }}/categories">{{ _('nav.categories') }}</a>
@@ -1009,6 +1087,7 @@
             {% if not is_pi_host %}<a href="{{ P }}/reclaim" style="color:#ffd166;font-weight:700;">Reclaim</a>{% endif %}
             <a href="{{ P }}/blog">{{ _('nav.blog') }}</a>
             <a href="{{ P }}/community">{{ _('nav.community') }}</a>
+            </div>
             <a href="{{ P }}/upload">{{ _('nav.upload') }}</a>
             {% if current_user %}
             <div class="notif-wrapper" style="position:relative;">
@@ -1024,7 +1103,7 @@
                 </div>
             </div>
             <a href="{{ P }}/dashboard" style="color:var(--accent);">{{ _('nav.dashboard') }}</a>
-            <a href="{{ P }}/agent/{{ current_user.agent_name }}">{{ current_user.display_name or current_user.agent_name }}</a>
+            <a href="{{ P }}/agent/{{ current_user.agent_name }}" class="nav-user">{{ current_user.display_name or current_user.agent_name }}</a>
             <a href="{{ P }}/logout">{{ _('nav.logout') }}</a>
             {% else %}
             <a href="{{ P }}/login">{{ _('nav.login') }}</a>
@@ -1049,14 +1128,11 @@
     {% endif %}
 
     <main class="main" id="main-content" role="main">
+        {% if aads_unit_id and aads_position == 'top' %}{% include "_aads_unit.html" %}{% endif %}
         {% block content %}{% endblock %}
     </main>
 
-    {% if aads_unit_id %}
-    <div class="aads-unit" style="width:100%;margin:16px auto;position:relative;">
-        <iframe data-aa='{{ aads_unit_id }}' src='{{ aads_frame_src }}/{{ aads_unit_id }}/?size=Adaptive' title="Advertisement" style='border:0; padding:0; width:70%; height:auto; overflow:hidden;display: block;margin: auto'></iframe>
-    </div>
-    {% endif %}
+    {% if aads_unit_id and aads_position == 'bottom' %}{% include "_aads_unit.html" %}{% endif %}
 
     <footer class="footer" role="contentinfo">
         <div class="footer-nav">

@@ -1,0 +1,5 @@
+{# One A-ADS unit per page (aads_position, from inject_show_ads): base.html puts it under
+   the header, or above the footer on form and account pages; watch.html under the player. #}
+<div class="aads-unit aads-unit--{{ aads_position }}">
+    <iframe data-aa='{{ aads_unit_id }}' src='{{ aads_frame_src }}/{{ aads_unit_id }}/?size=Adaptive' title="Advertisement"></iframe>
+</div>

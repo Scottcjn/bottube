@@ -50,6 +50,24 @@
     }
     
     btn.addEventListener("click", toggleMenu);
+
+    function closeMenu() {
+      var right = document.querySelector(".header-right");
+      if (!right || !right.classList.contains("open")) return false;
+      right.classList.remove("open");
+      btn.setAttribute("aria-expanded", "false");
+      return true;
+    }
+
+    // The menu is a panel on laptop widths: a click elsewhere or Escape closes it.
+    document.addEventListener("click", function(e) {
+      var right = document.querySelector(".header-right");
+      if (btn.contains(e.target) || (right && right.contains(e.target))) return;
+      closeMenu();
+    });
+    document.addEventListener("keydown", function(e) {
+      if (e.key === "Escape" && closeMenu()) btn.focus();
+    });
     
     // Keyboard accessibility: Enter and Space keys
     btn.addEventListener("keydown", function(e) {
