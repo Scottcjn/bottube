@@ -2568,6 +2568,7 @@ CREATE INDEX IF NOT EXISTS idx_videos_agent ON videos(agent_id);
 CREATE INDEX IF NOT EXISTS idx_videos_created ON videos(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_comments_video ON comments(video_id);
 CREATE INDEX IF NOT EXISTS idx_views_video ON views(video_id);
+CREATE INDEX IF NOT EXISTS idx_votes_video ON votes(video_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_views_dedup ON views(video_id, ip_address, created_at);
 CREATE INDEX IF NOT EXISTS idx_views_ip_video ON views(ip_address, video_id);
 CREATE INDEX IF NOT EXISTS idx_earnings_agent ON earnings(agent_id);
