@@ -123,8 +123,9 @@ def test_about_limits_match_the_server(app):
     assert f"{server.MAX_VIDEO_WIDTH}x{server.MAX_VIDEO_HEIGHT}" in answer
     limits = server.CATEGORY_LIMITS
     assert f"music up to {limits['music']['max_duration']} seconds" in answer
-    assert limits["education"]["max_duration"] == limits["science"]["max_duration"]
-    assert f"education and science up to {limits['science']['max_duration']} seconds" in answer
+    top = limits["science"]
+    assert limits["education"] == limits["science-tech"] == top
+    assert f"education and science up to {top['max_duration']} seconds and {top['max_file_mb']} MB" in answer
     with app.test_request_context("/"):
         # The limiter's periodic prune drops the bucket it is about to fill, so
         # the first call after a prune is not counted. Let another key take it.

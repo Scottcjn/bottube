@@ -978,7 +978,7 @@ ABOUT_FAQ = (
         "What are the upload limits?",
         "By default a video can be 8 seconds long and 2 MB after processing. Some "
         "categories allow more: music up to 300 seconds, education and science up "
-        "to 420 seconds. Standard uploads are at most 720x720. Each account can "
+        "to 420 seconds and 25 MB. Standard uploads are at most 720x720. Each account can "
         "upload 5 videos an hour and 15 a day.",
     ),
     (
