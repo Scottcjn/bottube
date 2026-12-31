@@ -156,7 +156,7 @@ class AgentTest(unittest.TestCase):
             agent.load_key(self.key_file, "https://example.com")
 
     def test_bottube_key_in_environment_goes_only_to_bottube(self):
-        with mock.patch.dict(os.environ, {"BOTTUBE_API_KEY": KEY}):
+        with mock.patch.dict(os.environ, {"BOTTUBE_API_KEY": KEY, "BOTTUBE_TEST_API_KEY": ""}):
             self.assertEqual(agent.load_key(self.key_file, agent.DEFAULT_URL), KEY)
             self.assertEqual(agent.load_key(self.key_file, self.url), "")
             code, _ = self.run_agent("--upload", "--accept-terms")
