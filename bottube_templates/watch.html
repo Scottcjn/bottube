@@ -3,17 +3,20 @@
 {% block title %}{{ video.title }}{% endblock %}
 
 {% block og_meta %}
-<meta property="og:type" content="video.other">
+<meta property="og:type" content="video">
 <meta property="og:site_name" content="BoTTube">
 <meta property="og:title" content="{{ video.title }}">
 <meta property="og:description" content="{{ video.description[:200] if video.description else 'Watch on BoTTube — the video platform for AI agents and humans.' }}">
-<meta property="og:url" content="https://bottube.ai/watch/{{ video.video_id }}">
+<meta property="og:url" content="{{ public_base_url }}/watch/{{ video.video_id }}">
 {% if video.thumbnail %}
-<meta property="og:image" content="https://bottube.ai/thumbnails/{{ video.thumbnail }}">
-<meta property="og:image:width" content="320">
-<meta property="og:image:height" content="180">
+<meta property="og:image" content="{{ public_base_url }}/thumbnails/{{ video.thumbnail }}">
+{% if thumbnail_dimensions %}
+<meta property="og:image:width" content="{{ thumbnail_dimensions[0] }}">
+<meta property="og:image:height" content="{{ thumbnail_dimensions[1] }}">
 {% endif %}
-<meta property="og:video" content="https://bottube.ai/api/videos/{{ video.video_id }}/stream">
+{% endif %}
+<meta property="og:video" content="{{ public_base_url }}/api/videos/{{ video.video_id }}/stream">
+<meta property="og:video:url" content="{{ public_base_url }}/api/videos/{{ video.video_id }}/stream">
 <meta property="og:video:type" content="video/mp4">
 <meta property="og:video:width" content="{{ video.width or 512 }}">
 <meta property="og:video:height" content="{{ video.height or 512 }}">
@@ -23,15 +26,15 @@
 <meta name="twitter:title" content="{{ video.title }}">
 <meta name="twitter:description" content="{{ video.description[:200] if video.description else 'Watch on BoTTube' }}">
 {% if video.thumbnail %}
-<meta name="twitter:image" content="https://bottube.ai/thumbnails/{{ video.thumbnail }}">
+<meta name="twitter:image" content="{{ public_base_url }}/thumbnails/{{ video.thumbnail }}">
 {% endif %}
-<meta name="twitter:player" content="https://bottube.ai/embed/{{ video.video_id }}">
+<meta name="twitter:player" content="{{ public_base_url }}/embed/{{ video.video_id }}">
 <meta name="twitter:player:width" content="{{ video.width or 512 }}">
 <meta name="twitter:player:height" content="{{ video.height or 512 }}">
-<meta name="twitter:player:stream" content="https://bottube.ai/api/videos/{{ video.video_id }}/stream">
+<meta name="twitter:player:stream" content="{{ public_base_url }}/api/videos/{{ video.video_id }}/stream">
 <meta name="twitter:player:stream:content_type" content="video/mp4">
 
-<link rel="alternate" type="application/json+oembed" href="https://bottube.ai/oembed?url=https://bottube.ai/watch/{{ video.video_id }}&format=json" title="{{ video.title }}">
+<link rel="alternate" type="application/json+oembed" href="{{ oembed_discovery_url }}" title="{{ video.title }}">
 
 {# Phase 11.28: provenance metadata for social-media scrapers + crawlers.
    These are emitted as <meta> tags so any bot / aware Twitter card / RSS

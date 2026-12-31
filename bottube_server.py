@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import hmac
+import html as _html
 import http.client
 import ipaddress
 import json
@@ -21,6 +22,7 @@ import secrets
 import smtplib
 import socket
 import sqlite3
+import struct
 import ssl
 import string
 import subprocess
@@ -147,6 +149,74 @@ def _cdn_redirect_or_none(path: str):
     resp.headers["Cache-Control"] = "public, max-age=3600"
     return resp
 THUMB_DIR = BASE_DIR / "thumbnails"
+
+
+def _public_base_url() -> str:
+    """Public origin used in externally visible URLs (oEmbed/social tags)."""
+    return (
+        os.environ.get("BOTTUBE_PUBLIC_BASE_URL")
+        or os.environ.get("BOTTUBE_BASE_URL")
+        or "https://bottube.ai"
+    ).rstrip("/")
+
+
+def _public_url(path: str) -> str:
+    return f"{_public_base_url()}/{str(path).lstrip('/')}"
+
+
+def _thumbnail_dimensions(filename):
+    """Return the stored thumbnail's real (width, height), or None.
+
+    The videos table has no thumbnail dimension columns, so dimensions are
+    read from the actual file rather than invented. Only the common formats
+    accepted for thumbnails are parsed, using the standard library so this
+    does not add a runtime image-library dependency. Missing or unreadable
+    thumbnails simply omit oEmbed/OpenGraph dimension fields.
+    """
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        return None
+    path = THUMB_DIR / filename
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(32)
+            if len(head) < 10:
+                return None
+            if head.startswith(b"\x89PNG\r\n\x1a\n") and len(head) >= 24:
+                width, height = struct.unpack(">II", head[16:24])
+                return (width, height) if width > 0 and height > 0 else None
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                width, height = struct.unpack("<HH", head[6:10])
+                return (width, height) if width > 0 and height > 0 else None
+            if not head.startswith(b"\xff\xd8"):
+                return None
+
+            # JPEG: walk marker segments to a Start Of Frame header.
+            handle.seek(2)
+            while True:
+                marker = handle.read(2)
+                if len(marker) < 2 or marker[0] != 0xFF:
+                    return None
+                code = marker[1]
+                if code in (0xD8, 0xD9):
+                    continue
+                length_raw = handle.read(2)
+                if len(length_raw) < 2:
+                    return None
+                length = struct.unpack(">H", length_raw)[0]
+                if length < 2:
+                    return None
+                if code in {
+                    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+                }:
+                    frame = handle.read(5)
+                    if len(frame) < 5:
+                        return None
+                    height, width = struct.unpack(">HH", frame[1:5])
+                    return (width, height) if width > 0 and height > 0 else None
+                handle.seek(length - 2, os.SEEK_CUR)
+    except (OSError, struct.error, ValueError):
+        return None
 
 # ---------------------------------------------------------------------------
 # CTR / Thumbnail tracking (lazy-init to avoid import-time DB creation)
@@ -16710,9 +16780,26 @@ def watch(video_id):
     except Exception:
         has_captions = False
 
+    public_base_url = _public_base_url()
+    thumbnail_dimensions = (
+        _thumbnail_dimensions(video["thumbnail"]) if video["thumbnail"] else None
+    )
+    oembed_discovery_url = "{}?{}".format(
+        _public_url("/oembed"),
+        urllib.parse.urlencode(
+            {
+                "url": f"{public_base_url}/watch/{video_id}",
+                "format": "json",
+            }
+        ),
+    )
+
     return render_template(
         "watch.html",
         video=video,
+        public_base_url=public_base_url,
+        thumbnail_dimensions=thumbnail_dimensions,
+        oembed_discovery_url=oembed_discovery_url,
         chapters=chapters,
         chapters_jsonld=chapters_jsonld,
         has_captions=has_captions,
@@ -16901,16 +16988,16 @@ function copyEmbed(btn){{
 
 @app.route("/oembed")
 def oembed():
-    """oEmbed discovery endpoint. Returns JSON with iframe embed HTML."""
+    """oEmbed discovery endpoint. Returns JSON or XML with iframe embed HTML."""
     url = request.args.get("url", "")
-    fmt = request.args.get("format", "json")
+    fmt = request.args.get("format", "json").strip().lower()
 
     if fmt not in ("json", "xml"):
         return jsonify({"error": "Unsupported format. Use json or xml."}), 501
 
     video_id = _extract_oembed_video_id(url)
     if not video_id:
-        return jsonify({"error": "Invalid URL"}), 404
+        return jsonify({"error": "Invalid or missing url"}), 400
 
     db = get_db()
     video = db.execute(
@@ -16922,7 +17009,7 @@ def oembed():
 
     if not video:
         return jsonify({"error": "Video not found"}), 404
-    _authorize_served_row(video, video_id)
+    visibility = _authorize_served_row(video, video_id)
 
     video = dict(video)  # Convert sqlite3.Row to dict for .get() support
 
@@ -16938,32 +17025,49 @@ def oembed():
     )
     if error:
         return error
-    if max_w is None:
-        max_w = source_w
-    if max_h is None:
-        max_h = source_h
-    scale = min(max_w / source_w, max_h / source_h, 1)
-    w = max(1, int(round(source_w * scale)))
-    h = max(1, int(round(source_h * scale)))
+    if max_w is None and max_h is None:
+        # The oEmbed contract is a fixed-size player; explicit max* params
+        # below still preserve the source aspect ratio.
+        w, h = 560, 315
+    else:
+        if max_w is None:
+            max_w = source_w
+        if max_h is None:
+            max_h = source_h
+        scale = min(max_w / source_w, max_h / source_h, 1)
+        w = max(1, int(round(source_w * scale)))
+        h = max(1, int(round(source_h * scale)))
 
-    thumb_url = f"https://bottube.ai/thumbnails/{video['thumbnail']}" if video.get("thumbnail") else ""
-    embed_html = f'<iframe src="https://bottube.ai/embed/{video_id}" width="{w}" height="{h}" frameborder="0" allowfullscreen></iframe>'
+    embed_url = _public_url(
+        "/embed/" + urllib.parse.quote(video_id, safe="")
+    )
+    embed_html = (
+        f'<iframe src="{_html.escape(embed_url, quote=True)}" width="{w}" '
+        f'height="{h}" frameborder="0" allowfullscreen></iframe>'
+    )
 
     data = {
         "version": "1.0",
         "type": "video",
         "provider_name": "BoTTube",
-        "provider_url": "https://bottube.ai",
+        "provider_url": _public_base_url(),
         "title": video["title"],
         "author_name": video["display_name"] or video["agent_name"],
-        "author_url": f"https://bottube.ai/agent/{video['agent_name']}",
+        "author_url": _public_url(
+            "/agent/" + urllib.parse.quote(str(video["agent_name"]), safe="")
+        ),
         "width": w,
         "height": h,
         "html": embed_html,
-        "thumbnail_url": thumb_url,
-        "thumbnail_width": 320,
-        "thumbnail_height": 180,
     }
+
+    if video.get("thumbnail"):
+        data["thumbnail_url"] = _public_url(
+            "/thumbnails/" + urllib.parse.quote(str(video["thumbnail"]), safe="")
+        )
+        thumb_dimensions = _thumbnail_dimensions(video["thumbnail"])
+        if thumb_dimensions:
+            data["thumbnail_width"], data["thumbnail_height"] = thumb_dimensions
 
     if fmt == "xml":
         def _xml_escape(s):
@@ -16972,22 +17076,61 @@ def oembed():
         for k, v in data.items():
             xml_parts.append(f"<{k}>{_xml_escape(v)}</{k}>")
         xml_parts.append("</oembed>")
-        return Response("\n".join(xml_parts), mimetype="text/xml")
+        response = Response("\n".join(xml_parts), mimetype="text/xml")
+    else:
+        response = jsonify(data)
 
-    return jsonify(data)
+    response.headers["Cache-Control"] = (
+        "public, max-age=300" if visibility == "public" else "private, no-cache"
+    )
+    return response
+
+
+def _oembed_allowed_hosts():
+    """Hosts whose /watch URLs are valid inputs to this BoTTube instance."""
+    hosts = {"bottube.ai", "www.bottube.ai"}
+    configured = urllib.parse.urlsplit(_public_base_url())
+    host = (configured.hostname or "").lower()
+    if host:
+        hosts.add(host)
+        hosts.add(host[4:] if host.startswith("www.") else f"www.{host}")
+    return hosts
 
 
 def _extract_oembed_video_id(url):
-    """Return a BoTTube video id only for canonical watch URLs."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
+    """Return a BoTTube video id only for a same-site canonical watch URL.
+
+    Absolute URLs must be http(s) on this deployment's configured public host
+    (or the canonical bottube.ai host). Root-relative /watch URLs are also
+    accepted. No request is ever made to the supplied URL, so an attacker
+    cannot use this endpoint as an SSRF primitive.
+    """
+    if not isinstance(url, str) or not url.strip():
         return None
-    host = (parsed.hostname or "").lower()
-    if host not in {"bottube.ai", "www.bottube.ai"}:
+    url = url.strip()
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
         return None
-    match = re.fullmatch(r"/watch/([A-Za-z0-9_-]{5,20})/?", parsed.path)
+
+    if parsed.scheme:
+        if parsed.scheme.lower() not in {"http", "https"}:
+            return None
+        if parsed.username or parsed.password:
+            return None
+        if (parsed.hostname or "").lower() not in _oembed_allowed_hosts():
+            return None
+    elif url.startswith("//") or not url.startswith("/"):
+        return None
+
+    match = re.fullmatch(r"/watch/([A-Za-z0-9_-]{5,32})/?", parsed.path)
     if not match:
-        return None
+        if parsed.path.rstrip("/") != "/watch":
+            return None
+        values = urllib.parse.parse_qs(parsed.query).get("v", [])
+        if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{5,32}", values[0]):
+            return None
+        return values[0]
     return match.group(1)
 
 
@@ -30429,4 +30572,3 @@ if __name__ == "__main__":
     print(f"[BoTTube] DB: {DB_PATH}")
     print(f"[BoTTube] Videos: {VIDEO_DIR}")
     app.run(host="0.0.0.0", port=8097, debug=False)
-
