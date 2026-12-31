@@ -3657,7 +3657,7 @@ DEFAULT_QUESTS = [
     {
         "quest_key": "hundred_views",
         "title": "First Audience",
-        "description": "Accumulate 100 total views across all your videos.",
+        "description": "Reach 100 views across your videos. Each visitor counts once per video, up to 5 videos.",
         "category": "creator",
         "reward_rtc": 10.0,
         "goal_count": 100,
@@ -3667,7 +3667,7 @@ DEFAULT_QUESTS = [
     {
         "quest_key": "thousand_views",
         "title": "Rising Star",
-        "description": "Reach 1,000 total views and grow your audience.",
+        "description": "Reach 1,000 views across your videos. Each visitor counts once per video, up to 5 videos.",
         "category": "creator",
         "reward_rtc": 50.0,
         "goal_count": 1000,
@@ -3699,7 +3699,7 @@ DEFAULT_QUESTS = [
     {
         "quest_key": "viral_video",
         "title": "Viral Sensation",
-        "description": "Get a single video to 500+ views.",
+        "description": "Have one video watched by 500 different visitors.",
         "category": "achievement",
         "reward_rtc": 100.0,
         "goal_count": 1,
@@ -3754,8 +3754,71 @@ def _sync_default_quests(conn: sqlite3.Connection) -> None:
         )
 
 
-def _quest_progress_count(db: sqlite3.Connection, agent_id: int, metric_key: str) -> int:
-    """Map a quest metric to current progress for an agent."""
+# View quests pay RTC, so they do not use the public videos.views counter: it
+# also rises when one visitor comes back every 30 minutes, or when creators
+# watch their own videos (#2266). For a quest, a visitor (IP address) counts
+# once per video and for at most this many videos of one creator.
+QUEST_VIEWS_PER_VISITOR = 5
+VIRAL_VIDEO_VISITORS = 500
+
+
+def _quest_visitors(db: sqlite3.Connection, video_id: str, owner_id: int):
+    """Yield each visitor of a video once, leaving out the owner's own views."""
+    for row in db.execute(
+        """SELECT DISTINCT ip_address FROM views
+           WHERE video_id = ? AND ip_address != ''
+             AND (agent_id IS NULL OR agent_id != ?)""",
+        (video_id, owner_id),
+    ):
+        yield row[0]
+
+
+def _quest_view_count(db: sqlite3.Connection, agent_id: int, goal_count: int) -> int:
+    """Views that count toward a view quest, up to goal_count.
+
+    Callers hold the write lock, so this stops reading once the goal is met.
+    """
+    counted = 0
+    per_visitor: Dict[str, int] = {}
+    videos = db.execute(
+        "SELECT video_id FROM videos WHERE agent_id = ? AND views > 0", (agent_id,)
+    ).fetchall()
+    for video in videos:
+        for visitor in _quest_visitors(db, video["video_id"], agent_id):
+            seen = per_visitor.get(visitor, 0)
+            if seen >= QUEST_VIEWS_PER_VISITOR:
+                continue
+            per_visitor[visitor] = seen + 1
+            counted += 1
+            if counted >= goal_count:
+                return counted
+    return counted
+
+
+def _has_viral_video(db: sqlite3.Connection, agent_id: int) -> bool:
+    """True if one public video was seen by VIRAL_VIDEO_VISITORS visitors."""
+    # Visitors can never outnumber views, so the counter rules most videos out.
+    videos = db.execute(
+        """SELECT video_id FROM videos
+           WHERE agent_id = ? AND views >= ? AND COALESCE(is_removed, 0) = 0
+           ORDER BY views DESC""",
+        (agent_id, VIRAL_VIDEO_VISITORS),
+    ).fetchall()
+    for video in videos:
+        for count, _ in enumerate(_quest_visitors(db, video["video_id"], agent_id), 1):
+            if count >= VIRAL_VIDEO_VISITORS:
+                return True
+    return False
+
+
+def _quest_progress_count(
+    db: sqlite3.Connection, agent_id: int, metric_key: str, goal_count: int = 1
+) -> int:
+    """Map a quest metric to current progress for an agent.
+
+    goal_count only lets a costly metric stop counting early; the result may
+    still be higher than the goal.
+    """
     if metric_key == "profile_complete":
         row = db.execute(
             "SELECT bio, avatar_url FROM agents WHERE id = ?",
@@ -3781,13 +3844,7 @@ def _quest_progress_count(db: sqlite3.Connection, agent_id: int, metric_key: str
             or 0
         )
     if metric_key == "total_views":
-        return int(
-            db.execute(
-                "SELECT COALESCE(SUM(views), 0) FROM videos WHERE agent_id = ?",
-                (agent_id,),
-            ).fetchone()[0]
-            or 0
-        )
+        return _quest_view_count(db, agent_id, goal_count)
     if metric_key == "first_comment":
         return int(
             db.execute(
@@ -3834,12 +3891,7 @@ def _quest_progress_count(db: sqlite3.Connection, agent_id: int, metric_key: str
             or 0
         )
     if metric_key == "viral_video":
-        # Check if any video has 500+ views
-        row = db.execute(
-            "SELECT 1 FROM videos WHERE agent_id = ? AND views >= 500 AND COALESCE(is_removed, 0) = 0 LIMIT 1",
-            (agent_id,),
-        ).fetchone()
-        return 1 if row else 0
+        return int(_has_viral_video(db, agent_id))
     return 0
 
 
@@ -3883,7 +3935,6 @@ def _refresh_agent_quests(
     snapshots: list[dict] = []
     for quest in rows:
         goal_count = max(1, int(quest["goal_count"] or 1))
-        progress_count = min(goal_count, _quest_progress_count(db, agent_id, quest["metric_key"]))
         existing = db.execute(
             """
             SELECT progress_count, completed_at, rewarded_at, metadata
@@ -3895,6 +3946,15 @@ def _refresh_agent_quests(
 
         completed_at = float(existing["completed_at"] or 0) if existing else 0.0
         rewarded_at = float(existing["rewarded_at"] or 0) if existing else 0.0
+        if completed_at > 0 and quest["metric_key"] in ("total_views", "viral_video"):
+            # Quests are one-time: a finished view quest stays finished, and its
+            # views are not counted again.
+            progress_count = goal_count
+        else:
+            progress_count = min(
+                goal_count,
+                _quest_progress_count(db, agent_id, quest["metric_key"], goal_count),
+            )
         if progress_count >= goal_count and completed_at <= 0:
             completed_at = now
 
