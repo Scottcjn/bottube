@@ -310,3 +310,55 @@ def test_valid_usdc_payout_still_creates_pending_request(usdc_client):
     assert body["payout"]["amount_usdc"] == 1.25
     assert _balance(usdc_client.db_path, "alice") == (8.75, 1.25)
     assert _table_count(usdc_client.db_path, "usdc_payouts") == 1
+
+
+@pytest.mark.parametrize(("action", "payload", "required"), [
+    ("tip", {"to_agent": "bob", "amount_usdc": 11}, 11),
+    ("premium", {"tier": "enterprise"}, 25),
+])
+def test_usdc_shortfall_points_to_deposit_instructions(usdc_client, action, payload, required):
+    response = usdc_client.post(
+        f"/api/usdc/{action}", json=payload, headers=usdc_client.auth_headers,
+    )
+    assert response.status_code == 400
+    error = response.get_json()
+    assert error["balance"] == 10
+    assert error["required"] == required
+    assert _balance(usdc_client.db_path, "alice") == (10, 0)
+    assert error["deposit_info"] == "/api/usdc/info"
+
+    info = usdc_client.get(error["deposit_info"]).get_json()
+    steps = info["how_it_works"]
+    assert "verify" in steps["1"].lower()
+    assert str(usdc_blueprint.BIND_SKEW_MARGIN_SECS) in steps["1"]
+    assert "verified wallet" in steps["2"]
+    assert "treasury" in steps["2"]
+    assert "tx_hash" in steps["3"]
+    assert "pending_review" in steps["4"]
+    assert "wallet_funding" not in info
+
+
+@pytest.mark.parametrize("source", ["solana", "ethereum"])
+def test_usdc_funding_is_a_static_link_to_fund_own_wallet(usdc_client, monkeypatch, source):
+    def no_network(*args, **kwargs):
+        pytest.fail("The deposit guide must not make external requests")
+
+    monkeypatch.setattr(usdc_blueprint.http_requests.Session, "request", no_network)
+    info = usdc_client.get("/api/usdc/info", query_string={
+        "funding_from": source, "address": "example", "amount": "42",
+    }).get_json()
+    funding = info.pop("wallet_funding")
+    assert info == usdc_client.get("/api/usdc/info").get_json()
+    assert info["chain_id"] == 8453
+    assert info["usdc_contract"] == usdc_blueprint.USDC_CONTRACT
+    assert funding["review_url"] == f"https://www.bitpont.com/bridge/{source}/usdc/base/usdc/#sourceToken"
+    assert "own verified wallet" in funding["instructions"]
+    assert "treasury" in funding["instructions"]
+
+
+@pytest.mark.parametrize("sources", [[], [""], ["base"], ["other"], ["ethereum", "solana"]])
+def test_usdc_info_omits_external_provider_without_one_supported_source(usdc_client, sources):
+    response = usdc_client.get("/api/usdc/info", query_string=[("funding_from", s) for s in sources])
+    assert response.status_code == 200
+    assert "wallet_funding" not in response.get_json()
+    assert b"bitpont" not in response.data.lower()
