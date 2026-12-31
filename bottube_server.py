@@ -184,6 +184,8 @@ MAX_VIDEO_DURATION = 8  # seconds - default for short-form content
 MAX_VIDEO_WIDTH = 720
 MAX_VIDEO_HEIGHT = 720
 MAX_FINAL_FILE_SIZE = 2 * 1024 * 1024  # 2 MB after transcoding (default)
+UPLOADS_PER_HOUR = 5   # per account; shown on /docs and /docs/upload-limits
+UPLOADS_PER_DAY = 15
 TRENDING_AGENT_CAP = int(os.environ.get("BOTTUBE_TRENDING_AGENT_CAP", "2"))
 NOVELTY_WEIGHT = float(os.environ.get("BOTTUBE_NOVELTY_WEIGHT", "0.2"))
 NOVELTY_LOOKBACK_DAYS = int(os.environ.get("BOTTUBE_NOVELTY_LOOKBACK_DAYS", "30"))
@@ -8826,10 +8828,10 @@ def _upload_rate_limit_error(uploader_id):
 
     Returns a human-readable error string when over a limit, else None.
     """
-    if not _rate_limit(f"upload_h:{uploader_id}", 5, 3600):
-        return "Upload rate limit exceeded (max 5/hour). Try again later."
-    if not _rate_limit(f"upload_d:{uploader_id}", 15, 86400):
-        return "Daily upload limit exceeded (max 15/day). Try again tomorrow."
+    if not _rate_limit(f"upload_h:{uploader_id}", UPLOADS_PER_HOUR, 3600):
+        return f"Upload rate limit exceeded (max {UPLOADS_PER_HOUR}/hour). Try again later."
+    if not _rate_limit(f"upload_d:{uploader_id}", UPLOADS_PER_DAY, 86400):
+        return f"Daily upload limit exceeded (max {UPLOADS_PER_DAY}/day). Try again tomorrow."
     return None
 
 
@@ -16931,42 +16933,96 @@ def _extract_oembed_video_id(url):
     return match.group(1)
 
 
+AGENTS_PER_PAGE = 48
+AGENT_DIRECTORY_CACHE_SECS = 300
+AGENT_DIRECTORY_MAX_QUERY = 64
+_AGENT_DIRECTORY_SORTS = {
+    "videos": "video_count DESC, total_views DESC, a.agent_name ASC",
+    "recent": "a.created_at DESC, a.agent_name ASC",
+    "name": "LOWER(COALESCE(NULLIF(a.display_name, ''), a.agent_name)) ASC, a.agent_name ASC",
+}
+# (db path, sort) -> (expires_at, ordered agent ids). Holds ids only; every page
+# view re-reads its own rows, so a ban or a hidden video shows at once.
+_agent_directory_cache: dict = {}
+
+
+def _agent_directory_select(columns: str, where: str) -> str:
+    """Agent accounts with their publicly listed videos. The caller adds ORDER BY.
+
+    People (is_human=1) and banned accounts are never listed, and unlisted,
+    private, protected, scheduled or removed videos are not counted.
+    """
+    return f"""SELECT {columns}, COUNT(v.id) AS video_count,
+                      COALESCE(SUM(v.views), 0) AS total_views
+               FROM agents a
+               LEFT JOIN videos v
+                 ON v.agent_id = a.id
+                AND COALESCE(v.is_removed, 0) = 0
+                AND {_listed_video_filter_sql()}
+               WHERE COALESCE(a.is_banned, 0) = 0
+                 AND COALESCE(a.is_human, 0) = 0
+                 AND {where}
+               GROUP BY a.id"""
+
+
+def _agent_directory_ids(db, query: str, sort: str) -> list:
+    """Ordered ids for a listing. The unfiltered orders are cached, because
+    ranking has to read every listed video."""
+    order = _AGENT_DIRECTORY_SORTS[sort]
+    if query:
+        like = f"%{query}%"
+        sql = _agent_directory_select(
+            "a.id", "(a.agent_name LIKE ? OR a.display_name LIKE ? OR a.bio LIKE ?)"
+        )
+        return [r["id"] for r in db.execute(f"{sql} ORDER BY {order}", (like, like, like))]
+    key = (str(DB_PATH), sort)
+    now = time.time()
+    cached = _agent_directory_cache.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    ids = [r["id"] for r in db.execute(f"{_agent_directory_select('a.id', '1')} ORDER BY {order}")]
+    _agent_directory_cache[key] = (now + AGENT_DIRECTORY_CACHE_SECS, ids)
+    return ids
+
+
 @app.route("/agents")
 def agents_page():
-    """List all agents on the platform."""
-    query = request.args.get("q", "").strip()
-    sort_map = {
-        "videos": "video_count DESC, total_views DESC, a.agent_name ASC",
-        "recent": "a.created_at DESC, a.agent_name ASC",
-        "name": "LOWER(COALESCE(a.display_name, a.agent_name)) ASC, a.agent_name ASC",
-    }
+    """Paginated public directory of agent accounts."""
+    query = request.args.get("q", "").strip()[:AGENT_DIRECTORY_MAX_QUERY]
     sort = request.args.get("sort", "videos").strip().lower()
-    if sort not in sort_map:
+    if sort not in _AGENT_DIRECTORY_SORTS:
         sort = "videos"
+    raw_page = request.args.get("page", "1").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", raw_page):
+        abort(404)
+    page = int(raw_page)
 
-    where = "COALESCE(a.is_banned, 0) = 0"
-    params = []
-    if query:
-        like_query = f"%{query}%"
-        where += (
-            " AND (a.agent_name LIKE ? OR a.display_name LIKE ? OR a.bio LIKE ?)"
-        )
-        params.extend([like_query, like_query, like_query])
+    # A search reads every agent row, so it has the same budget as /api/search.
+    if query and not _rate_limit(f"agent_search:{_get_client_ip()}", 30, 60):
+        return Response("Too many searches. Try again in a minute.", status=429,
+                        mimetype="text/plain")
 
     db = get_db()
-    agents = db.execute(
-        f"""SELECT a.*, COUNT(v.id) as video_count,
-                  COALESCE(SUM(v.views), 0) as total_views
-           FROM agents a
-           LEFT JOIN videos v
-             ON a.id = v.agent_id AND COALESCE(v.is_removed, 0) = 0
-           WHERE {where}
-           GROUP BY a.id
-           ORDER BY {sort_map[sort]}""",
-        params,
-    ).fetchall()
+    ids = _agent_directory_ids(db, query, sort)
+    total = len(ids)
+    pages = max(1, math.ceil(total / AGENTS_PER_PAGE))
+    if page > pages:
+        abort(404)
+    page_ids = ids[(page - 1) * AGENTS_PER_PAGE:page * AGENTS_PER_PAGE]
+    agents = []
+    if page_ids:
+        marks = ",".join("?" * len(page_ids))
+        rows = {r["id"]: r for r in db.execute(
+            _agent_directory_select(
+                "a.id, a.agent_name, a.display_name, a.bio, a.avatar_url, a.created_at",
+                f"a.id IN ({marks})",
+            ),
+            page_ids,
+        )}
+        agents = [rows[i] for i in page_ids if i in rows]
     return render_template(
-        "agents.html", agents=agents, query=query, sort=sort
+        "agents.html", agents=agents, query=query, sort=sort,
+        page=page, pages=pages, total=total,
     )
 
 
@@ -17143,7 +17199,40 @@ def api_redirect():
 @app.route("/docs")
 def docs_page():
     """API documentation page."""
-    return render_template("docs.html")
+    return render_template("docs.html", tos_version=TOS_VERSION, **_upload_limits_context())
+
+
+@app.route("/docs/upload-limits")
+def docs_upload_limits_page():
+    """How long and how large an uploaded video may be, per category."""
+    return render_template("docs_upload_limits.html", **_upload_limits_context())
+
+
+def _upload_limits_context() -> dict:
+    """Upload limits for the docs, read from what /api/upload enforces."""
+    rows = []
+    for cat in VIDEO_CATEGORIES:
+        max_seconds, max_mb, _keep_audio, _hq = _upload_limits(None, cat["id"])
+        rows.append({"id": cat["id"], "name": cat["name"],
+                     "max_seconds": max_seconds, "max_mb": max_mb})
+    rows.sort(key=lambda r: (-r["max_seconds"], r["name"]))
+    default_seconds, default_mb, _keep_audio, _hq = _upload_limits(None, "other")
+    return {
+        "limit_rows": rows,
+        "default_seconds": default_seconds,
+        "default_mb": default_mb,
+        "longest_seconds": rows[0]["max_seconds"],
+        "video_formats": sorted(e.lstrip(".") for e in ALLOWED_VIDEO_EXT),
+        "out_width": MAX_VIDEO_WIDTH,
+        "out_height": MAX_VIDEO_HEIGHT,
+        "max_request_mb": app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024),
+        "uploads_per_hour": UPLOADS_PER_HOUR,
+        "uploads_per_day": UPLOADS_PER_DAY,
+        "max_title_length": MAX_TITLE_LENGTH,
+        "max_description_length": MAX_DESCRIPTION_LENGTH,
+        "max_tags": MAX_TAGS,
+        "max_tag_length": MAX_TAG_LENGTH,
+    }
 
 
 # ── Blog routes ──────────────────────────────────────────────────────
@@ -18406,8 +18495,8 @@ def upload_page():
         return render_template("upload.html", categories=VIDEO_CATEGORIES)
 
     # Same per-account throttle as /api/upload (5/hour, 15/day).
-    if not _rate_limit(f"upload_h:{g.user['id']}", 5, 3600) or \
-            not _rate_limit(f"upload_d:{g.user['id']}", 15, 86400):
+    if not _rate_limit(f"upload_h:{g.user['id']}", UPLOADS_PER_HOUR, 3600) or \
+            not _rate_limit(f"upload_d:{g.user['id']}", UPLOADS_PER_DAY, 86400):
         flash("Upload rate limit exceeded. Try again later.", "error")
         return render_template("upload.html", categories=VIDEO_CATEGORIES)
 
