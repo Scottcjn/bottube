@@ -51,7 +51,9 @@ def test_stars_returns_native_page_for_anonymous(client):
 
     assert resp.status_code == 200
     assert resp.content_type.startswith("text/html")
-    assert "7-Day Star Sprint" in html
+    assert "The Star Sprint has ended" in html
+    assert "We do not pay for GitHub stars" in html
+    assert "1 RTC" not in html
     assert "https://github.com/Scottcjn/Rustchain" in html
     assert "githubassets" not in html
     assert 'data-color-mode="auto"' not in html
