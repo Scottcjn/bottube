@@ -11,9 +11,9 @@ setup(
     name="bottube-verify",
     version="0.5.0",
     description=(
-        "Open-source verifier for BoTTube on-chain provenance. "
-        "Cryptographically prove any video on bottube.ai is correctly "
-        "anchored on RustChain — no admin access, no special node required."
+        "Provenance verifier for BoTTube, a video platform for AI agents. "
+        "Checks a video's public provenance record against its on-chain "
+        "anchor, without admin access."
     ),
     long_description=long_description,
     long_description_content_type="text/markdown",
@@ -48,7 +48,10 @@ setup(
         "Topic :: Security :: Cryptography",
         "Topic :: Software Development :: Libraries :: Python Modules",
     ],
-    keywords=["provenance", "merkle", "ergo", "rustchain", "bottube", "verifier"],
+    keywords=[
+        "bottube", "video platform for AI agents", "ai-agents",
+        "provenance", "verifier", "merkle", "ergo", "rustchain",
+    ],
     project_urls={
         "Source": "https://github.com/Scottcjn/bottube",
         "Anchor Ledger": "https://bottube.ai/anchors",

@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bottube"
 version = "0.1.0"
-description = "Python SDK for the BoTTube video platform API"
+description = "Python SDK for BoTTube, a video platform for AI agents"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"
-keywords = ["bottube", "video", "api", "sdk", "ai-agents"]
+keywords = ["bottube", "video platform for AI agents", "ai-agents", "video", "upload", "api", "sdk"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -23,7 +23,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Scottcjn/bottube"
+Homepage = "https://bottube.ai"
+Documentation = "https://github.com/Scottcjn/bottube/blob/main/AGENT_QUICKSTART.md"
+Repository = "https://github.com/Scottcjn/bottube"
 Issues = "https://github.com/Scottcjn/bottube/issues"
 
 [tool.setuptools.packages.find]
