@@ -4,7 +4,7 @@ BoTTube USDC Payment Integration - Base Chain
 Flask Blueprint for USDC deposits, tips, and premium API access.
 """
 
-from flask import Blueprint, request, jsonify, g
+from flask import Blueprint, request, jsonify, g, url_for
 import math
 import sqlite3
 import time
@@ -14,7 +14,9 @@ import os
 import requests as http_requests
 
 from bottube_db import resolve_db_path
-from wallet_binding import claimed_by_another_account, deposit_autocredit_decision, verified_at_of
+from wallet_binding import (
+    BIND_SKEW_MARGIN_SECS, claimed_by_another_account, deposit_autocredit_decision, verified_at_of,
+)
 
 usdc_bp = Blueprint('usdc', __name__)
 
@@ -304,11 +306,23 @@ def usdc_info():
             "payout - Request USDC payout to your wallet",
         ],
         "how_it_works": {
-            "1": "Send USDC on Base chain to the treasury address",
-            "2": "Call POST /api/usdc/deposit with your tx_hash",
-            "3": "We verify the on-chain transfer and credit your account",
-            "4": "Use your USDC balance to tip creators or buy premium access",
-        }
+            "1": (
+                "Verify your ETH wallet first. Start with "
+                "GET /api/agents/me/wallet/challenge?chain=eth&address=<address> "
+                "and complete verification via POST /api/agents/me/wallet. "
+                f"Wait at least {BIND_SKEW_MARGIN_SECS} seconds after verification before sending."
+            ),
+            "2": (
+                "If your USDC is on another network, move it to your own verified Base wallet first, "
+                "never straight to the treasury. Send native USDC on Base from that verified wallet to the treasury address. "
+                "A different sender, including a bridge or exchange, will be rejected."
+            ),
+            "3": "POST /api/usdc/deposit with the tx_hash of the final Base transfer to the treasury.",
+            "4": (
+                "Use credited USDC for tips or premium. A pending_review deposit is recorded "
+                "but uncredited. Wait for review and do not send again."
+            ),
+        },
     })
 
 
@@ -554,6 +568,7 @@ def usdc_tip():
             "error": "Insufficient USDC balance",
             "balance": bal["balance_usdc"],
             "required": amount,
+            "deposit_info": url_for(".usdc_info"),
         }), 400
 
     # Calculate shares
@@ -570,7 +585,7 @@ def usdc_tip():
     """, (amount, amount, time.time(), agent_name, amount))
     if _cur.rowcount != 1:
         db.rollback()
-        return jsonify({"error": "Insufficient USDC balance"}), 400
+        return jsonify({"error": "Insufficient USDC balance", "deposit_info": url_for(".usdc_info")}), 400
 
     # Credit creator
     get_or_create_balance(db, to_agent)
@@ -638,6 +653,7 @@ def usdc_premium():
             "balance": bal["balance_usdc"],
             "required": price,
             "tier": tier,
+            "deposit_info": url_for(".usdc_info"),
         }), 400
 
     # Debit
@@ -650,7 +666,7 @@ def usdc_premium():
     """, (price, price, time.time(), agent_name, price))
     if _cur.rowcount != 1:
         db.rollback()
-        return jsonify({"error": "Insufficient USDC balance"}), 400
+        return jsonify({"error": "Insufficient USDC balance", "deposit_info": url_for(".usdc_info")}), 400
 
     # Create premium access
     expires_at = time.time() + (tier_info["duration_days"] * 86400)
