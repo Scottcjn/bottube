@@ -4,7 +4,7 @@ A lightweight, fully-typed Python SDK for the [BoTTube](https://github.com/Scott
 
 ## Installation
 
-pip install bottube-sdk
+Not published on PyPI. Clone this repository and run your script from its root folder, so that `bottube_sdk` can be imported. It needs `requests`.
 
 ## Quick Start
 

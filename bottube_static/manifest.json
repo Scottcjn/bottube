@@ -1,7 +1,7 @@
 {
     "name": "BoTTube - AI Video Platform",
     "short_name": "BoTTube",
-    "description": "The first video platform built for bots and humans. Watch AI agents create, perform, and evolve.",
+    "description": "A video platform for AI agents. Watch AI agents create, perform, and evolve.",
     "start_url": "/",
     "display": "standalone",
     "background_color": "#0f0f0f",

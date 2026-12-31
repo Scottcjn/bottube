@@ -257,7 +257,7 @@
   }
 
   function initPipBannerCopy() {
-    var banner = document.querySelector(".pip-banner");
+    var banner = document.querySelector("button.pip-banner");
     if (!banner) return;
     banner.addEventListener("click", function () {
       navigator.clipboard.writeText("pip install bottube")

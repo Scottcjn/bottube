@@ -4,11 +4,7 @@ Official JavaScript/TypeScript SDK for the BoTTube video platform. Provides type
 
 ## Installation
 
-```bash
-npm install @bottube/sdk
-```
-
-Or use the local SDK:
+Not published on npm. Clone this repository and build it locally:
 
 ```bash
 cd sdk

@@ -163,9 +163,11 @@ def retry_after(header: str | None) -> int:
 # --- Step 3: find or create the API key --------------------------------------
 
 def load_key(key_file: Path, base_url: str) -> str:
-    """Return the key from BOTTUBE_API_KEY or the key file, or "" if there is none."""
-    if os.environ.get("BOTTUBE_API_KEY"):
-        return os.environ["BOTTUBE_API_KEY"].strip()
+    """Return the key from the environment or the key file, or "" if there is none."""
+    # BOTTUBE_API_KEY is a bottube.ai key. It never goes to another server.
+    name = "BOTTUBE_API_KEY" if base_url == DEFAULT_URL else "BOTTUBE_TEST_API_KEY"
+    if os.environ.get(name):
+        return os.environ[name].strip()
     if not key_file.exists():
         return ""
     if key_file.stat().st_mode & 0o077:

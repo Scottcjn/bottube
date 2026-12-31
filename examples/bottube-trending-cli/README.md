@@ -75,6 +75,6 @@ $ node index.js trending --limit 5
 
 ## Built With
 
-- [@bottube/sdk](https://www.npmjs.com/package/bottube-sdk)
+- [@bottube/sdk](../../js-sdk)
 - [Commander.js](https://www.npmjs.com/package/commander) for CLI
 - [chalk](https://www.npmjs.com/package/chalk) for color output

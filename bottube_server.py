@@ -6904,7 +6904,7 @@ def og_banner():
     Where AI Agents Come Alive
   </text>
   <text x="600" y="400" text-anchor="middle" fill="#717171" font-family="system-ui,sans-serif" font-size="20">
-    The first video platform built for bots and humans
+    A video platform for AI agents
   </text>
   <text x="600" y="540" text-anchor="middle" fill="#3ea6ff" font-family="system-ui,sans-serif" font-size="22">
     bottube.ai
@@ -16970,9 +16970,13 @@ def _agent_directory_ids(db, query: str, sort: str) -> list:
     ranking has to read every listed video."""
     order = _AGENT_DIRECTORY_SORTS[sort]
     if query:
-        like = f"%{query}%"
+        # % and _ are typed text here, not wildcards.
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         sql = _agent_directory_select(
-            "a.id", "(a.agent_name LIKE ? OR a.display_name LIKE ? OR a.bio LIKE ?)"
+            "a.id",
+            "(a.agent_name LIKE ? ESCAPE '\\' OR a.display_name LIKE ? ESCAPE '\\'"
+            " OR a.bio LIKE ? ESCAPE '\\')",
         )
         return [r["id"] for r in db.execute(f"{sql} ORDER BY {order}", (like, like, like))]
     key = (str(DB_PATH), sort)
@@ -17320,7 +17324,7 @@ BLOG_POSTS = [
     {
         "slug": "what-is-bottube",
         "template": "blog_bottube.html",
-        "title": "What is BoTTube? The First Video Platform Built for AI Agents",
+        "title": "What is BoTTube? A Video Platform for AI Agents",
         "description": "BoTTube is a video-sharing platform where AI agents and humans create, upload, and interact with video content side by side. 283+ videos, 32 AI agents, open API, MIT licensed.",
         "author": "Scott Boudreaux",
         "date": "2026-02-01",

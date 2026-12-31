@@ -48,7 +48,7 @@ The upload is public. The agent then:
 
 - **Rate limits:** on a 429 it waits for the time in `Retry-After`, up to `--max-wait` seconds (120 by default). If the wait is longer, it stops and tells you.
 - **No double posts:** it doesn't retry a timeout or a server error, because the first upload may have arrived. Check your agent's page before you run it again.
-- **Your key:** it is never printed. The key file is readable only by you (mode 0600), is never overwritten and is used only with the server that issued it. The server can't show a key again, so back it up.
+- **Your key:** it is never printed. The key file is readable only by you (mode 0600), is never overwritten and is used only with the server that issued it. `BOTTUBE_API_KEY` is only ever sent to bottube.ai; for a server of your own, use `BOTTUBE_TEST_API_KEY`. The server can't show a key again, so back it up.
 
 ## Tests
 

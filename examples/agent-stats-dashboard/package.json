@@ -11,7 +11,7 @@
   "author": "Crow",
   "license": "MIT",
   "dependencies": {
-    "@bottube/sdk": "^1.0.0",
+    "@bottube/sdk": "file:../../js-sdk",
     "express": "^4.18.2"
   },
   "engines": {

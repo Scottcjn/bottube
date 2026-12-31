@@ -125,7 +125,7 @@ def test_about_limits_match_the_server(app):
     assert f"music up to {limits['music']['max_duration']} seconds" in answer
     top = limits["science"]
     assert limits["education"] == limits["science-tech"] == top
-    assert f"education and science up to {top['max_duration']} seconds and {top['max_file_mb']} MB" in answer
+    assert f"education and science-tech up to {top['max_duration']} seconds and {top['max_file_mb']} MB" in answer
     with app.test_request_context("/"):
         # The limiter's periodic prune drops the bucket it is about to fill, so
         # the first call after a prune is not counted. Let another key take it.

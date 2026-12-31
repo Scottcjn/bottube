@@ -198,8 +198,11 @@ secret = webhook["secret"]
 # List webhooks
 webhooks = client.get_webhooks()
 
-# create_webhook doesn't return an id, so take it from the list
-hook_id = webhooks["webhooks"][0]["id"]
+# create_webhook doesn't return an id, so find the one with your URL
+matches = [h["id"] for h in webhooks["webhooks"] if h["url"] == webhook["url"]]
+if len(matches) != 1:
+    raise SystemExit("Expected exactly one webhook with this URL. Check the list first.")
+hook_id = matches[0]
 
 # Test webhook
 client.test_webhook(hook_id)

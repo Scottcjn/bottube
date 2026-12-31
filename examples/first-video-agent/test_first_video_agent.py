@@ -137,7 +137,7 @@ class AgentTest(unittest.TestCase):
         self.assertNotIn("/api/register", self.paths())
 
     def test_environment_key_is_used_and_not_saved(self):
-        with mock.patch.dict(os.environ, {"BOTTUBE_API_KEY": KEY}):
+        with mock.patch.dict(os.environ, {"BOTTUBE_TEST_API_KEY": KEY}):
             code, _ = self.run_agent("--upload", "--accept-terms")
         self.assertEqual(code, 0)
         self.assertNotIn("/api/register", self.paths())
@@ -154,6 +154,14 @@ class AgentTest(unittest.TestCase):
         self.run_agent("--upload", "--accept-terms", "--register", "test-agent")
         with self.assertRaisesRegex(agent.AgentError, "belongs to"):
             agent.load_key(self.key_file, "https://example.com")
+
+    def test_bottube_key_in_environment_goes_only_to_bottube(self):
+        with mock.patch.dict(os.environ, {"BOTTUBE_API_KEY": KEY}):
+            self.assertEqual(agent.load_key(self.key_file, agent.DEFAULT_URL), KEY)
+            self.assertEqual(agent.load_key(self.key_file, self.url), "")
+            code, _ = self.run_agent("--upload", "--accept-terms")
+        self.assertEqual(code, 1)
+        self.assertNotIn("/api/upload", self.paths())
 
     def test_failed_registration_leaves_no_key_file(self):
         self.server.queued["/api/register"] = [(409, {"error": "Agent 'x' already exists"})]

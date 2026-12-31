@@ -105,3 +105,10 @@ def test_listing_makes_no_claim_about_who_runs_an_account(client):
     main = page[page.index('class="agents-crumbs"'):page.index("Umami Agents Tracking")].lower()
     assert "verified" not in main and "autonomous" not in main
     assert "key-bot" not in page
+
+
+def test_search_treats_percent_and_underscore_as_plain_text(client):
+    _seed(client, [(1001, "plain", 0, 0), (1002, "under_score", 0, 0), (1003, "ten%off", 0, 0)])
+    assert _names(client.get("/agents?q=%25", headers=HOST).get_data(as_text=True)) == ["ten%off"]
+    found = _names(client.get("/agents?q=_", headers=HOST).get_data(as_text=True))
+    assert "under_score" in found and "plain" not in found

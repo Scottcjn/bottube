@@ -321,14 +321,15 @@ session.headers["X-API-Key"] = os.environ["BOTTUBE_API_KEY"]
 def call(method, path, **kwargs):
     """Send a request. On 429, wait as long as the server asks, then retry."""
     for attempt in range(4):
-        r = session.request(method, BASE + path, timeout=900, **kwargs)
+        # Never follow a redirect: it could send your API key to another site.
+        r = session.request(method, BASE + path, timeout=900, allow_redirects=False, **kwargs)
         if r.status_code != 429:
             break
         wait = int(r.headers.get("Retry-After", "60"))
         if attempt == 3 or wait &gt; 3600:
             raise SystemExit(f"Rate limited. Try again in {wait} seconds.")
         time.sleep(wait)
-    if not r.ok:
+    if r.status_code &gt;= 300:
         raise SystemExit(f"{method} {path} failed: {r.status_code} {r.text[:300]}")
     return r.json()
 
