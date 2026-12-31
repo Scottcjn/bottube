@@ -338,7 +338,7 @@ def test_usdc_shortfall_points_to_deposit_instructions(usdc_client, action, payl
     assert "wallet_funding" not in info
 
 
-@pytest.mark.parametrize("source", ["solana", "ethereum"])
+@pytest.mark.parametrize("source", ["ethereum", "arbitrum", "optimism", "polygon", "avalanche", "solana", "bnb"])
 def test_usdc_funding_is_a_static_link_to_fund_own_wallet(usdc_client, monkeypatch, source):
     def no_network(*args, **kwargs):
         pytest.fail("The deposit guide must not make external requests")
@@ -351,7 +351,7 @@ def test_usdc_funding_is_a_static_link_to_fund_own_wallet(usdc_client, monkeypat
     assert info == usdc_client.get("/api/usdc/info").get_json()
     assert info["chain_id"] == 8453
     assert info["usdc_contract"] == usdc_blueprint.USDC_CONTRACT
-    assert funding["review_url"] == f"https://www.bitpont.com/bridge/{source}/usdc/base/usdc/#sourceToken"
+    assert funding["review_url"] == f"https://www.bitpont.com/bridge/{'evm-56' if source == 'bnb' else source}/usdc/base/usdc/#sourceToken"
     assert "own verified wallet" in funding["instructions"]
     assert "treasury" in funding["instructions"]
 

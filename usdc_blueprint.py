@@ -27,8 +27,13 @@ USDC_DECIMALS = 6
 
 # Optional review links only. The destination is the user's wallet, never the treasury.
 USDC_FUNDING_URLS = {
-    "solana": "https://www.bitpont.com/bridge/solana/usdc/base/usdc/#sourceToken",
     "ethereum": "https://www.bitpont.com/bridge/ethereum/usdc/base/usdc/#sourceToken",
+    "arbitrum": "https://www.bitpont.com/bridge/arbitrum/usdc/base/usdc/#sourceToken",
+    "optimism": "https://www.bitpont.com/bridge/optimism/usdc/base/usdc/#sourceToken",
+    "polygon": "https://www.bitpont.com/bridge/polygon/usdc/base/usdc/#sourceToken",
+    "avalanche": "https://www.bitpont.com/bridge/avalanche/usdc/base/usdc/#sourceToken",
+    "solana": "https://www.bitpont.com/bridge/solana/usdc/base/usdc/#sourceToken",
+    "bnb": "https://www.bitpont.com/bridge/evm-56/usdc/base/usdc/#sourceToken",
 }
 
 # Treasury address - receives all USDC payments
@@ -329,7 +334,7 @@ def usdc_info():
             ),
         },
         "funding_hint": (
-            "For USDC on another network, add ?funding_from=solana or ?funding_from=ethereum."
+            "Use ?funding_from=solana or choose ethereum, arbitrum, optimism, polygon, avalanche, bnb. On BNB Smart Chain use Binance-Peg USDC and reserve BNB for gas."
         ),
     }
     sources = request.args.getlist("funding_from")
@@ -337,7 +342,7 @@ def usdc_info():
         info["wallet_funding"] = {
             "review_url": USDC_FUNDING_URLS[sources[0]],
             "instructions": (
-                "Bridge to your own verified wallet on Base, never directly to the treasury. "
+                "On BNB Smart Chain use Binance-Peg USDC and keep BNB for gas. Bridge to your own verified wallet on Base, never directly to the treasury. "
                 "Wait for native USDC to arrive, then make the separate transfer in step 2. "
                 "Bitpont is optional and may charge a fee. Review fees, gas and minimum received."
             ),
