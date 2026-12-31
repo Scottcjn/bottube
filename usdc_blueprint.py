@@ -25,17 +25,6 @@ BASE_RPC = "https://mainnet.base.org"
 USDC_CONTRACT = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"  # USDC on Base
 USDC_DECIMALS = 6
 
-# Optional review links only. The destination is the user's wallet, never the treasury.
-USDC_FUNDING_URLS = {
-    "ethereum": "https://www.bitpont.com/bridge/ethereum/usdc/base/usdc/#sourceToken",
-    "arbitrum": "https://www.bitpont.com/bridge/arbitrum/usdc/base/usdc/#sourceToken",
-    "optimism": "https://www.bitpont.com/bridge/optimism/usdc/base/usdc/#sourceToken",
-    "polygon": "https://www.bitpont.com/bridge/polygon/usdc/base/usdc/#sourceToken",
-    "avalanche": "https://www.bitpont.com/bridge/avalanche/usdc/base/usdc/#sourceToken",
-    "solana": "https://www.bitpont.com/bridge/solana/usdc/base/usdc/#sourceToken",
-    "bnb": "https://www.bitpont.com/bridge/evm-56/usdc/base/usdc/#sourceToken",
-}
-
 # Treasury address - receives all USDC payments
 # This is the BoTTube platform treasury on Base
 TREASURY_ADDRESS = os.environ.get("BOTTUBE_USDC_TREASURY", "0xd10A6AbFED84dDD28F89bB3d836BD20D5da8fEBf")
@@ -301,8 +290,8 @@ def get_authenticated_agent():
 
 @usdc_bp.route('/api/usdc/info', methods=['GET'])
 def usdc_info():
-    """Deposit instructions with optional wallet funding help by source chain."""
-    info = {
+    """USDC integration information."""
+    return jsonify({
         "chain": "base",
         "chain_id": 8453,
         "usdc_contract": USDC_CONTRACT,
@@ -324,7 +313,8 @@ def usdc_info():
                 f"Wait at least {BIND_SKEW_MARGIN_SECS} seconds after verification before sending."
             ),
             "2": (
-                "Send native USDC on Base from that verified wallet to the treasury address. "
+                "If your USDC is on another network, move it to your own verified Base wallet first, "
+                "never straight to the treasury. Send native USDC on Base from that verified wallet to the treasury address. "
                 "A different sender, including a bridge or exchange, will be rejected."
             ),
             "3": "POST /api/usdc/deposit with the tx_hash of the final Base transfer to the treasury.",
@@ -333,21 +323,7 @@ def usdc_info():
                 "but uncredited. Wait for review and do not send again."
             ),
         },
-        "funding_hint": (
-            "Use ?funding_from=solana or choose ethereum, arbitrum, optimism, polygon, avalanche, bnb. On BNB Smart Chain use Binance-Peg USDC and reserve BNB for gas."
-        ),
-    }
-    sources = request.args.getlist("funding_from")
-    if len(sources) == 1 and sources[0] in USDC_FUNDING_URLS:
-        info["wallet_funding"] = {
-            "review_url": USDC_FUNDING_URLS[sources[0]],
-            "instructions": (
-                "On BNB Smart Chain use Binance-Peg USDC and keep BNB for gas. Bridge to your own verified wallet on Base, never directly to the treasury. "
-                "Wait for native USDC to arrive, then make the separate transfer in step 2. "
-                "Bitpont is optional and may charge a fee. Review fees, gas and minimum received."
-            ),
-        }
-    return jsonify(info)
+    })
 
 
 @usdc_bp.route('/api/usdc/deposit', methods=['POST'])
