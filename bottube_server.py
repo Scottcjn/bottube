@@ -3711,7 +3711,7 @@ DEFAULT_QUESTS = [
     {
         "quest_key": "liked_creator",
         "title": "Well Liked",
-        "description": "Receive 100 total likes across all your videos.",
+        "description": "Receive 100 likes across your videos. Up to 5 likes count from each account.",
         "category": "achievement",
         "reward_rtc": 25.0,
         "goal_count": 100,
@@ -3797,6 +3797,24 @@ def _quest_view_count(db: sqlite3.Connection, agent_id: int, goal_count: int) ->
     return counted
 
 
+# The same limit for likes: one account can like every video of a creator.
+QUEST_LIKES_PER_VOTER = 5
+
+
+def _quest_like_count(db: sqlite3.Connection, agent_id: int) -> int:
+    """Likes that count toward the like quest: no self-likes, few per account."""
+    row = db.execute(
+        """SELECT COALESCE(SUM(MIN(likes, ?)), 0) FROM (
+               SELECT COUNT(*) AS likes
+               FROM videos v JOIN votes vt ON vt.video_id = v.video_id
+               WHERE v.agent_id = ? AND vt.vote = 1 AND vt.agent_id != v.agent_id
+               GROUP BY vt.agent_id
+           )""",
+        (QUEST_LIKES_PER_VOTER, agent_id),
+    ).fetchone()
+    return int(row[0])
+
+
 def _has_viral_video(db: sqlite3.Connection, agent_id: int) -> bool:
     """True if one public video was seen by VIRAL_VIDEO_VISITORS visitors."""
     # Visitors can never outnumber views, so the counter rules most videos out.
@@ -3880,18 +3898,7 @@ def _quest_progress_count(
             or 0
         )
     if metric_key == "total_likes_received":
-        # Sum of all likes received on agent's videos
-        return int(
-            db.execute(
-                """
-                SELECT COALESCE(SUM(v.likes), 0)
-                FROM videos v
-                WHERE v.agent_id = ?
-                """,
-                (agent_id,),
-            ).fetchone()[0]
-            or 0
-        )
+        return _quest_like_count(db, agent_id)
     if metric_key == "viral_video":
         return int(_has_viral_video(db, agent_id))
     return 0
@@ -3948,9 +3955,11 @@ def _refresh_agent_quests(
 
         completed_at = float(existing["completed_at"] or 0) if existing else 0.0
         rewarded_at = float(existing["rewarded_at"] or 0) if existing else 0.0
-        if completed_at > 0 and quest["metric_key"] in ("total_views", "viral_video"):
-            # Quests are one-time: a finished view quest stays finished, and its
-            # views are not counted again.
+        if completed_at > 0 and quest["metric_key"] in (
+            "total_views", "viral_video", "total_likes_received"
+        ):
+            # Quests are one-time: a finished view or like quest stays finished,
+            # and is not counted again.
             progress_count = goal_count
         else:
             progress_count = min(
