@@ -461,6 +461,8 @@ function showContractForm(preselectedFrom) {
   html += `<input type="number" id="ctr-amount" class="crt-input" min="0.01" step="0.01" placeholder="0.00">`;
   html += `</div>`;
 
+  html += `<div style="color:var(--text-dim);font-size:12px;margin-bottom:8px">This records a contract offer. It does not transfer RTC.</div>`;
+
   html += `<div class="contract-field">`;
   html += `<span class="t-label">TERM</span>`;
   html += `<select id="ctr-term" class="crt-select">`;
